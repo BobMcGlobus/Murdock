@@ -401,6 +401,122 @@ def test_stored_clips_replay_through_a_verifier(tmp_path):
     assert [r["recorded"] for r in result["results"]] == ["accepted", "accepted"]
 
 
+# --- "that was a false alarm" -----------------------------------------------------------
+
+
+def _learning_tools():
+    return _Tools(command=SpeakerView(speaker="Jonas", speaker_id=JONAS, distance=0.12,
+                                      threshold=0.35, is_match=True))
+
+
+def test_a_false_alarm_reported_afterwards_labels_the_last_run_and_unlearns_it(tmp_path):
+    proxy = _proxy(tmp_path, en=[_FakeApp("accepted")], tools=_learning_tools())
+    with TestClient(proxy.build_app()) as client:
+        _drive(client)
+        _settle(client, proxy)
+    assert proxy.records[0]["learnt"] == "Jonas (auto, 1)"
+    labelled = proxy.label_last("false", "finished")
+    assert labelled["label"] == "false" and labelled["in_progress"] is False
+    assert proxy.history()[0]["label"] == "false" and proxy.records[0]["label"] == "false"
+    # What the false alarm taught the voiceprint is gone again.
+    assert proxy.prints.speakers[str(JONAS)]["samples"] == []
+
+
+def test_a_false_alarm_said_into_the_run_itself_labels_that_run(tmp_path):
+    """"Fehlalarm" is the command of the false run: the label reaches it
+    while it is still in progress, and it teaches no voiceprint."""
+    proxy = _proxy(tmp_path, en=[_FakeApp("accepted")], tools=_learning_tools())
+    with TestClient(proxy.build_app()) as client:
+        with client.websocket_connect("/run") as ws:
+            ws.send_text(json.dumps(_run_start()))
+            for i in range(30):
+                ws.send_bytes(_chunk(i))
+            assert json.loads(ws.receive_text())["type"] == "wake-word-end"
+            labelled = client.portal.call(lambda: proxy.label_last("false"))
+            assert labelled["in_progress"] is True
+            ws.send_text(json.dumps({"type": "audio-end"}))
+            while json.loads(ws.receive_text())["type"] != "stt-vad-end":
+                pass
+        _settle(client, proxy)
+    [row] = proxy.records
+    assert row["label"] == "false" and row["learnt"] is None
+
+
+def test_a_missed_wake_word_labels_the_last_refusal(tmp_path):
+    """Refused, then said again and accepted to report it: the refusal is
+    the one that was meant."""
+    proxy = _proxy(tmp_path, en=[_FakeApp("rejected", reason="confusable"),
+                                 _FakeApp("accepted")], tools=_Tools())
+    with TestClient(proxy.build_app()) as client:
+        _drive(client)
+        _drive(client)
+        _settle(client, proxy)
+    labelled = proxy.label_last("wake", "rejected")
+    assert labelled["verdict"] == "rejected"
+    assert [r["label"] for r in proxy.history()] == ["wake", None]
+
+
+def test_nothing_recent_is_nothing_to_label(tmp_path):
+    proxy = _proxy(tmp_path, en=[_FakeApp("accepted")], tools=_Tools())
+    with TestClient(proxy.build_app()) as client:
+        _drive(client)
+        _settle(client, proxy)
+    assert proxy.label_last("false", "finished", max_age=-1) is None
+    assert proxy.label_last("false", "rejected") is None
+    with pytest.raises(ValueError):
+        proxy.label_last("false", "sometime")
+
+
+@pytest.mark.parametrize("payload, label, target", [
+    (b"false", "false", "latest"),
+    (b"missed", "wake", "rejected"),
+    (b'{"label": "false", "target": "finished"}', "false", "finished"),
+    (b'{"label": "wake"}', "wake", "rejected"),
+])
+def test_mqtt_label_requests_are_understood(payload, label, target):
+    from wyoming_murdock.wake_proxy import _handle_label_message
+
+    calls = []
+
+    class _Proxy:
+        def label_last(self, label, target):
+            calls.append((label, target))
+            return {"at": "x", "label": label}
+
+    assert _handle_label_message(_Proxy(), payload)["ok"] is True
+    assert calls == [(label, target)]
+
+
+def test_a_bad_mqtt_label_request_says_why():
+    from wyoming_murdock.wake_proxy import _handle_label_message
+
+    class _Proxy:
+        def label_last(self, label, target):
+            if label not in ("wake", "false"):
+                raise ValueError("label must be one of wake, false")
+            return None
+
+    assert _handle_label_message(_Proxy(), b"{nope")["error"] == "payload is not JSON"
+    assert "label must be" in _handle_label_message(_Proxy(), b"maybe")["error"]
+    assert _handle_label_message(_Proxy(), b"false")["error"] == "no recent wake word"
+
+
+def test_the_report_counts_false_alarms_and_misses_per_day(tmp_path):
+    proxy = _proxy(tmp_path, en=[_FakeApp("accepted"), _FakeApp("rejected", reason="c"),
+                                 _FakeApp("accepted")], tools=_Tools())
+    with TestClient(proxy.build_app()) as client:
+        for _ in range(3):
+            _drive(client)
+        _settle(client, proxy)
+    proxy.label_last("wake", "rejected")
+    proxy.label_last("false", "finished")
+    report = proxy.report(days=1)
+    assert report["totals"]["runs"] == 3
+    assert report["totals"]["accepted"] == 2 and report["totals"]["rejected"] == 1
+    assert report["totals"]["false_alarms_through"] == 1
+    assert report["totals"]["missed"] == 1
+
+
 # --- voiceprints ------------------------------------------------------------------------
 
 
@@ -486,6 +602,18 @@ def test_the_api_opens_windows_and_labels_by_time(tmp_path):
         assert client.post("/api/wake/label-range",
                            json={"label": "wake", "start": "0", "end": "9"}
                            ).json() == {"labelled": 0, "label": "wake"}
+
+
+def test_the_api_labels_the_last_run_and_reports(tmp_path):
+    proxy = _proxy(tmp_path, en=[_FakeApp("accepted")], tools=_Tools())
+    with TestClient(proxy.build_app()) as client:
+        _drive(client)
+        _settle(client, proxy)
+    with _api(proxy) as client:
+        assert client.post("/api/wake/label-last", json={"label": "wake"}).status_code == 404
+        assert client.post("/api/wake/label-last", json={"label": "false"}
+                           ).json()["label"] == "false"
+        assert client.get("/api/wake/report").json()["totals"]["false_alarms_through"] == 1
 
 
 def test_the_api_is_absent_without_the_proxy():
