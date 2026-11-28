@@ -48,6 +48,11 @@ class LabelRangeIn(BaseModel):
     end: str
 
 
+class LabelLastIn(BaseModel):
+    label: Literal["wake", "false"] = "false"
+    target: Optional[Literal["latest", "finished", "rejected"]] = None
+
+
 class ReplayIn(BaseModel):
     source: Literal["en", "de"] = "de"
     label: Optional[Literal["wake", "false"]] = None
@@ -118,6 +123,22 @@ async def label_range(body: LabelRangeIn, ctx: AppContext = Depends(get_context)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"labelled": changed, "label": body.label}
+
+
+@router.post("/label-last")
+async def label_last(body: LabelLastIn, ctx: AppContext = Depends(get_context)):
+    """Mark the last wake word: a false alarm, or (on the last refusal) a
+    wake word that was meant."""
+    target = body.target or ("rejected" if body.label == "wake" else "latest")
+    labelled = _proxy(ctx).label_last(body.label, target)
+    if labelled is None:
+        raise HTTPException(status_code=404, detail="no recent wake word to label")
+    return labelled
+
+
+@router.get("/report")
+async def report(days: int = 7, ctx: AppContext = Depends(get_context)):
+    return _proxy(ctx).report(days=max(1, min(days, 90)))
 
 
 @router.post("/replay")

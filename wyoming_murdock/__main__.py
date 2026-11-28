@@ -117,8 +117,14 @@ async def main() -> None:
     )
     wyoming_task = asyncio.create_task(server.run(handler_factory))
     wake_task = None
+    label_task = None
     if settings.wake_proxy_upstream:
-        from .wake_proxy import WakeProxy, run_wake_proxy, speaker_tools_for
+        from .wake_proxy import (
+            WakeProxy,
+            listen_for_labels,
+            run_wake_proxy,
+            speaker_tools_for,
+        )
 
         context.wake_proxy = WakeProxy(
             settings.wake_proxy_upstream,
@@ -131,6 +137,8 @@ async def main() -> None:
         wake_task = asyncio.create_task(
             run_wake_proxy(context.wake_proxy, settings.web_host, settings.wake_proxy_port)
         )
+        # "That was a false alarm" from Home Assistant, over MQTT.
+        label_task = asyncio.create_task(listen_for_labels(context.wake_proxy, context))
     # Kick off the language prime AFTER the listener is up so that slow
     # or unreachable upstreams never delay the Wyoming bind — HA can
     # connect immediately and Describe requests will refresh on demand.
@@ -160,9 +168,10 @@ async def main() -> None:
         cleanup_task.cancel()
         web_task.cancel()
         wyoming_task.cancel()
-        if wake_task is not None:
-            wake_task.cancel()
-        for task in (cleanup_task, web_task, wyoming_task, wake_task):
+        for task in (wake_task, label_task):
+            if task is not None:
+                task.cancel()
+        for task in (cleanup_task, web_task, wyoming_task, wake_task, label_task):
             if task is None:
                 continue
             try:

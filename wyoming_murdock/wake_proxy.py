@@ -44,7 +44,7 @@ import logging
 import time
 import wave
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
@@ -84,6 +84,14 @@ EN, DE = "en", "de"
 SOURCES = (EN, DE)
 LABEL_WAKE, LABEL_FALSE = "wake", "false"
 LABELS = (LABEL_WAKE, LABEL_FALSE)
+#: Which run "label the last one" means: the newest, even one still in
+#: progress (a "Fehlalarm" said into the false run itself); the newest that
+#: has ended (a button pressed afterwards); the newest refusal (a missed
+#: wake word, reported by waking the satellite again).
+TARGET_LATEST, TARGET_FINISHED, TARGET_REJECTED = "latest", "finished", "rejected"
+TARGETS = (TARGET_LATEST, TARGET_FINISHED, TARGET_REJECTED)
+#: How far back "the last one" may reach.
+_LABEL_MAX_AGE_SECONDS = 600
 
 DEFAULT_SETTINGS = {
     # Whose verdict and boundaries reach Home Assistant.
@@ -365,6 +373,19 @@ class WakePrints:
             self.save()
         return removed
 
+    def remove_clip(self, clip: Optional[str]) -> int:
+        """Forget samples learnt from this clip (it turned out a false alarm)."""
+        if not clip:
+            return 0
+        removed = 0
+        for entry in self.speakers.values():
+            before = len(entry.get("samples", []))
+            entry["samples"] = [s for s in entry.get("samples", []) if s.get("clip") != clip]
+            removed += before - len(entry["samples"])
+        if removed:
+            self.save()
+        return removed
+
     def _centroids(self) -> list[tuple[int, str, np.ndarray, int]]:
         out = []
         for sid, entry in self.speakers.items():
@@ -557,6 +578,8 @@ class WakeProxy:
         self.verifies: dict[str, set[str]] = {}
         #: (label, until — wall clock) while a labelling window is open.
         self.labelling: Optional[tuple[str, float]] = None
+        #: Runs in progress, by id(), so a label can reach one before it ends.
+        self._live: dict[int, RunRecord] = {}
         self._load_info()
 
     @property
@@ -683,6 +706,7 @@ class WakeProxy:
     async def _relay(self, websocket: WebSocket) -> None:
         await websocket.accept()
         record = RunRecord()
+        self._live[id(record)] = record
         targets: dict[str, Upstream] = {}
         for source, url in self.urls.items():
             try:
@@ -827,6 +851,7 @@ class WakeProxy:
 
     # -- after the run -----------------------------------------------------
     def _finish(self, record: RunRecord, run: Optional[_Run]) -> None:
+        self._live.pop(id(record), None)
         task = asyncio.create_task(self._analyse(record, run))
         self._background.add(task)
         task.add_done_callback(self._background.discard)
@@ -851,7 +876,9 @@ class WakeProxy:
         embedding: Optional[np.ndarray] = None
         command_view: Optional[SpeakerView] = None
         learnt: Optional[str] = None
-        if record.has_wake_word:
+        if record.has_wake_word and record.label is None:
+            # A label given while the run was in progress ("Fehlalarm" said
+            # into it) stands; otherwise an open window decides.
             record.label = self._window_label()
             if self.prints.window_speaker() is not None and record.label is None:
                 record.label = LABEL_WAKE   # an enrolment is meant wake words
@@ -1001,27 +1028,109 @@ class WakeProxy:
             rows.append(row)
         return rows
 
-    def label_range(self, label: Optional[str], start: str, end: str) -> int:
-        """Label (or, with None, unlabel) the recorded wake words in [start, end]."""
-        if label is not None and label not in LABELS:
-            raise ValueError(f"label must be one of {', '.join(LABELS)}")
-        path = self._jsonl
+    def _relabel(self, label: Optional[str], match: Callable[[dict], bool]) -> list[dict]:
+        """Set the label of every recorded wake word run `match` picks, on
+        disk and in memory; return the rows changed."""
         rows = self.history()
-        changed = 0
-        for row in rows:
-            if row.get("wake_word") and start <= (row.get("at") or "") <= end:
-                row["label"] = label
-                changed += 1
+        changed = [row for row in rows if row.get("wake_word") and match(row)]
+        for row in changed:
+            row["label"] = label
+            if label == LABEL_FALSE:
+                # A voiceprint must not keep what a false alarm taught it.
+                self.prints.remove_clip(row.get("clip"))
+        path = self._jsonl
         if path is not None and changed:
             tmp = path.with_suffix(".tmp")
             tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
                            encoding="utf-8")
             tmp.replace(path)
-        by_at = {(r.get("at"), r.get("clip")): r.get("label") for r in rows}
+        keys = {(r.get("at"), r.get("clip")) for r in changed}
         for row in self.records:
-            if (row.get("at"), row.get("clip")) in by_at:
-                row["label"] = by_at[(row.get("at"), row.get("clip"))]
+            if (row.get("at"), row.get("clip")) in keys:
+                row["label"] = label
         return changed
+
+    def label_range(self, label: Optional[str], start: str, end: str) -> int:
+        """Label (or, with None, unlabel) the recorded wake words in [start, end]."""
+        if label is not None and label not in LABELS:
+            raise ValueError(f"label must be one of {', '.join(LABELS)}")
+        return len(self._relabel(label, lambda r: start <= (r.get("at") or "") <= end))
+
+    def label_last(self, label: str, target: str = TARGET_LATEST,
+                   max_age: float = _LABEL_MAX_AGE_SECONDS) -> Optional[dict]:
+        """Label the last wake word run, for a "that was a false alarm" button
+        or sentence. Returns what was labelled, or None if nothing recent fits.
+
+        ``latest`` may pick a run still in progress — the false run a
+        "Fehlalarm" was said into; its label is then applied when it ends.
+        ``finished`` skips runs in progress, ``rejected`` takes the newest
+        refusal (a missed wake word).
+        """
+        if label not in LABELS:
+            raise ValueError(f"label must be one of {', '.join(LABELS)}")
+        if target not in TARGETS:
+            raise ValueError(f"target must be one of {', '.join(TARGETS)}")
+        now = time.monotonic()
+        live = None
+        if target == TARGET_LATEST:
+            running = [r for r in self._live.values()
+                       if r.has_wake_word and now - r.started <= max_age]
+            live = max(running, key=lambda r: r.started, default=None)
+        row = None
+        for candidate in reversed(self.history()):
+            if not candidate.get("wake_word"):
+                continue
+            age = _age_seconds(candidate.get("at"))
+            if age is None or age > max_age:
+                break
+            if target == TARGET_REJECTED and candidate.get("verdict") != "rejected":
+                continue
+            row = candidate
+            break
+        if live is not None and (row is None or live.started_at >= (row.get("at") or "")):
+            live.label = label
+            return {"at": live.started_at, "satellite_id": live.satellite_id,
+                    "wake_word": live.wake_word_phrase, "verdict": live.verdict,
+                    "label": label, "in_progress": True}
+        if row is None:
+            return None
+        self._relabel(label, lambda r: (r.get("at"), r.get("clip"))
+                      == (row.get("at"), row.get("clip")))
+        return {"at": row.get("at"), "satellite_id": row.get("satellite_id"),
+                "wake_word": row.get("wake_word"), "verdict": row.get("verdict"),
+                "label": label, "in_progress": False}
+
+    def report(self, days: int = 7) -> dict:
+        """Per day: wake word runs, what the deciding verifier did, and what
+        was marked — false alarms that got through, wake words it missed."""
+        cutoff = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+        per_day: dict[str, dict] = {}
+        for row in self.history():
+            at = row.get("at") or ""
+            if not row.get("wake_word") or at < cutoff:
+                continue
+            day = per_day.setdefault(at[:10], {
+                "runs": 0, "accepted": 0, "rejected": 0, "no_verdict": 0,
+                "false_alarms_through": 0, "false_alarms_caught": 0,
+                "missed": 0, "en_accepted": 0, "de_accepted": 0,
+            })
+            day["runs"] += 1
+            verdict = row.get("verdict")
+            day[verdict if verdict in ("accepted", "rejected") else "no_verdict"] += 1
+            if row.get("en") == "accepted":
+                day["en_accepted"] += 1
+            if row.get("de") == "accepted":
+                day["de_accepted"] += 1
+            if row.get("label") == LABEL_FALSE:
+                day["false_alarms_through" if verdict == "accepted"
+                    else "false_alarms_caught"] += 1
+            elif row.get("label") == LABEL_WAKE and verdict == "rejected":
+                day["missed"] += 1
+        totals: dict[str, int] = {}
+        for day in per_day.values():
+            for key, value in day.items():
+                totals[key] = totals.get(key, 0) + value
+        return {"days": days, "per_day": dict(sorted(per_day.items())), "totals": totals}
 
     def open_label_window(self, label: str, seconds: float) -> None:
         if label not in LABELS:
@@ -1144,6 +1253,88 @@ class WakeProxy:
         }
 
 
+def _age_seconds(at: Optional[str]) -> Optional[float]:
+    """Seconds since a run's local ISO start time."""
+    if not at:
+        return None
+    try:
+        return (datetime.now() - datetime.fromisoformat(at)).total_seconds()
+    except ValueError:
+        return None
+
+
+async def listen_for_labels(proxy: WakeProxy, context) -> None:
+    """Take "label the last wake word" requests over MQTT.
+
+    Home Assistant publishes to ``<prefix>/wake/label`` — from a script, a
+    dashboard button or a sentence trigger — and needs no YAML or token for
+    it. The payload is ``{"label": "false"|"wake", "target": "latest"|
+    "finished"|"rejected"}``, or just ``false`` / ``missed``. The answer goes
+    to ``<prefix>/wake/label/result``.
+
+    A connection of its own, separate from Murdock's MQTT integration: it
+    publishes no discovery and no availability, so it runs even where that
+    integration is switched off (the beta next to a stable instance).
+    """
+    try:
+        import aiomqtt
+    except ImportError:  # pragma: no cover
+        _LOGGER.info("aiomqtt missing — wake word labels over MQTT are off")
+        return
+
+    backoff = 5.0
+    while True:
+        host = context.get_mqtt_host()
+        if not host:
+            await asyncio.sleep(60)
+            continue
+        topic = f"{context.get_mqtt_topic_prefix()}/wake/label"
+        kwargs: dict[str, Any] = {"hostname": host, "port": context.get_mqtt_port(),
+                                  "keepalive": 60}
+        if context.get_mqtt_username():
+            kwargs["username"] = context.get_mqtt_username()
+        if context.get_mqtt_password():
+            kwargs["password"] = context.get_mqtt_password()
+        try:
+            async with aiomqtt.Client(**kwargs) as client:
+                await client.subscribe(topic)
+                _LOGGER.info("Wake word labels: listening on %s", topic)
+                backoff = 5.0
+                async for message in client.messages:
+                    result = _handle_label_message(proxy, message.payload)
+                    await client.publish(f"{topic}/result", json.dumps(result))
+        except aiomqtt.MqttError as exc:
+            _LOGGER.info("Wake word labels: MQTT unavailable (%s), retrying", exc)
+        await asyncio.sleep(backoff)
+        backoff = min(backoff * 2, 300.0)
+
+
+def _handle_label_message(proxy: WakeProxy, payload) -> dict:
+    """Turn one MQTT label request into a label, and say what happened."""
+    if isinstance(payload, (bytes, bytearray)):
+        payload = payload.decode("utf-8", "replace")
+    text = str(payload or "").strip()
+    try:
+        request = json.loads(text) if text.startswith("{") else {"label": text}
+    except ValueError:
+        return {"ok": False, "error": "payload is not JSON"}
+    label = str(request.get("label") or "").lower()
+    target = request.get("target")
+    if label == "missed":
+        label, target = LABEL_WAKE, target or TARGET_REJECTED
+    target = target or (TARGET_REJECTED if label == LABEL_WAKE else TARGET_LATEST)
+    try:
+        labelled = proxy.label_last(label, target)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    if labelled is None:
+        _LOGGER.info("[wake] label %s (%s): no recent wake word to label", label, target)
+        return {"ok": False, "error": "no recent wake word"}
+    _LOGGER.info("[wake] labelled %s %s as %s (%s)", labelled.get("satellite_id") or "?",
+                 labelled.get("at"), label, target)
+    return {"ok": True, "labelled": labelled}
+
+
 def _describe_verdict(v: Verdict) -> str:
     if v.verdict is None:
         return "no verdict"
@@ -1196,6 +1387,7 @@ __all__ = [
     "Upstream",
     "WakePrints",
     "WakeProxy",
+    "listen_for_labels",
     "run_wake_proxy",
     "speaker_tools_for",
 ]
