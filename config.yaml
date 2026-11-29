@@ -120,11 +120,14 @@ schema:
   mqtt_enabled: bool?
   # Experimental, Home Assistant 2026.12+ with Labs "Next-generation
   # voice": where the Voice Support app listens, normally
-  # http://core-voice-support:10900. Murdock then relays every voice run
-  # to it on port 10900 and keeps a copy of the wake word. Point the Voice
-  # support integration at this add-on to use it. Empty: off.
+  # http://core-voice-support:10900. Murdock then answers Home Assistant's
+  # voice runs on port 10900 itself: it checks the wake word with the
+  # cascade set up in the Web UI (Experimental → Wake word check) and lets
+  # the app find where the command ends. Point the Voice support
+  # integration at this add-on to use it. Empty: off.
   wake_proxy_upstream: str?
-  # Optional second verifier, asked on every run next to the first: the
-  # German build of the app (add-on "Voice Support (Deutsch)"). Compared in
-  # the log; decides when the wake proxy's authority is set to "de".
+  # Optional second verifier, the German build of the app (add-on "Voice
+  # Support (Deutsch)"): a stage the cascades can use, and the one that
+  # decides for wake words without a cascade of their own when the wake
+  # proxy's authority is set to "de".
   wake_proxy_upstream_de: str?

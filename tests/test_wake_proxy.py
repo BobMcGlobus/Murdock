@@ -1,9 +1,10 @@
-"""The wake word proxy: two verifiers, an authority, labels and replay."""
+"""The wake word proxy: cascades, the endpointer, labels and replay."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -12,6 +13,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from murdock.api.routes_wake import router as wake_router
+from wyoming_murdock import wake_proxy as mod
+from wyoming_murdock.wake_cascade import ModelScore
 from wyoming_murdock.wake_proxy import (
     DE,
     EN,
@@ -20,6 +23,7 @@ from wyoming_murdock.wake_proxy import (
     Upstream,
     WakePrints,
     WakeProxy,
+    _normalize,
 )
 
 _BYTES_PER_MS = 32
@@ -27,58 +31,83 @@ JONAS, SARAH = 3, 4
 EN_URL, DE_URL = "http://en:10900", "http://de:10900"
 
 
-class _FakeApp(Upstream):
-    """A verifier's side of one run, scripted.
+class _App:
+    """A scripted Voice Support app: what it knows, its verdicts in order
+    (one per run it judges), where its commands end, and how many
+    connections it refuses before taking one."""
 
-    With a wake word it answers once it has the wake word audio; a refusal
-    ends its run. After an acceptance it says where speech starts, and where
-    the command ends once audio-end arrives.
-    """
-
-    def __init__(self, verdict: str = "accepted", reason: str | None = None,
-                 vad_end: int = 2500):
-        self.verdict = verdict
-        self.reason = reason
+    def __init__(self, *verdicts, knows=("okay_nabu",), vad_end=2500, refuse=0):
+        self.verdicts = [v if isinstance(v, tuple) else (v, None) for v in verdicts]
+        self.knows = set(knows)
         self.vad_end = vad_end
+        self.refuse = refuse
+        self.connections: list[_FakeApp] = []
+
+    def next_verdict(self):
+        return self.verdicts.pop(0) if self.verdicts else ("accepted", None)
+
+    @property
+    def judged(self) -> list["_FakeApp"]:
+        return [c for c in self.connections if c.judging]
+
+    @property
+    def endpointer(self) -> "_FakeApp":
+        [conn] = [c for c in self.connections if not c.judging]
+        return conn
+
+
+class _FakeApp(Upstream):
+    """One connection to a scripted app, behaving like the real one: a run
+    with a wake word it knows is judged once the wake word audio is here
+    (a refusal ends it); a run without one is only endpointed. It says
+    where speech starts once past the wake word, and where the command
+    ends when audio-end arrives."""
+
+    def __init__(self, app: _App):
+        self.app = app
         self.received_text: list[dict] = []
         self.received_audio = bytearray()
         self.closed = False
+        self.judging = False
         self._out: asyncio.Queue = asyncio.Queue()
-        self._wake_ms: int | None = None
+        self._wake_ms = 0
         self._answered = False
+        self._verdict = None
 
     async def send(self, message):
         if isinstance(message, str):
             event = json.loads(message)
             self.received_text.append(event)
             if event["type"] == "run-start":
-                self._wake_ms = event.get("wake_word_audio_ms") or None
+                phrase = event.get("wake_word_phrase")
+                self._wake_ms = event.get("wake_word_audio_ms") or 0
+                self.judging = bool(phrase) and _normalize(phrase) in self.app.knows
+                if self.judging:
+                    self._verdict = self.app.next_verdict()
             elif event["type"] == "audio-end":
-                if self.verdict == "accepted" or not self._wake_ms:
+                if not (self.judging and self._verdict[0] == "rejected"):
                     await self._out.put(json.dumps({"type": "stt-vad-end",
-                                                    "timestamp": self.vad_end}))
+                                                    "timestamp": self.app.vad_end}))
                 await self._out.put(None)
             return
         self.received_audio += message
-        if (
-            not self._answered and self._wake_ms
-            and len(self.received_audio) >= self._wake_ms * _BYTES_PER_MS
-        ):
+        if not self._answered and len(self.received_audio) >= self._wake_ms * _BYTES_PER_MS:
             self._answered = True
-            if self.verdict == "accepted":
-                await self._out.put(json.dumps({
-                    "type": "wake-word-end",
-                    "wake_word_output": {"wake_word_phrase": "okay nabu",
-                                         "wake_word_audio_ms": self._wake_ms},
-                }))
-                await self._out.put(json.dumps({"type": "stt-vad-start", "timestamp": 1600}))
-            else:
+            if self.judging and self._verdict[0] == "rejected":
                 await self._out.put(json.dumps({
                     "type": "wake-word-rejected",
                     "wake_word_output": {"wake_word_phrase": "okay nabu",
-                                         "reason": self.reason},
+                                         "reason": self._verdict[1]},
                 }))
                 await self._out.put(None)
+                return
+            if self.judging:
+                await self._out.put(json.dumps({
+                    "type": "wake-word-end",
+                    "wake_word_output": {"wake_word_phrase": "okay nabu",
+                                         "wake_word_audio_ms": self._wake_ms + 40},
+                }))
+            await self._out.put(json.dumps({"type": "stt-vad-start", "timestamp": 1600}))
 
     async def __aiter__(self):
         while True:
@@ -110,57 +139,86 @@ class _Tools(SpeakerTools):
         return {JONAS: "Jonas", SARAH: "Sarah"}
 
 
-def _proxy(tmp_path, en=(), de=None, tools=None, *, authority=None, de_verifies=True):
-    """A proxy whose verifiers hand out the given scripted runs in order;
-    None in a list means that connection is refused."""
-    queues = {f"ws://en:10900/run": list(en)}
+class _Model:
+    """A stand-in for a loaded wake word model."""
+
+    def __init__(self, accepted=True, score=9.0, delay=0.0):
+        self.accepted, self.value, self.delay = accepted, score, delay
+        self.windows: list[np.ndarray] = []
+
+    def score(self, samples, threshold=None, frames=None):
+        if self.delay:
+            time.sleep(self.delay)
+        self.windows.append(samples)
+        thr = threshold if threshold is not None else 8.0
+        return ModelScore(accepted=self.accepted if threshold is None else self.value >= thr,
+                          score=self.value, peak=self.value, threshold=thr, frames=2)
+
+
+def _proxy(tmp_path, en: _App | None = None, de: _App | None = None, tools=None, *,
+           authority=None):
+    """A proxy in front of scripted apps (an English one always: it endpoints)."""
+    en = en or _App()
+    apps = {"ws://en:10900/run": en}
     if de is not None:
-        queues["ws://de:10900/run"] = list(de)
+        apps["ws://de:10900/run"] = de
 
     async def connect(url):
-        queue = queues.get(url)
-        if not queue or queue[0] is None:
-            if queue:
-                queue.pop(0)
+        app = apps.get(url)
+        if app is None or app.refuse:
+            if app is not None:
+                app.refuse -= 1
             raise OSError("refused")
-        return queue.pop(0)
+        conn = _FakeApp(app)
+        app.connections.append(conn)
+        return conn
 
     async def info(url):
         return {"name": "Voice Support", "version": "0.2.1", "api_version": 1,
-                "wake_words": [{"id": "okay_nabu", "phrase": "okay nabu"}]}
+                "wake_words": [{"id": w, "phrase": w.replace("_", " ")} for w in en.knows]}
 
     proxy = WakeProxy(EN_URL, secondary_url=DE_URL if de is not None else None,
                       data_dir=tmp_path, tools=tools, connect=connect, fetch_info=info)
-    if de is not None and de_verifies:
-        proxy.verifies[DE] = {"okay_nabu"}
+    proxy.verifies[EN] = set(en.knows)
+    if de is not None:
+        proxy.verifies[DE] = set(de.knows)
     if authority:
         proxy.prints.update_settings(authority=authority)
     return proxy
 
 
-def _run_start(wake_ms: int | None = 1500) -> dict:
+def _add_model(proxy, model_id="satori-vsww-1", model=None, word="satori"):
+    model = model or _Model()
+    proxy.models.meta[model_id] = {"id": model_id, "kind": "vsww", "wake_word": word,
+                                   "name": model_id}
+    proxy.models.loaded[model_id] = model
+    return model
+
+
+def _run_start(wake_ms: int | None = 1500, phrase="Okay Nabu") -> dict:
     start = {"type": "run-start", "satellite_id": "assist_satellite.wohnzimmer",
              "silence_seconds": 0.7}
-    if wake_ms:
-        start.update(wake_word_phrase="Okay Nabu", wake_word_audio_ms=wake_ms)
+    if phrase:
+        start.update(wake_word_phrase=phrase, wake_word_audio_ms=wake_ms)
     return start
 
 
 def _chunk(value: int, ms: int = 100) -> bytes:
-    return bytes([value & 0xFF, 0]) * (ms * 16)
+    # Loud enough not to count as a satellite sending silence.
+    return bytes([value & 0xFF, 0x10]) * (ms * 16)
 
 
 def _audio(n: int = 30) -> bytes:
     return b"".join(_chunk(i) for i in range(n))
 
 
-def _drive(client, *, wake_ms=1500, chunks=30):
+def _drive(client, *, wake_ms=1500, chunks=30, phrase="Okay Nabu", audio=None):
     """Act as Home Assistant: start, stream, read the answers to the end."""
     events = []
     with client.websocket_connect("/run") as ws:
-        ws.send_text(json.dumps(_run_start(wake_ms)))
-        for i in range(chunks):
-            ws.send_bytes(_chunk(i))
+        ws.send_text(json.dumps(_run_start(wake_ms, phrase)))
+        for chunk in (audio if audio is not None else [_chunk(i) for i in range(chunks)]):
+            ws.send_bytes(chunk)
         events.append(json.loads(ws.receive_text()))
         if events[-1]["type"] != "wake-word-rejected":
             ws.send_text(json.dumps({"type": "audio-end"}))
@@ -173,15 +231,34 @@ def _settle(client, proxy):
     client.portal.call(proxy.wait_idle)
 
 
+def _types(events):
+    return [e["type"] for e in events]
+
+
 # --- /info -------------------------------------------------------------------
 
 
-def test_info_is_passed_through_under_murdocks_name(tmp_path):
+def test_info_lists_the_wake_words_murdock_checks(tmp_path):
     proxy = _proxy(tmp_path)
     with TestClient(proxy.build_app()) as client:
         info = client.get("/info").json()
-    assert info["api_version"] == 1 and info["name"] == "Murdock → Voice Support"
-    assert proxy.verifies[EN] == {"okay_nabu"}
+    assert info["api_version"] == 1 and info["name"] == "Murdock"
+    assert info["wake_words"] == [{"id": "okay_nabu", "phrase": "okay nabu"}]
+
+
+def test_a_wake_word_with_a_model_is_listed_and_one_without_a_usable_stage_is_not(tmp_path):
+    proxy = _proxy(tmp_path)
+    _add_model(proxy)
+    proxy.set_cascade("Satori", {"phrase": "Satori", "stages": [
+        {"kind": "model", "model": "satori-vsww-1", "role": "required"}]})
+    proxy.models.meta["luna-oww-1"] = {"id": "luna-oww-1", "kind": "oww"}
+    proxy.set_cascade("hey_luna", {"stages": [
+        {"kind": "model", "model": "luna-oww-1", "role": "required"},
+        {"kind": "voice", "role": "required"}]})
+    with TestClient(proxy.build_app()) as client:
+        words = client.get("/info").json()["wake_words"]
+    assert {"id": "satori", "phrase": "Satori"} in words
+    assert not any(w["id"] == "hey_luna" for w in words)   # model not loaded
 
 
 def test_info_without_the_app_is_a_503(tmp_path):
@@ -194,8 +271,6 @@ def test_info_without_the_app_is_a_503(tmp_path):
 
 
 def test_a_recent_info_stands_in_while_the_app_is_away(tmp_path, monkeypatch):
-    import wyoming_murdock.wake_proxy as mod
-
     state = {"up": True}
 
     async def info(url):
@@ -208,7 +283,8 @@ def test_a_recent_info_stands_in_while_the_app_is_away(tmp_path, monkeypatch):
     with TestClient(proxy.build_app()) as client:
         assert client.get("/info").status_code == 200
         state["up"] = False
-        assert client.get("/info").json()["wake_words"] == [{"id": "okay_nabu"}]
+        assert client.get("/info").json()["wake_words"] == [
+            {"id": "okay_nabu", "phrase": "okay nabu"}]
     again = WakeProxy(EN_URL, data_dir=tmp_path, fetch_info=info)
     with TestClient(again.build_app()) as client:
         assert client.get("/info").status_code == 200
@@ -216,145 +292,281 @@ def test_a_recent_info_stands_in_while_the_app_is_away(tmp_path, monkeypatch):
         assert client.get("/info").status_code == 503
 
 
-# --- one verifier --------------------------------------------------------------
+# --- the endpointer and one verifier -------------------------------------------------
 
 
-def test_an_accepted_run_is_relayed_unchanged(tmp_path):
-    app = _FakeApp("accepted")
+def test_an_accepted_wake_word_reaches_home_assistant_with_the_commands_end(tmp_path):
+    en = _App("accepted")
     tools = _Tools()
-    proxy = _proxy(tmp_path, en=[app], tools=tools)
+    proxy = _proxy(tmp_path, en=en, tools=tools)
     with TestClient(proxy.build_app()) as client:
         events = _drive(client)
         _settle(client, proxy)
-    assert [e["type"] for e in events] == ["wake-word-end", "stt-vad-start", "stt-vad-end"]
-    assert app.received_text[0] == _run_start()
-    assert app.received_text[-1] == {"type": "audio-end"}
-    assert bytes(app.received_audio) == _audio()
+    assert _types(events) == ["wake-word-end", "stt-vad-start", "stt-vad-end"]
+    # The verifier's boundary is the one Home Assistant gets.
+    assert events[0]["wake_word_output"]["wake_word_audio_ms"] == 1540
+    # The app endpoints without the wake word to judge, and gets every byte.
+    endpointer = en.endpointer
+    assert endpointer.received_text[0] == {**_run_start(), "wake_word_phrase": None}
+    assert endpointer.received_text[-1] == {"type": "audio-end"}
+    assert bytes(endpointer.received_audio) == _audio()
+    # The wake word is judged on a connection of its own, with the phrase.
+    [judge] = en.judged
+    assert judge.received_text[0] == _run_start()
     [clip] = tools.wake_clips
     assert len(clip) == 1500 * _BYTES_PER_MS
     [row] = proxy.records
     assert row["verdict"] == "accepted" and row["en"] == "accepted" and row["de"] is None
-    assert row["vad_end_ms"] == 2500
+    assert row["mode"] == "cascade" and row["authority"] == "remote:en"
+    assert row["vad_end_ms"] == 2500 and row["boundary_ms"] == 1540
+    assert [s["id"] for s in row["stages"]] == ["remote:en", "voice"]
 
 
 def test_without_the_app_the_run_is_closed_so_home_assistant_falls_back(tmp_path):
-    proxy = _proxy(tmp_path, en=[None], tools=_Tools())
+    proxy = _proxy(tmp_path, en=_App(refuse=1), tools=_Tools())
     with TestClient(proxy.build_app()) as client:
         with client.websocket_connect("/run") as ws:
+            ws.send_text(json.dumps(_run_start()))
             with pytest.raises(Exception):
                 ws.receive_text()
         _settle(client, proxy)
     assert proxy.records[0]["upstream_failed"] is True
 
 
-def test_a_run_without_a_wake_word_is_relayed_but_not_checked(tmp_path):
+def test_a_run_without_a_wake_word_is_only_endpointed(tmp_path):
     tools = _Tools()
-    proxy = _proxy(tmp_path, en=[_FakeApp()], tools=tools)
+    en = _App()
+    proxy = _proxy(tmp_path, en=en, tools=tools)
     with TestClient(proxy.build_app()) as client:
         with client.websocket_connect("/run") as ws:
-            ws.send_text(json.dumps(_run_start(wake_ms=None)))
+            ws.send_text(json.dumps(_run_start(phrase=None)))
             for i in range(5):
                 ws.send_bytes(_chunk(i))
             ws.send_text(json.dumps({"type": "audio-end"}))
-            assert json.loads(ws.receive_text())["type"] == "stt-vad-end"
+            events = [json.loads(ws.receive_text())]
+            while events[-1]["type"] != "stt-vad-end":
+                events.append(json.loads(ws.receive_text()))
         _settle(client, proxy)
-    assert tools.wake_clips == [] and proxy.records[0]["clip"] is None
+    assert _types(events) == ["stt-vad-start", "stt-vad-end"]
+    assert en.judged == [] and tools.wake_clips == []
+    assert proxy.records[0]["clip"] is None and proxy.records[0]["mode"] == "none"
 
 
 # --- two verifiers -----------------------------------------------------------------
 
 
-def test_the_german_verifier_hears_everything_and_only_the_log_hears_it(tmp_path):
-    en = _FakeApp("accepted")
-    de = _FakeApp("rejected", reason="confusable: 'na du'")
-    proxy = _proxy(tmp_path, en=[en], de=[de], tools=_Tools())
+def test_with_english_authority_german_is_only_heard_in_the_log(tmp_path):
+    en = _App("accepted")
+    de = _App(("rejected", "confusable: 'na du'"))
+    proxy = _proxy(tmp_path, en=en, de=de, tools=_Tools())
     with TestClient(proxy.build_app()) as client:
         events = _drive(client)
         _settle(client, proxy)
-    # English is the authority: Home Assistant hears it alone.
-    assert [e["type"] for e in events] == ["wake-word-end", "stt-vad-start", "stt-vad-end"]
-    assert de.received_text[0] == _run_start()
-    assert bytes(de.received_audio).startswith(_audio()[:1500 * _BYTES_PER_MS])
+    assert _types(events) == ["wake-word-end", "stt-vad-start", "stt-vad-end"]
+    [judge] = de.judged
+    assert judge.received_text[0] == _run_start()
+    assert bytes(judge.received_audio).startswith(_audio()[:1500 * _BYTES_PER_MS])
     [row] = proxy.records
     assert (row["en"], row["de"], row["de_reason"]) == ("accepted", "rejected",
                                                         "confusable: 'na du'")
-    assert row["verdict"] == "accepted" and row["authority"] == EN
+    assert row["verdict"] == "accepted" and row["authority"] == "remote:en"
 
 
 def test_with_german_authority_home_assistant_hears_the_german_verdict(tmp_path):
-    """English refuses the German "Nabu" as "namu"; German accepts it, and
-    its command boundaries are the ones Home Assistant gets."""
-    en = _FakeApp("rejected", reason="confusable: 'namu'")
-    de = _FakeApp("accepted", vad_end=3100)
-    proxy = _proxy(tmp_path, en=[en], de=[de], tools=_Tools(), authority=DE)
+    """English refuses the German "Nabu" as "namu"; German accepts it."""
+    en = _App(("rejected", "confusable: 'namu'"), vad_end=3100)
+    de = _App("accepted")
+    proxy = _proxy(tmp_path, en=en, de=de, tools=_Tools(), authority=DE)
     with TestClient(proxy.build_app()) as client:
         events = _drive(client)
         _settle(client, proxy)
     assert events[0]["type"] == "wake-word-end"
     assert events[-1] == {"type": "stt-vad-end", "timestamp": 3100}
-    # Every byte reached the German verifier even after English let go.
-    assert bytes(de.received_audio) == _audio()
+    # The run went on to the end even though English judged it lost.
+    assert bytes(en.endpointer.received_audio) == _audio()
     [row] = proxy.records
-    assert row["authority"] == DE and row["verdict"] == "accepted"
+    assert row["authority"] == "remote:de" and row["verdict"] == "accepted"
     assert row["en"] == "rejected" and row["vad_end_ms"] == 3100
 
 
 def test_german_authority_refuses_what_german_refuses(tmp_path):
-    en = _FakeApp("accepted")
-    de = _FakeApp("rejected", reason="confusable: 'na du'")
-    proxy = _proxy(tmp_path, en=[en], de=[de], tools=_Tools(), authority=DE)
+    en = _App("accepted")
+    de = _App(("rejected", "confusable: 'na du'"))
+    proxy = _proxy(tmp_path, en=en, de=de, tools=_Tools(), authority=DE)
     with TestClient(proxy.build_app()) as client:
         events = _drive(client)
         _settle(client, proxy)
     assert events == [{"type": "wake-word-rejected",
-                       "wake_word_output": {"wake_word_phrase": "okay nabu",
+                       "wake_word_output": {"wake_word_phrase": "Okay Nabu",
                                             "reason": "confusable: 'na du'"}}]
-    assert proxy.records[0]["verdict"] == "rejected"
+    [row] = proxy.records
+    assert row["verdict"] == "rejected" and row["reason"] == "confusable: 'na du'"
 
 
 def test_a_long_command_outlives_the_other_verifiers_refusal(tmp_path):
-    """The German verifier refuses and hangs up at once; the English
-    authority's run must go on to the end of the command."""
-    en = _FakeApp("accepted", vad_end=9000)
-    de = _FakeApp("rejected", reason="last")
-    proxy = _proxy(tmp_path, en=[en], de=[de], tools=_Tools())
+    en = _App("accepted", vad_end=9000)
+    de = _App(("rejected", "last"))
+    proxy = _proxy(tmp_path, en=en, de=de, tools=_Tools())
     with TestClient(proxy.build_app()) as client:
         events = _drive(client, chunks=90)
         _settle(client, proxy)
     assert events[-1] == {"type": "stt-vad-end", "timestamp": 9000}
-    assert bytes(en.received_audio) == _audio(90)
+    assert bytes(en.endpointer.received_audio) == _audio(90)
 
 
 def test_a_wake_word_german_does_not_verify_goes_by_english(tmp_path):
-    proxy = _proxy(tmp_path, en=[_FakeApp("accepted")],
-                   de=[_FakeApp("rejected", reason="x")], tools=_Tools(),
-                   authority=DE, de_verifies=False)
+    de = _App(("rejected", "x"), knows=())
+    proxy = _proxy(tmp_path, en=_App("accepted"), de=de, tools=_Tools(), authority=DE)
     with TestClient(proxy.build_app()) as client:
         events = _drive(client)
         _settle(client, proxy)
     assert events[0]["type"] == "wake-word-end"
-    assert proxy.records[0]["authority"] == EN
+    assert proxy.records[0]["authority"] == "remote:en"
+    assert de.connections == []
 
 
-def test_without_the_german_verifier_english_decides(tmp_path):
-    proxy = _proxy(tmp_path, en=[_FakeApp("accepted")], de=[None], tools=_Tools(),
+def test_without_the_german_verifier_english_stands_in(tmp_path):
+    proxy = _proxy(tmp_path, en=_App("accepted"), de=_App(refuse=99), tools=_Tools(),
                    authority=DE)
     with TestClient(proxy.build_app()) as client:
         events = _drive(client)
         _settle(client, proxy)
     assert events[0]["type"] == "wake-word-end"
     [row] = proxy.records
-    assert row["authority"] == EN and row["de"] is None
+    assert row["authority"] == "remote:en" and row["de"] is None
+    assert row["stages"][0] == {"id": "remote:de", "kind": "remote", "role": "required",
+                                "verdict": "error", "reason": "unreachable",
+                                "ms": row["stages"][0]["ms"]}
+
+
+# --- cascades with models ---------------------------------------------------------------
+
+
+def _satori(proxy, *stages):
+    return proxy.set_cascade("satori", {"phrase": "Satori", "stages": list(stages)})
+
+
+def test_a_model_refuses_and_the_command_never_starts(tmp_path):
+    en = _App()
+    proxy = _proxy(tmp_path, en=en, tools=_Tools())
+    model = _add_model(proxy, model=_Model(accepted=False, score=3.2))
+    _satori(proxy, {"kind": "model", "model": "satori-vsww-1", "role": "required"})
+    with TestClient(proxy.build_app()) as client:
+        events = _drive(client, phrase="Satori")
+        _settle(client, proxy)
+    assert events == [{"type": "wake-word-rejected", "wake_word_output": {
+        "wake_word_phrase": "Satori", "reason": "model:satori-vsww-1: 3.2"}}]
+    # It heard the wake word and 300 ms past the detection.
+    [window] = model.windows
+    assert len(window) == (1500 + 300) * 16
+    [row] = proxy.records
+    assert row["verdict"] == "rejected" and row["authority"] == "model:satori-vsww-1"
+    assert row["stages"][0]["score"] == 3.2 and row["stages"][0]["verdict"] == "rejected"
+    # Nobody verified Satori elsewhere, nobody was asked.
+    assert en.judged == []
+
+
+def test_a_model_accepts_and_the_endpointers_events_follow(tmp_path):
+    proxy = _proxy(tmp_path, tools=_Tools())
+    _add_model(proxy)
+    _satori(proxy, {"kind": "model", "model": "satori-vsww-1", "role": "required"},
+            {"kind": "voice", "role": "advisory"})
+    with TestClient(proxy.build_app()) as client:
+        events = _drive(client, phrase="Satori")
+        _settle(client, proxy)
+    assert _types(events) == ["wake-word-end", "stt-vad-start", "stt-vad-end"]
+    assert events[0]["wake_word_output"]["wake_word_audio_ms"] == 1500
+    [row] = proxy.records
+    assert row["verdict"] == "accepted"
+    assert [(s["id"], s["verdict"]) for s in row["stages"]] == [
+        ("model:satori-vsww-1", "accepted"), ("voice", "skipped")]
+
+
+def test_an_advisory_model_only_watches(tmp_path):
+    """A new model can be tried on every real wake word before it decides."""
+    proxy = _proxy(tmp_path, tools=_Tools())
+    _add_model(proxy, model=_Model(accepted=False, score=1.0))
+    _satori(proxy, {"kind": "model", "model": "satori-vsww-1", "role": "advisory"})
+    with TestClient(proxy.build_app()) as client:
+        events = _drive(client, phrase="Satori")
+        _settle(client, proxy)
+    assert events[0]["type"] == "wake-word-end"
+    [row] = proxy.records
+    assert row["verdict"] == "accepted" and row["authority"] == "unverified"
+    assert row["stages"][0]["verdict"] == "rejected"
+
+
+def test_a_model_and_a_verifier_both_required(tmp_path):
+    de = _App("accepted", knows=("satori",))
+    proxy = _proxy(tmp_path, de=de, tools=_Tools())
+    _add_model(proxy, model=_Model(accepted=False, score=5.0))
+    _satori(proxy, {"kind": "remote", "source": "de", "role": "required"},
+            {"kind": "model", "model": "satori-vsww-1", "role": "required"})
+    with TestClient(proxy.build_app()) as client:
+        events = _drive(client, phrase="Satori")
+        _settle(client, proxy)
+    assert events[0]["type"] == "wake-word-rejected"
+    [row] = proxy.records
+    assert row["de"] == "accepted" and row["authority"] == "model:satori-vsww-1"
+
+
+def test_a_stage_too_slow_for_home_assistant_does_not_refuse(tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "_VERDICT_DEADLINE_SECONDS", 0.2)
+    proxy = _proxy(tmp_path, tools=_Tools())
+    _add_model(proxy, model=_Model(accepted=False, score=1.0, delay=0.6))
+    _satori(proxy, {"kind": "model", "model": "satori-vsww-1", "role": "required"})
+    with TestClient(proxy.build_app()) as client:
+        with client.websocket_connect("/run") as ws:
+            ws.send_text(json.dumps(_run_start(phrase="Satori")))
+            for i in range(30):
+                ws.send_bytes(_chunk(i))
+            first = json.loads(ws.receive_text())
+            # Home Assistant stays a moment (the test client would cancel
+            # the run the instant it leaves; a real server lets it finish).
+            time.sleep(0.8)
+        _settle(client, proxy)
+    assert first["type"] == "wake-word-end"
+    [row] = proxy.records
+    assert row["authority"] == "unverified"
+    # The late answer is still in the log.
+    assert row["stages"][0]["verdict"] == "rejected"
+    assert row["stages"][0]["detail"]["late"] is True
+
+
+def test_a_listed_wake_word_without_usable_wake_audio_is_accepted_at_once(tmp_path):
+    proxy = _proxy(tmp_path, tools=_Tools())
+    model = _add_model(proxy, model=_Model(accepted=False))
+    _satori(proxy, {"kind": "model", "model": "satori-vsww-1", "role": "required"})
+    with TestClient(proxy.build_app()) as client:
+        short = _drive(client, phrase="Satori", wake_ms=200)
+        silent = _drive(client, phrase="Satori", audio=[b"\x00\x00" * 1600] * 30)
+        _settle(client, proxy)
+    assert short[0]["type"] == silent[0]["type"] == "wake-word-end"
+    assert [(r["mode"], r["reason"]) for r in proxy.records] == [
+        ("unverified", "no wake word audio"), ("unverified", "silent wake word audio")]
+    assert model.windows == []
+
+
+def test_a_broken_model_never_refuses(tmp_path):
+    proxy = _proxy(tmp_path, tools=_Tools())
+    _add_model(proxy)
+    _satori(proxy, {"kind": "model", "model": "satori-vsww-1", "role": "required"})
+    proxy.models.errors["satori-vsww-1"] = "file damaged"
+    # Not loaded: Satori is no longer listed, Home Assistant waits for nothing.
+    assert proxy.listed_wake_words() == [{"id": "okay_nabu", "phrase": "okay nabu"}]
+    with TestClient(proxy.build_app()) as client:
+        events = _drive(client, phrase="Satori")
+        _settle(client, proxy)
+    assert _types(events) == ["stt-vad-start", "stt-vad-end"]
+    assert proxy.records[0]["mode"] == "none"
 
 
 # --- labels, comparison and replay --------------------------------------------------
 
 
 def test_a_label_window_marks_the_runs_and_the_comparison_counts_them(tmp_path):
-    proxy = _proxy(tmp_path, en=[_FakeApp("rejected", reason="confusable: 'namu'"),
-                                 _FakeApp("accepted")],
-                   de=[_FakeApp("accepted"), _FakeApp("rejected", reason="confusable")],
-                   tools=_Tools())
+    proxy = _proxy(tmp_path, en=_App(("rejected", "confusable: 'namu'"), "accepted"),
+                   de=_App("accepted", ("rejected", "confusable")), tools=_Tools())
     proxy.open_label_window("wake", 60)
     with TestClient(proxy.build_app()) as client:
         _drive(client)
@@ -369,7 +581,7 @@ def test_a_label_window_marks_the_runs_and_the_comparison_counts_them(tmp_path):
 
 
 def test_past_runs_can_be_labelled_by_time(tmp_path):
-    proxy = _proxy(tmp_path, en=[_FakeApp("accepted")], tools=_Tools())
+    proxy = _proxy(tmp_path, en=_App("accepted"), tools=_Tools())
     with TestClient(proxy.build_app()) as client:
         _drive(client)
         _settle(client, proxy)
@@ -381,24 +593,55 @@ def test_past_runs_can_be_labelled_by_time(tmp_path):
 
 
 def test_stored_clips_replay_through_a_verifier(tmp_path):
-    proxy = _proxy(tmp_path, en=[_FakeApp("accepted"), _FakeApp("rejected", reason="r")],
-                   de=[_FakeApp("accepted"), _FakeApp("accepted")], tools=_Tools())
+    proxy = _proxy(tmp_path, en=_App("accepted", ("rejected", "r")),
+                   de=_App("accepted", "accepted"), tools=_Tools())
     with TestClient(proxy.build_app()) as client:
         _drive(client)
         _drive(client)
         _settle(client, proxy)
         proxy.label_range("wake", "0", "9")
         # Replay against a verifier that now refuses the first and takes the second.
-        replays = [_FakeApp("rejected", reason="confusable"), _FakeApp("accepted")]
+        replay = _App(("rejected", "confusable"), "accepted")
 
         async def connect(url):
-            return replays.pop(0)
+            conn = _FakeApp(replay)
+            replay.connections.append(conn)
+            return conn
 
         proxy._connect = connect
         result = client.portal.call(lambda: proxy.replay("de", label="wake"))
     assert result["summary"] == {"wake": {"runs": 2, "accepted": 1, "rejected": 1,
                                           "no_verdict": 0}}
     assert [r["recorded"] for r in result["results"]] == ["accepted", "accepted"]
+
+
+def test_a_model_is_evaluated_on_the_stored_wake_words(tmp_path):
+    """Before a model decides anything: what would it have made of the
+    labelled clips, and which threshold keeps every real wake word?"""
+    proxy = _proxy(tmp_path, en=_App("accepted", "accepted", "accepted"), tools=_Tools())
+    with TestClient(proxy.build_app()) as client:
+        for _ in range(3):
+            _drive(client)
+        _settle(client, proxy)
+    clips = [r["clip"] for r in proxy.history()]
+    proxy._relabel("wake", lambda r: r["clip"] in clips[:2])
+    proxy._relabel("false", lambda r: r["clip"] == clips[2])
+    scores = iter([9.5, 8.6, 4.0])
+
+    class _Scripted(_Model):
+        def score(self, samples, threshold=None, frames=None):
+            self.value = next(scores)
+            return super().score(samples, threshold, frames)
+
+    _add_model(proxy, model=_Scripted())
+    result = asyncio.run(proxy.evaluate(
+        [{"kind": "model", "model": "satori-vsww-1", "threshold": 8.0}]))
+    assert [r["verdict"] for r in result["results"]] == ["accepted", "accepted", "rejected"]
+    assert result["summary"] == {"wake": {"runs": 2, "accepted": 2, "rejected": 0},
+                                 "false": {"runs": 1, "accepted": 0, "rejected": 1}}
+    thresholds = result["thresholds"]["model:satori-vsww-1"]
+    assert thresholds["keeps_every_wake"] == 8.6
+    assert thresholds["false_caught_there"] == 1 == thresholds["false_labelled"]
 
 
 # --- "that was a false alarm" -----------------------------------------------------------
@@ -410,7 +653,7 @@ def _learning_tools():
 
 
 def test_a_false_alarm_reported_afterwards_labels_the_last_run_and_unlearns_it(tmp_path):
-    proxy = _proxy(tmp_path, en=[_FakeApp("accepted")], tools=_learning_tools())
+    proxy = _proxy(tmp_path, en=_App("accepted"), tools=_learning_tools())
     with TestClient(proxy.build_app()) as client:
         _drive(client)
         _settle(client, proxy)
@@ -425,7 +668,7 @@ def test_a_false_alarm_reported_afterwards_labels_the_last_run_and_unlearns_it(t
 def test_a_false_alarm_said_into_the_run_itself_labels_that_run(tmp_path):
     """"Fehlalarm" is the command of the false run: the label reaches it
     while it is still in progress, and it teaches no voiceprint."""
-    proxy = _proxy(tmp_path, en=[_FakeApp("accepted")], tools=_learning_tools())
+    proxy = _proxy(tmp_path, en=_App("accepted"), tools=_learning_tools())
     with TestClient(proxy.build_app()) as client:
         with client.websocket_connect("/run") as ws:
             ws.send_text(json.dumps(_run_start()))
@@ -445,8 +688,7 @@ def test_a_false_alarm_said_into_the_run_itself_labels_that_run(tmp_path):
 def test_a_missed_wake_word_labels_the_last_refusal(tmp_path):
     """Refused, then said again and accepted to report it: the refusal is
     the one that was meant."""
-    proxy = _proxy(tmp_path, en=[_FakeApp("rejected", reason="confusable"),
-                                 _FakeApp("accepted")], tools=_Tools())
+    proxy = _proxy(tmp_path, en=_App(("rejected", "confusable"), "accepted"), tools=_Tools())
     with TestClient(proxy.build_app()) as client:
         _drive(client)
         _drive(client)
@@ -457,7 +699,7 @@ def test_a_missed_wake_word_labels_the_last_refusal(tmp_path):
 
 
 def test_nothing_recent_is_nothing_to_label(tmp_path):
-    proxy = _proxy(tmp_path, en=[_FakeApp("accepted")], tools=_Tools())
+    proxy = _proxy(tmp_path, en=_App("accepted"), tools=_Tools())
     with TestClient(proxy.build_app()) as client:
         _drive(client)
         _settle(client, proxy)
@@ -502,8 +744,8 @@ def test_a_bad_mqtt_label_request_says_why():
 
 
 def test_the_report_counts_false_alarms_and_misses_per_day(tmp_path):
-    proxy = _proxy(tmp_path, en=[_FakeApp("accepted"), _FakeApp("rejected", reason="c"),
-                                 _FakeApp("accepted")], tools=_Tools())
+    proxy = _proxy(tmp_path, en=_App("accepted", ("rejected", "c"), "accepted"),
+                   tools=_Tools())
     with TestClient(proxy.build_app()) as client:
         for _ in range(3):
             _drive(client)
@@ -521,21 +763,19 @@ def test_the_report_counts_false_alarms_and_misses_per_day(tmp_path):
 
 
 def test_an_accepted_wake_word_teaches_the_commands_speaker(tmp_path):
-    tools = _Tools(command=SpeakerView(speaker="Jonas", speaker_id=JONAS, distance=0.12,
-                                       threshold=0.35, is_match=True))
-    proxy = _proxy(tmp_path, en=[_FakeApp("accepted")], tools=tools)
+    tools = _learning_tools()
+    proxy = _proxy(tmp_path, en=_App("accepted"), tools=tools)
     with TestClient(proxy.build_app()) as client:
         _drive(client)
         _settle(client, proxy)
     [command] = tools.commands
-    assert len(command) == (2500 - 1500) * _BYTES_PER_MS
+    # From the verified end of the wake word to the end of the command.
+    assert len(command) == (2500 - 1540) * _BYTES_PER_MS
     assert proxy.records[0]["learnt"] == "Jonas (auto, 1)"
 
 
 def test_a_false_alarm_teaches_nothing_even_if_accepted(tmp_path):
-    tools = _Tools(command=SpeakerView(speaker="Jonas", speaker_id=JONAS, distance=0.12,
-                                       threshold=0.35, is_match=True))
-    proxy = _proxy(tmp_path, en=[_FakeApp("accepted")], tools=tools)
+    proxy = _proxy(tmp_path, en=_App("accepted"), tools=_learning_tools())
     proxy.open_label_window("false", 60)
     with TestClient(proxy.build_app()) as client:
         _drive(client)
@@ -544,14 +784,28 @@ def test_a_false_alarm_teaches_nothing_even_if_accepted(tmp_path):
 
 
 def test_an_enrolment_window_takes_even_refused_wake_words(tmp_path):
-    proxy = _proxy(tmp_path, en=[_FakeApp("rejected", reason="confusable: 'namu'")],
-                   tools=_Tools())
+    proxy = _proxy(tmp_path, en=_App(("rejected", "confusable: 'namu'")), tools=_Tools())
     proxy.prints.open_window(SARAH, "Sarah", 60)
     with TestClient(proxy.build_app()) as client:
         _drive(client)
         _settle(client, proxy)
     [row] = proxy.records
     assert row["learnt"] == "Sarah (enrolment, 1)" and row["label"] == "wake"
+
+
+def test_a_voice_stage_can_be_required(tmp_path):
+    """Only enrolled voices wake it — a stage, not a default."""
+    proxy = _proxy(tmp_path, tools=_Tools(wake_vec=(0.0, 1.0, 0.0)))
+    for _ in range(5):
+        proxy.prints.add(JONAS, "Jonas", np.array([1.0, 0.0, 0.0]), source="enroll")
+    _add_model(proxy)
+    _satori(proxy, {"kind": "model", "model": "satori-vsww-1", "role": "required"},
+            {"kind": "voice", "role": "required"})
+    with TestClient(proxy.build_app()) as client:
+        events = _drive(client, phrase="Satori")
+        _settle(client, proxy)
+    assert events[0]["type"] == "wake-word-rejected"
+    assert proxy.records[0]["authority"] == "voice"
 
 
 def test_voiceprints_need_a_margin_to_the_next_person(tmp_path):
@@ -585,7 +839,7 @@ def _api(proxy):
 def test_the_api_switches_the_authority_only_to_a_configured_verifier(tmp_path):
     with _api(_proxy(tmp_path)) as client:
         assert client.patch("/api/wake/settings", json={"authority": "de"}).status_code == 400
-    with _api(_proxy(tmp_path, de=[])) as client:
+    with _api(_proxy(tmp_path, de=_App())) as client:
         assert client.patch("/api/wake/settings",
                             json={"authority": "de"}).json()["authority"] == "de"
 
@@ -605,7 +859,7 @@ def test_the_api_opens_windows_and_labels_by_time(tmp_path):
 
 
 def test_the_api_labels_the_last_run_and_reports(tmp_path):
-    proxy = _proxy(tmp_path, en=[_FakeApp("accepted")], tools=_Tools())
+    proxy = _proxy(tmp_path, en=_App("accepted"), tools=_Tools())
     with TestClient(proxy.build_app()) as client:
         _drive(client)
         _settle(client, proxy)
@@ -614,6 +868,48 @@ def test_the_api_labels_the_last_run_and_reports(tmp_path):
         assert client.post("/api/wake/label-last", json={"label": "false"}
                            ).json()["label"] == "false"
         assert client.get("/api/wake/report").json()["totals"]["false_alarms_through"] == 1
+
+
+def test_the_api_configures_cascades_and_guards_models_in_use(tmp_path):
+    proxy = _proxy(tmp_path, de=_App(), tools=_Tools())
+    _add_model(proxy)
+    with _api(proxy) as client:
+        bad = client.put("/api/wake/cascade/satori", json={"stages": [
+            {"kind": "model", "model": "nope"}]})
+        assert bad.status_code == 400
+        saved = client.put("/api/wake/cascade/Satori", json={"phrase": "Satori", "stages": [
+            {"kind": "model", "model": "satori-vsww-1", "role": "required", "threshold": 8.5},
+            {"kind": "remote", "source": "de", "role": "advisory"}]}).json()
+        assert saved["id"] == "satori" and saved["stages"][0]["threshold"] == 8.5
+        status = client.get("/api/wake/cascade").json()
+        words = {w["id"]: w for w in status["words"]}
+        assert words["satori"]["listed"] and words["satori"]["source"] == "configured"
+        assert words["okay_nabu"]["source"] == "auto"
+        assert client.delete("/api/wake/models/satori-vsww-1").status_code == 409
+        assert client.delete("/api/wake/cascade/satori").json() == {"reset": "satori"}
+        assert client.delete("/api/wake/models/satori-vsww-1").json() == {
+            "removed": "satori-vsww-1"}
+
+
+def test_the_api_takes_model_uploads(tmp_path, monkeypatch):
+    proxy = _proxy(tmp_path)
+    received = {}
+
+    async def add(files, *, name=None, wake_word=None):
+        received.update(files=files, name=name, wake_word=wake_word)
+        if wake_word == "bad":
+            raise ValueError("microWakeWord models (.tflite) cannot be checked here yet")
+        return {"id": "satori-oww-1"}
+
+    monkeypatch.setattr(proxy.models, "add", add)
+    with _api(proxy) as client:
+        ok = client.post("/api/wake/models", data={"wake_word": "satori"},
+                         files=[("files", ("satori.onnx", b"onnx-bytes"))])
+        assert ok.json() == {"id": "satori-oww-1"}
+        assert received["files"] == [("satori.onnx", b"onnx-bytes")]
+        bad = client.post("/api/wake/models", data={"wake_word": "bad"},
+                          files=[("files", ("satori.tflite", b"x"))])
+        assert bad.status_code == 400 and "microWakeWord" in bad.json()["detail"]
 
 
 def test_the_api_is_absent_without_the_proxy():

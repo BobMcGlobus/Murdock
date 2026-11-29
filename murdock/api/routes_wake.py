@@ -1,4 +1,4 @@
-"""The wake word proxy: verifiers, labels, voiceprints and calibration.
+"""The wake word proxy: cascades, models, labels, voiceprints, calibration.
 
 Experimental, and only there when the proxy runs (``WAKE_PROXY_UPSTREAM``).
 Behind the web API's authentication like every other route.
@@ -6,9 +6,9 @@ Behind the web API's authentication like every other route.
 
 from __future__ import annotations
 
-from typing import Literal, Optional, Union
+from typing import List, Literal, Optional, Union
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
 from murdock.core.context import AppContext
@@ -155,3 +155,129 @@ async def forget(speaker_id: int, ctx: AppContext = Depends(get_context)):
     if not _proxy(ctx).prints.remove(speaker_id):
         raise HTTPException(status_code=404, detail="no wake voiceprint for that speaker")
     return {"removed": speaker_id}
+
+
+# --- cascades and models ------------------------------------------------------
+
+
+class StageIn(BaseModel):
+    kind: Literal["model", "remote", "voice"]
+    role: Literal["required", "fallback", "advisory", "off"] = "required"
+    model: Optional[str] = None
+    source: Optional[Literal["en", "de"]] = None
+    threshold: Optional[float] = None
+    frames: Optional[int] = Field(default=None, ge=1, le=10)
+
+
+class CascadeIn(BaseModel):
+    phrase: Optional[str] = Field(default=None, max_length=60)
+    enabled: bool = True
+    tail_ms: int = Field(default=300, ge=0, le=1000)
+    stages: List[StageIn] = Field(default_factory=list, max_length=8)
+
+
+class EvaluateIn(BaseModel):
+    """Either one model (with an optional threshold to try) or a wake word's
+    whole cascade, on the stored clips."""
+
+    model: Optional[str] = None
+    threshold: Optional[float] = None
+    frames: Optional[int] = Field(default=None, ge=1, le=10)
+    wake_word: Optional[str] = None
+    cascade: bool = False
+    label: Optional[Literal["wake", "false"]] = None
+    limit: int = Field(default=100, ge=1, le=300)
+
+
+@router.get("/cascade")
+async def cascade_status(ctx: AppContext = Depends(get_context)):
+    """Every wake word Murdock knows, its cascade and whether Home Assistant
+    is told about it; the uploaded models."""
+    return _proxy(ctx).cascade_status()
+
+
+@router.put("/cascade/{wake_word}")
+async def set_cascade(wake_word: str, body: CascadeIn, ctx: AppContext = Depends(get_context)):
+    data = body.model_dump()
+    data["stages"] = [{k: v for k, v in s.items() if v is not None} for s in data["stages"]]
+    try:
+        return _proxy(ctx).set_cascade(wake_word, data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/cascade/{wake_word}")
+async def reset_cascade(wake_word: str, ctx: AppContext = Depends(get_context)):
+    """Back to the cascade made up from the verifiers (or none)."""
+    if not _proxy(ctx).cascade.remove(wake_word):
+        raise HTTPException(status_code=404, detail="no configured cascade for that wake word")
+    return {"reset": wake_word}
+
+
+@router.get("/models")
+async def list_models(ctx: AppContext = Depends(get_context)):
+    return _proxy(ctx).models.list()
+
+
+@router.post("/models")
+async def upload_model(
+    files: List[UploadFile] = File(...),
+    name: Optional[str] = Form(default=None),
+    wake_word: Optional[str] = Form(default=None),
+    ctx: AppContext = Depends(get_context),
+):
+    """An openWakeWord ``.onnx``, or a vsWakeWord ``.onnx`` with its ``.json``."""
+    from wyoming_murdock.wake_cascade import MAX_UPLOAD_BYTES
+
+    proxy = _proxy(ctx)
+    received = []
+    for upload in files:
+        data = await upload.read(MAX_UPLOAD_BYTES + 1)
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail=f"{upload.filename} is too large")
+        received.append((upload.filename or "", data))
+    try:
+        return await proxy.models.add(received, name=name, wake_word=wake_word)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/models/{model_id}")
+async def delete_model(model_id: str, ctx: AppContext = Depends(get_context)):
+    proxy = _proxy(ctx)
+    used = proxy.models_in_use(model_id)
+    if used:
+        raise HTTPException(status_code=409,
+                            detail=f"still in the cascade of {', '.join(used)}")
+    if not proxy.models.remove(model_id):
+        raise HTTPException(status_code=404, detail="no such model")
+    return {"removed": model_id}
+
+
+@router.post("/evaluate")
+async def evaluate(body: EvaluateIn, ctx: AppContext = Depends(get_context)):
+    """Judge the stored wake words with a model or a cascade, offline."""
+    proxy = _proxy(ctx)
+    if body.cascade:
+        config = proxy.config_for(body.wake_word)
+        if config is None:
+            raise HTTPException(status_code=404, detail="no cascade for that wake word")
+        stages, tail = config["stages"], config.get("tail_ms", 300)
+    elif body.model:
+        if body.model not in proxy.models.meta:
+            raise HTTPException(status_code=404, detail="no such model")
+        stage = {"kind": "model", "model": body.model, "role": "required"}
+        if body.threshold is not None:
+            stage["threshold"] = body.threshold
+        if body.frames is not None:
+            stage["frames"] = body.frames
+        # Without a wake word, every stored one: how a model takes the
+        # others is how it takes things that only sound like its own.
+        stages, tail = [stage], 300
+    else:
+        raise HTTPException(status_code=400, detail="name a model, or a wake word's cascade")
+    try:
+        return await proxy.evaluate(stages, wake_word=body.wake_word, label=body.label,
+                                    limit=body.limit, tail_ms=tail)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

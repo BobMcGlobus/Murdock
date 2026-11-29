@@ -1,39 +1,49 @@
-"""Murdock between Home Assistant and its wake word verifiers.
+"""Murdock as Home Assistant's wake word verifier.
 
 Home Assistant 2026.12 (Labs: "Next-generation voice") sends every voice
-run to the Voice Support app: the wake word audio a satellite buffered
-before its detection, then the command, so the app can second-guess the
-wake word and decide where the command ends. The wake word audio never
-reaches a speech-to-text provider — the pipeline cuts it off first — so
-this is the only place Murdock can hear it.
+run to a Voice Support app: the wake word audio a satellite buffered before
+its detection, then the command, so the app can second-guess the wake word
+and decide where the command ends. The wake word audio never reaches a
+speech-to-text provider — the pipeline cuts it off first — so this is the
+only place Murdock can hear it.
 
 Murdock speaks the app's protocol (``GET /info`` and a websocket at
-``/run``) and sends every run to up to two verifiers at once:
+``/run``) and answers the wake word question itself, with a **cascade** per
+wake word (see ``wake_cascade``): uploaded models run here, Voice Support
+apps asked as further stages (``en``: the official app; ``de``: the same
+app built with a German model, "Voice Support (Deutsch)"), and the wake
+word voiceprints. Where the command ends is still the official app's job:
+it gets every run as a plain endpointing run, without the wake word to
+judge, and its ``stt-vad-*`` events reach Home Assistant once Murdock has
+accepted the wake word.
 
-* **en** — the official app. Its Kaldi model is English, so a German
-  "Okay Nabu" is often refused as "namu" or "now".
-* **de** — the same app built with a German model ("Voice Support
-  (Deutsch)", ``voice_support_de/``), which checks the phrase the way a
-  German says it, against German rivals such as "okay, na du".
+Which runs are checked:
 
-One of them is the **authority**: its verdict and its command boundaries go
-to Home Assistant, unchanged. The other only answers into the log, so the
-two can be compared on every real wake word before the German one is
-trusted. A wake word the German verifier does not know (Hey Jarvis) always
-goes by the English one.
+* a run whose wake word has a cascade (``/info`` lists exactly those) and
+  that brings the satellite's wake word audio — not every satellite sends
+  it — goes through the cascade;
+* a listed wake word without usable wake word audio is accepted at once
+  (Home Assistant is waiting for an answer);
+* everything else — a button press, a wake word nobody checks — is only
+  endpointed.
 
-Alongside, as an extra indicator rather than a decision:
+A wake word without a cascade of its own gets one made up from the
+verifiers that know it: the ``authority`` (setting ``en``|``de``) decides,
+the other stands in when it cannot. That is the behaviour from before the
+cascade, and what "Okay Nabu" runs on until it is given one by hand.
+
+Alongside, as data for calibrating all of this:
 
 * **Wake word voiceprints** — the voice of the wake word itself, per
   enrolled person, learnt from accepted wake words whose command the
   ordinary speaker check attributes to them, or from an enrolment window.
 * **Labels** — a window during which every wake word is marked as meant
-  ("wake") or as a deliberate false alarm ("false"), and labelling of past
-  runs by time. Labelled clips can be **replayed** against either verifier
-  to calibrate its thresholds.
+  ("wake") or as a deliberate false alarm ("false"), labelling of past
+  runs by time, and "the last one was a false alarm" over MQTT. Labelled
+  clips can be **replayed** through a verifier, a model or a whole cascade.
 
-Every run's metadata, both verdicts and the audio around the wake word are
-kept in ``<data_dir>/wake_runs``.
+Every run's metadata, every stage's result and the audio around the wake
+word are kept in ``<data_dir>/wake_runs``.
 """
 
 from __future__ import annotations
@@ -52,6 +62,30 @@ import httpx
 import numpy as np
 from fastapi import FastAPI, WebSocket
 from fastapi.responses import JSONResponse
+
+from .wake_cascade import (
+    ACCEPTED,
+    DEFAULT_TAIL_MS,
+    ERROR,
+    KIND_MODEL,
+    KIND_REMOTE,
+    KIND_VOICE,
+    REJECTED,
+    ROLE_ADVISORY,
+    ROLE_FALLBACK,
+    ROLE_OFF,
+    ROLE_REQUIRED,
+    SKIPPED,
+    TIMEOUT,
+    CascadeConfig,
+    ModelStore,
+    StageResult,
+    analysis_window,
+    decide,
+    decide_early,
+    normalize_wake_word,
+    stage_id,
+)
 
 _LOGGER = logging.getLogger("murdock.wake_proxy")
 
@@ -79,6 +113,18 @@ _MAX_PRINTS = 40
 _MIN_VOICED_SECONDS = 0.6
 #: A replayed clip that has not been judged by then counts as no verdict.
 _REPLAY_VERDICT_SECONDS = 3.0
+#: Home Assistant waits 2 s for a verdict from run-start on; whatever has
+#: not answered by this point counts as not having judged.
+_VERDICT_DEADLINE_SECONDS = 1.6
+#: Less wake word audio than this is not worth a check: it is accepted.
+_MIN_WAKE_AUDIO_MS = 300
+#: Wake word audio that never comes louder than this is not a recording of
+#: anything (a satellite sending its buffer as zeros): it is accepted.
+_SILENT_PEAK = 64
+#: After the run, stages that decide nothing get this long for the log.
+_ADVISORY_GRACE_SECONDS = 1.0
+#: The first message must be run-start, and must come soon.
+_START_TIMEOUT = 5.0
 
 EN, DE = "en", "de"
 SOURCES = (EN, DE)
@@ -92,9 +138,12 @@ TARGET_LATEST, TARGET_FINISHED, TARGET_REJECTED = "latest", "finished", "rejecte
 TARGETS = (TARGET_LATEST, TARGET_FINISHED, TARGET_REJECTED)
 #: How far back "the last one" may reach.
 _LABEL_MAX_AGE_SECONDS = 600
+#: What a run was: checked by its cascade, accepted unchecked (listed, but
+#: no usable wake word audio), or only endpointed.
+MODE_CASCADE, MODE_UNVERIFIED, MODE_NONE = "cascade", "unverified", "none"
 
 DEFAULT_SETTINGS = {
-    # Whose verdict and boundaries reach Home Assistant.
+    # Which verifier decides for a wake word without a cascade of its own.
     "authority": EN,
     # Wake word voiceprints, an indicator only: cosine distance to a
     # person's centroid, samples needed, and the gap to the next person.
@@ -103,11 +152,7 @@ DEFAULT_SETTINGS = {
     "min_margin": 0.05,
 }
 
-
-def _normalize(name: Optional[str]) -> str:
-    """"Okay Nabu", "okay-nabu" and "okay_nabu" are one wake word."""
-    lowered = (name or "").lower().replace("-", "_").replace(" ", "_")
-    return "".join(c for c in lowered if c.isalnum() or c == "_")
+_normalize = normalize_wake_word
 
 
 # ---------------------------------------------------------------------------
@@ -173,6 +218,8 @@ def _ws_url(base: str) -> str:
 
 @dataclass
 class Verdict:
+    """What a Voice Support app said about the wake word."""
+
     verdict: Optional[str] = None          # "accepted" | "rejected"
     reason: Optional[str] = None
     ms: Optional[float] = None             # from run-start
@@ -193,8 +240,17 @@ class RunRecord:
     silence_seconds: Optional[float] = None
     audio: bytearray = field(default_factory=bytearray)
     audio_bytes_seen: int = 0
+    #: The Voice Support apps' verdicts, by source.
     verdicts: dict[str, Verdict] = field(default_factory=dict)
-    authority: str = EN
+    mode: str = MODE_NONE
+    #: What Home Assistant heard, and the stage it went by ("unverified" when
+    #: nothing could judge; "none" when no verdict was asked for).
+    final_verdict: Optional[str] = None
+    authority: str = "none"
+    reason: Optional[str] = None
+    boundary_ms: Optional[int] = None
+    stages: dict[str, StageResult] = field(default_factory=dict)
+    stage_order: list[str] = field(default_factory=list)
     vad_start_ms: Optional[int] = None
     vad_end_ms: Optional[int] = None
     error: Optional[str] = None
@@ -221,25 +277,28 @@ class RunRecord:
             self.audio += chunk[:room]
 
     def on_app_event(self, source: str, event: dict) -> None:
+        """A Voice Support app's answer on its verification connection."""
         kind = event.get("type")
         output = event.get("wake_word_output") or {}
         verdict = self.verdicts.setdefault(source, Verdict())
         if kind == "wake-word-end":
-            verdict.verdict = "accepted"
+            verdict.verdict = ACCEPTED
             verdict.ms = (time.monotonic() - self.started) * 1000
             boundary = output.get("wake_word_audio_ms")
             verdict.boundary_ms = int(boundary) if isinstance(boundary, int) else None
         elif kind == "wake-word-rejected":
-            verdict.verdict = "rejected"
+            verdict.verdict = REJECTED
             verdict.reason = output.get("reason")
             verdict.ms = (time.monotonic() - self.started) * 1000
-        elif source == self.authority:
-            if kind == "stt-vad-start" and isinstance(event.get("timestamp"), int):
-                self.vad_start_ms = event["timestamp"]
-            elif kind == "stt-vad-end" and isinstance(event.get("timestamp"), int):
-                self.vad_end_ms = event["timestamp"]
-            elif kind == "error":
-                self.error = f"{event.get('code')}: {event.get('message')}"
+
+    def on_endpointer_event(self, event: dict) -> None:
+        kind = event.get("type")
+        if kind == "stt-vad-start" and isinstance(event.get("timestamp"), int):
+            self.vad_start_ms = event["timestamp"]
+        elif kind == "stt-vad-end" and isinstance(event.get("timestamp"), int):
+            self.vad_end_ms = event["timestamp"]
+        elif kind == "error":
+            self.error = f"{event.get('code')}: {event.get('message')}"
 
     def verdict_of(self, source: str) -> Optional[str]:
         v = self.verdicts.get(source)
@@ -248,7 +307,7 @@ class RunRecord:
     @property
     def verdict(self) -> Optional[str]:
         """The verdict Home Assistant acted on."""
-        return self.verdict_of(self.authority)
+        return self.final_verdict
 
     @property
     def has_wake_word(self) -> bool:
@@ -265,8 +324,7 @@ class RunRecord:
 
     def command(self) -> bytes:
         """The command after the wake word, up to where the run said it ended."""
-        authority = self.verdicts.get(self.authority)
-        boundary = (authority.boundary_ms if authority else None) or self.wake_word_audio_ms or 0
+        boundary = self.boundary_ms or self.wake_word_audio_ms or 0
         start = boundary * _BYTES_PER_MS
         end = len(self.audio)
         if self.vad_end_ms:
@@ -532,24 +590,75 @@ def speaker_tools_for(context) -> SpeakerTools:
 
 
 # ---------------------------------------------------------------------------
-# The proxy
+# One run in flight
 # ---------------------------------------------------------------------------
+
+
+class _Feed:
+    """The run's audio as it arrives, read by every upstream at its own pace
+    — one may connect later than another, or be slower to take it."""
+
+    def __init__(self, record: RunRecord) -> None:
+        self.record = record
+        self._changed = asyncio.Event()
+        self.closed = False
+        self.audio_end = False
+
+    def feed(self, chunk: bytes) -> None:
+        self.record.on_audio(chunk)
+        self._changed.set()
+
+    def close(self, *, audio_end: bool) -> None:
+        self.closed = True
+        self.audio_end = self.audio_end or audio_end
+        self._changed.set()
+
+    async def wait_for(self, num_bytes: int) -> bool:
+        """Wait until this much audio is here. False if it never will be."""
+        while len(self.record.audio) < num_bytes:
+            if self.closed:
+                return False
+            self._changed.clear()
+            if len(self.record.audio) >= num_bytes or self.closed:
+                continue
+            await self._changed.wait()
+        return True
+
+    async def wait_beyond(self, offset: int) -> bytes:
+        if await self.wait_for(offset + 1):
+            return bytes(self.record.audio[offset:])
+        return b""
 
 
 class _Run:
     """Live state of one relayed run."""
 
-    def __init__(self, record: RunRecord, targets: dict[str, Upstream]) -> None:
+    def __init__(self, record: RunRecord) -> None:
         self.record = record
-        self.targets: dict[str, Optional[Upstream]] = dict(targets)
-        self.outbox: asyncio.Queue = asyncio.Queue()
+        self.feed = _Feed(record)
+        self.config: Optional[dict] = None
+        self.upstreams: list[Upstream] = []
+        #: Per Voice Support source: its verdict event (None: no verdict).
+        self.remote: dict[str, asyncio.Future] = {}
+        #: Why a source has no verification connection, when it has none.
+        self.remote_missing: dict[str, tuple[str, str]] = {}
+        self.stage_tasks: dict[str, asyncio.Task] = {}
         self.wake_task: Optional[asyncio.Task] = None
         self.wake_embedding: Optional[np.ndarray] = None
         self.wake_view: Optional[SpeakerView] = None
+        self.send_lock = asyncio.Lock()
+        self.verdict_sent = False
+        self.pending_events: list[str] = []
+        self.rejected = asyncio.Event()
+
+
+# ---------------------------------------------------------------------------
+# The proxy
+# ---------------------------------------------------------------------------
 
 
 class WakeProxy:
-    """The ``/info`` + ``/run`` relay to one or two verifiers."""
+    """``/info`` + ``/run`` for Home Assistant: the cascades, the endpointer."""
 
     def __init__(
         self,
@@ -560,6 +669,7 @@ class WakeProxy:
         tools: Optional[SpeakerTools] = None,
         connect: Callable[[str], Awaitable[Upstream]] = _connect_websocket,
         fetch_info: Optional[Callable[[str], Awaitable[dict]]] = None,
+        models: Optional[ModelStore] = None,
     ) -> None:
         self.urls: dict[str, str] = {EN: upstream_url.rstrip("/")}
         if secondary_url:
@@ -569,13 +679,17 @@ class WakeProxy:
         self._connect = connect
         self._fetch_info = fetch_info or self._fetch_info_http
         self.prints = WakePrints(self.runs_dir / "prints.json" if self.runs_dir else None)
+        self.cascade = CascadeConfig(self.runs_dir / "cascade.json" if self.runs_dir else None)
+        self.models = models if models is not None else ModelStore(
+            Path(data_dir) / "wake_models" if data_dir else None)
         self.records: list[dict] = []          # newest last, since start
         self._background: set[asyncio.Task] = set()
         self._active = 0
         self._info: Optional[dict] = None
         self._info_at: Optional[float] = None   # wall clock, survives restarts
-        #: Wake word ids each verifier says it can verify.
+        #: Wake word ids each verifier says it can verify, and what they say.
         self.verifies: dict[str, set[str]] = {}
+        self.phrases: dict[str, str] = {}
         #: (label, until — wall clock) while a labelling window is open.
         self.labelling: Optional[tuple[str, float]] = None
         #: Runs in progress, by id(), so a label can reach one before it ends.
@@ -604,14 +718,19 @@ class WakeProxy:
 
     def _note_wake_words(self, source: str, info: dict) -> None:
         try:
-            self.verifies[source] = {
-                _normalize(w.get("id")) for w in info.get("wake_words") or []
-            }
+            words = info.get("wake_words") or []
+            self.verifies[source] = {_normalize(w.get("id")) for w in words}
+            for w in words:
+                if w.get("phrase"):
+                    self.phrases.setdefault(_normalize(w.get("id")), str(w["phrase"]))
         except AttributeError:
             pass
 
     async def current_info(self) -> dict:
-        """The official app's /info, or its last answer while it is away."""
+        """The official app's /info, or its last answer while it is away.
+
+        The app is the endpointer every run needs, so this is also how
+        Murdock knows it can take runs at all."""
         try:
             data = await self._fetch_info(self.urls[EN])
         except Exception as exc:
@@ -651,6 +770,8 @@ class WakeProxy:
             except Exception as exc:
                 _LOGGER.debug("Voice Support app info refresh failed: %s", exc)
             await self.refresh_secondary_info()
+            if self.models.needs_frontend():
+                await self.models.ensure_frontend()
             await asyncio.sleep(_INFO_REFRESH_SECONDS)
 
     async def _fetch_info_http(self, url: str) -> dict:
@@ -659,6 +780,18 @@ class WakeProxy:
             resp.raise_for_status()
             return resp.json()
 
+    def info_document(self, base: dict) -> dict:
+        """Murdock's /info: the endpointer's protocol, Murdock's wake words."""
+        from murdock import __version__
+
+        return {
+            "api_version": base.get("api_version", 1),
+            "name": "Murdock",
+            "version": __version__,
+            "max_run_ms": int(base.get("max_run_ms") or _MAX_RUN_MS),
+            "wake_words": self.listed_wake_words(),
+        }
+
     def build_app(self) -> FastAPI:
         app = FastAPI(title="Murdock wake word proxy", docs_url=None, redoc_url=None,
                       openapi_url=None)
@@ -666,14 +799,12 @@ class WakeProxy:
         @app.get("/info")
         async def info():
             try:
-                data = await self.current_info()
+                base = await self.current_info()
             except Exception as exc:
                 _LOGGER.warning("Voice Support app at %s unreachable: %s",
                                 self.urls[EN], exc)
                 return JSONResponse({"error": "upstream unreachable"}, status_code=503)
-            if isinstance(data, dict) and data.get("name"):
-                data = {**data, "name": f"Murdock → {data['name']}"}
-            return data
+            return self.info_document(base if isinstance(base, dict) else {})
 
         @app.get("/health")
         async def health():
@@ -685,17 +816,96 @@ class WakeProxy:
 
         return app
 
-    # -- one run -----------------------------------------------------------
-    def _authority_for(self, record: RunRecord, run: _Run) -> str:
-        """The verifier Home Assistant hears for this run."""
-        if (
-            self.prints.settings.get("authority") == DE
-            and run.targets.get(DE) is not None
-            and _normalize(record.wake_word_phrase) in self.verifies.get(DE, set())
-        ):
-            return DE
-        return EN
+    # -- cascades ------------------------------------------------------------
+    def auto_config(self, word: str) -> Optional[dict]:
+        """The cascade of a wake word nobody configured: the verifiers that
+        know it, the authority deciding and the other standing in."""
+        word = _normalize(word)
+        sources = [s for s in SOURCES if s in self.urls and word in self.verifies.get(s, set())]
+        if not sources:
+            return None
+        wanted = self.prints.settings.get("authority")
+        authority = wanted if wanted in sources else sources[0]
+        stages = [{"kind": KIND_REMOTE, "source": authority, "role": ROLE_REQUIRED}]
+        stages += [{"kind": KIND_REMOTE, "source": s, "role": ROLE_FALLBACK}
+                   for s in SOURCES if s in self.urls and s != authority]
+        if self.tools is not None:
+            stages.append({"kind": KIND_VOICE, "role": ROLE_ADVISORY})
+        for stage in stages:
+            stage["id"] = stage_id(stage)
+        return {"id": word, "phrase": self.phrases.get(word) or word.replace("_", " "),
+                "enabled": True, "tail_ms": DEFAULT_TAIL_MS, "stages": stages, "auto": True}
 
+    def config_for(self, word: Optional[str]) -> Optional[dict]:
+        word = _normalize(word)
+        if not word:
+            return None
+        return self.cascade.words.get(word) or self.auto_config(word)
+
+    def _stage_usable(self, stage: dict, word: str) -> bool:
+        if stage["role"] == ROLE_OFF:
+            return False
+        if stage["kind"] == KIND_MODEL:
+            return self.models.get(stage.get("model")) is not None
+        if stage["kind"] == KIND_REMOTE:
+            source = stage.get("source")
+            return source in self.urls and word in self.verifies.get(source, set())
+        return False   # a voice alone checks nobody's words
+
+    def usable(self, config: Optional[dict]) -> bool:
+        return bool(config and config.get("enabled", True) and any(
+            self._stage_usable(s, config["id"]) for s in config.get("stages", [])))
+
+    def known_words(self) -> list[str]:
+        words = set(self.cascade.words)
+        for source in SOURCES:
+            if source in self.urls:
+                words |= self.verifies.get(source, set())
+        return sorted(w for w in words if w)
+
+    def listed_wake_words(self) -> list[dict]:
+        """The wake words Home Assistant may ask about: those with a usable
+        cascade. Home Assistant asks satellites for wake word audio only for
+        these, and waits for a verdict only on these."""
+        out = []
+        for word in self.known_words():
+            config = self.config_for(word)
+            if self.usable(config):
+                out.append({"id": word, "phrase": config.get("phrase") or word})
+        return out
+
+    def set_cascade(self, word: str, data: dict) -> dict:
+        for raw in data.get("stages") or []:
+            if raw.get("kind") == KIND_MODEL and raw.get("model") not in self.models.meta:
+                raise ValueError(f"no uploaded model {raw.get('model')!r}")
+        return self.cascade.set(word, data, sources=SOURCES)
+
+    def cascade_status(self) -> dict:
+        words = []
+        for word in self.known_words():
+            config = self.config_for(word)
+            if config is None:
+                continue
+            stages = [{**s, "usable": self._stage_usable(s, word)}
+                      for s in config.get("stages", [])]
+            words.append({**config, "stages": stages,
+                          "source": "auto" if config.get("auto") else "configured",
+                          "listed": self.usable(config)})
+        return {
+            "words": words,
+            "models": self.models.list(),
+            "frontend": {"ready": self.models.frontend is not None,
+                         "error": self.models.frontend_error},
+            "remote": {s: {"url": self.urls.get(s), "verifies": sorted(self.verifies.get(s, ()))}
+                       for s in SOURCES},
+            "deadline_ms": int(_VERDICT_DEADLINE_SECONDS * 1000),
+        }
+
+    def models_in_use(self, model_id: str) -> list[str]:
+        return sorted(word for word, config in self.cascade.words.items()
+                      if any(s.get("model") == model_id for s in config.get("stages", [])))
+
+    # -- one run -----------------------------------------------------------
     async def relay(self, websocket: WebSocket) -> None:
         self._active += 1
         try:
@@ -703,30 +913,48 @@ class WakeProxy:
         finally:
             self._active -= 1
 
+    async def _read_start(self, websocket: WebSocket, run: _Run) -> Optional[dict]:
+        """The run-start Home Assistant opens with; None if it hung up first."""
+        try:
+            message = await asyncio.wait_for(websocket.receive(), timeout=_START_TIMEOUT)
+        except asyncio.TimeoutError:
+            return None
+        if message.get("type") == "websocket.disconnect":
+            return None
+        if message.get("text") is not None:
+            parsed = run.record.on_ha_text(message["text"])
+            if parsed and parsed.get("type") == "run-start":
+                return parsed
+        elif message.get("bytes") is not None:
+            run.feed.feed(message["bytes"])
+        # Not a run-start: endpoint whatever this is, check nothing.
+        return {"type": "run-start", "satellite_id": None, "wake_word_phrase": None,
+                "wake_word_audio_ms": 0, "silence_seconds": None}
+
+    def _plan(self, run: _Run) -> None:
+        record = run.record
+        config = self.config_for(record.wake_word_phrase) if record.wake_word_phrase else None
+        if not self.usable(config):
+            record.mode = MODE_NONE
+            return
+        run.config = config
+        record.stage_order = [s["id"] for s in config["stages"] if s["role"] != ROLE_OFF]
+        if record.has_wake_word and record.wake_word_audio_ms >= _MIN_WAKE_AUDIO_MS:
+            record.mode = MODE_CASCADE
+        else:
+            record.mode = MODE_UNVERIFIED
+            record.reason = "no wake word audio"
+
     async def _relay(self, websocket: WebSocket) -> None:
         await websocket.accept()
         record = RunRecord()
         self._live[id(record)] = record
-        targets: dict[str, Upstream] = {}
-        for source, url in self.urls.items():
-            try:
-                targets[source] = await self._connect(_ws_url(url))
-            except Exception as exc:
-                level = logging.WARNING if source == EN else logging.INFO
-                _LOGGER.log(level, "[wake] %s verifier not reachable for a run: %s",
-                            source, exc)
-        if EN not in targets:
-            record.upstream_failed = True
-            for up in targets.values():
-                await self._close(up)
-            # Closing tells Home Assistant there is no app for this run; it
-            # falls back to the satellite's detection and its own segmenter.
-            await websocket.close()
-            self._finish(record, None)
+        run = _Run(record)
+        start = await self._read_start(websocket, run)
+        if start is None:
+            self._live.pop(id(record), None)
             return
-
-        run = _Run(record, targets)
-        authority_known = asyncio.Event()
+        self._plan(run)
 
         async def from_ha() -> None:
             try:
@@ -735,38 +963,183 @@ class WakeProxy:
                     if message.get("type") == "websocket.disconnect":
                         return
                     text, data = message.get("text"), message.get("bytes")
-                    if text is not None:
-                        parsed = record.on_ha_text(text)
-                        if parsed and parsed.get("type") == "run-start":
-                            record.authority = self._authority_for(record, run)
-                            authority_known.set()
-                        run.outbox.put_nowait(text)
-                    elif data is not None:
-                        record.on_audio(data)
-                        run.outbox.put_nowait(data)
+                    if data is not None:
+                        run.feed.feed(data)
                         self._maybe_start_wake_check(run)
+                    elif text is not None:
+                        try:
+                            parsed = json.loads(text)
+                        except ValueError:
+                            continue
+                        if parsed.get("type") == "audio-end":
+                            run.feed.close(audio_end=True)
             finally:
-                run.outbox.put_nowait(None)
+                run.feed.close(audio_end=False)
 
-        async def pump() -> None:
-            """The one sender to the verifiers: every message to each, in order."""
+        # Home Assistant's audio is taken from the start, whatever the
+        # upstreams are still doing: each is sent the run from the beginning.
+        reader = asyncio.create_task(from_ha())
+        try:
+            endpointer = await self._connect(_ws_url(self.urls[EN]))
+        except Exception as exc:
+            _LOGGER.warning("[wake] Voice Support app not reachable for a run: %s", exc)
+            record.upstream_failed = True
+            reader.cancel()
+            try:
+                await reader
+            except (asyncio.CancelledError, Exception):
+                pass
+            # Closing tells Home Assistant there is no app for this run; it
+            # falls back to the satellite's detection and its own segmenter.
+            await websocket.close()
+            self._finish(record, None)
+            return
+        run.upstreams.append(endpointer)
+        # The app only says where the command ends: the wake word is ours.
+        tasks: list[asyncio.Task] = [reader, asyncio.create_task(
+            self._feed_target(endpointer, {**start, "wake_word_phrase": None}, run.feed))]
+        if record.mode == MODE_CASCADE:
+            tasks += await self._open_remote_stages(run, start)
+        else:
+            run.verdict_sent = record.mode == MODE_NONE
+
+        async def endpointer_answers() -> None:
+            async for message in endpointer:
+                if not isinstance(message, str):
+                    continue
+                try:
+                    event = json.loads(message)
+                except ValueError:
+                    continue
+                if event.get("type") in ("wake-word-end", "wake-word-rejected"):
+                    continue  # not its question
+                record.on_endpointer_event(event)
+                async with run.send_lock:
+                    if not run.verdict_sent:
+                        run.pending_events.append(message)
+                    elif not run.rejected.is_set():
+                        await websocket.send_text(message)
+
+        self._maybe_start_wake_check(run)
+        listener = asyncio.create_task(endpointer_answers())
+        rejected = asyncio.create_task(run.rejected.wait())
+        decider: Optional[asyncio.Task] = None
+        if record.mode == MODE_CASCADE:
+            decider = asyncio.create_task(self._decide(run, websocket))
+        elif record.mode == MODE_UNVERIFIED:
+            record.final_verdict, record.authority = ACCEPTED, "unverified"
+            record.boundary_ms = record.wake_word_audio_ms
+            await self._send_verdict(run, websocket, ACCEPTED)
+        tasks += [listener, rejected]
+        try:
+            # The run lasts as long as Home Assistant streams and the app
+            # endpoints — or until Murdock refuses the wake word.
             while True:
-                item = await run.outbox.get()
-                if item is None:
-                    return
-                for source in list(run.targets):
-                    target = run.targets[source]
-                    if target is None:
-                        continue
-                    try:
-                        await target.send(item)
-                    except Exception:
-                        # That verifier has let the run go; keep draining HA.
-                        run.targets[source] = None
+                if run.rejected.is_set():
+                    # Home Assistant ends the run on a refusal; it gets a moment.
+                    await asyncio.wait({reader}, timeout=1.0)
+                    break
+                if reader.done():
+                    # Home Assistant hung up; a moment for the app's last words.
+                    if not listener.done():
+                        await asyncio.wait({listener}, timeout=0.5)
+                    break
+                if listener.done():
+                    # The app's last event (or it went away). An answer still
+                    # owed is given first; Home Assistant closes the socket itself.
+                    if decider is not None and not decider.done():
+                        await asyncio.wait({decider}, timeout=_VERDICT_DEADLINE_SECONDS)
+                    await asyncio.wait({reader}, timeout=5.0)
+                    if not reader.done():
+                        _LOGGER.debug("[wake] HA kept the run open after the app ended it")
+                    break
+                await asyncio.wait({reader, listener, rejected},
+                                   return_when=asyncio.FIRST_COMPLETED)
+            if decider is not None and not decider.done():
+                await asyncio.wait({decider}, timeout=0.5)
+            # Stages that decide nothing are wanted for the log, not waited on long.
+            still = [t for t in run.stage_tasks.values() if not t.done()]
+            if still:
+                await asyncio.wait(still, timeout=_ADVISORY_GRACE_SECONDS)
+        except Exception:
+            _LOGGER.debug("Wake proxy run failed", exc_info=True)
+        finally:
+            everything = tasks + list(run.stage_tasks.values()) + (
+                [decider] if decider is not None else [])
+            for task in everything:
+                if not task.done():
+                    task.cancel()
+            for task in everything:
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            self._collect_stages(run)
+            self._finish(record, run)
+            for up in run.upstreams:
+                await self._close(up)
+            try:
+                await websocket.close()
+            except Exception:
+                pass
 
-        async def answers(source: str) -> None:
-            await authority_known.wait()
-            upstream = targets[source]
+    async def _feed_target(self, target: Upstream, start: dict, feed: _Feed) -> None:
+        """Send one upstream the run: its run-start, every byte, audio-end."""
+        try:
+            await target.send(json.dumps(start))
+            offset = 0
+            while True:
+                chunk = await feed.wait_beyond(offset)
+                if not chunk:
+                    break
+                await target.send(chunk)
+                offset += len(chunk)
+            if feed.audio_end:
+                await target.send(json.dumps({"type": "audio-end"}))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass  # that upstream has let the run go
+
+    async def _open_remote_stages(self, run: _Run, start: dict) -> list[asyncio.Task]:
+        """Connect the Voice Support apps this run's cascade asks."""
+        word = run.config["id"]
+        sources = []
+        for stage in run.config["stages"]:
+            if stage["kind"] != KIND_REMOTE or stage["role"] == ROLE_OFF:
+                continue
+            source = stage["source"]
+            if source not in self.urls:
+                run.remote_missing[source] = (SKIPPED, "not configured")
+            elif word not in self.verifies.get(source, set()):
+                run.remote_missing[source] = (SKIPPED, "does not verify this wake word")
+            elif source not in sources:
+                sources.append(source)
+
+        async def connect(source: str):
+            try:
+                return source, await self._connect(_ws_url(self.urls[source]))
+            except Exception as exc:
+                _LOGGER.info("[wake] %s verifier not reachable for a run: %s", source, exc)
+                return source, None
+
+        tasks = []
+        for source, upstream in await asyncio.gather(*(connect(s) for s in sources)):
+            if upstream is None:
+                run.remote_missing[source] = (ERROR, "unreachable")
+                continue
+            run.upstreams.append(upstream)
+            future: asyncio.Future = asyncio.get_running_loop().create_future()
+            run.remote[source] = future
+            feeder = asyncio.create_task(self._feed_target(upstream, start, run.feed))
+            tasks += [feeder, asyncio.create_task(
+                self._remote_answers(run.record, source, upstream, future, feeder))]
+        return tasks
+
+    async def _remote_answers(self, record: RunRecord, source: str, upstream: Upstream,
+                              future: asyncio.Future, feeder: asyncio.Task) -> None:
+        """A verification connection's first verdict; then it is let go."""
+        try:
             async for message in upstream:
                 if not isinstance(message, str):
                     continue
@@ -774,56 +1147,158 @@ class WakeProxy:
                     event = json.loads(message)
                 except ValueError:
                     continue
-                record.on_app_event(source, event)
-                if source == record.authority:
-                    await websocket.send_text(message)
-
-        reader = asyncio.create_task(from_ha())
-        pumper = asyncio.create_task(pump())
-        listeners = {source: asyncio.create_task(answers(source)) for source in targets}
-        known = asyncio.create_task(authority_known.wait())
-        tasks = [reader, pumper, known, *listeners.values()]
-        try:
-            await asyncio.wait({reader, known}, return_when=asyncio.FIRST_COMPLETED)
-            authority = listeners.get(record.authority)
-            # The run lasts as long as Home Assistant streams and the
-            # authority answers; the other verifier never ends it.
-            while True:
-                if reader.done():
-                    # Home Assistant hung up; a moment for the authority's last words.
-                    if authority is not None and not authority.done():
-                        await asyncio.wait({authority}, timeout=0.5)
+                if event.get("type") in ("wake-word-end", "wake-word-rejected", "error"):
+                    record.on_app_event(source, event)
+                    if not future.done():
+                        future.set_result(event)
                     break
-                if authority is None or authority.done():
-                    # The authority let the run go (after a refusal, or its
-                    # last event); Home Assistant closes the socket itself.
-                    await asyncio.wait({reader}, timeout=5.0)
-                    if not reader.done():
-                        _LOGGER.debug("[wake] HA kept the run open after the app ended it")
-                    break
-                await asyncio.wait({reader, authority}, return_when=asyncio.FIRST_COMPLETED)
-            # The other verifier's verdict is wanted for the log, not waited on long.
-            other = [t for s, t in listeners.items() if s != record.authority and not t.done()]
-            if other:
-                await asyncio.wait(other, timeout=0.5)
-        except Exception:
-            _LOGGER.debug("Wake proxy run failed", exc_info=True)
         finally:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            for task in tasks:
-                try:
-                    await task
-                except (asyncio.CancelledError, Exception):
-                    pass
-            self._finish(record, run)
-            for up in targets.values():
-                await self._close(up)
+            if not future.done():
+                future.set_result(None)
+            feeder.cancel()
+
+    async def _stage(self, run: _Run, stage: dict) -> StageResult:
+        record = run.record
+        result = StageResult(id=stage["id"], kind=stage["kind"], role=stage["role"])
+        try:
+            if stage["kind"] == KIND_MODEL:
+                await self._model_stage(result, stage, run)
+            elif stage["kind"] == KIND_REMOTE:
+                source = stage["source"]
+                if source in run.remote_missing:
+                    result.verdict, result.reason = run.remote_missing[source]
+                else:
+                    _remote_result(result, await run.remote[source])
+            elif stage["kind"] == KIND_VOICE:
+                if self.tools is None:
+                    result.reason = "no speaker model"
+                else:
+                    await run.feed.wait_for(record.pre_roll_bytes)
+                    self._maybe_start_wake_check(run)
+                    if run.wake_task is not None:
+                        await run.wake_task
+                    _voice_result(result, run.wake_view)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            result.verdict, result.reason = ERROR, str(exc) or type(exc).__name__
+        result.ms = (time.monotonic() - record.started) * 1000
+        return result
+
+    async def _model_stage(self, result: StageResult, stage: dict, run: _Run) -> None:
+        record = run.record
+        model = self.models.get(stage.get("model"))
+        if model is None:
+            result.verdict = ERROR
+            result.reason = self.models.errors.get(stage.get("model")) or "model not loaded"
+            return
+        tail = int(run.config.get("tail_ms", DEFAULT_TAIL_MS))
+        await run.feed.wait_for((record.wake_word_audio_ms + tail) * _BYTES_PER_MS)
+        window = analysis_window(bytes(record.audio), record.wake_word_audio_ms, tail)
+        score = await asyncio.to_thread(model.score, window, stage.get("threshold"),
+                                        stage.get("frames"))
+        _model_result(result, score)
+
+    async def _decide(self, run: _Run, websocket: WebSocket) -> None:
+        """Run the cascade, and tell Home Assistant as soon as it is certain."""
+        record = run.record
+        deadline = record.started + _VERDICT_DEADLINE_SECONDS
+        stages = [s for s in run.config["stages"] if s["role"] != ROLE_OFF]
+        by_id = {s["id"]: s for s in stages}
+
+        # Wake word audio that is not a recording is no evidence either way.
+        # (No stage loses time to this: each needs the wake word audio too.)
+        try:
+            await asyncio.wait_for(run.feed.wait_for(record.pre_roll_bytes),
+                                   timeout=max(0.0, deadline - time.monotonic()))
+        except asyncio.TimeoutError:
+            pass
+        pre_roll = np.frombuffer(record.pre_roll(), dtype="<i2")
+        if not len(pre_roll) or int(np.max(np.abs(pre_roll.astype(np.int32)))) < _SILENT_PEAK:
+            record.mode, record.reason = MODE_UNVERIFIED, "silent wake word audio"
+            record.final_verdict, record.authority = ACCEPTED, "unverified"
+            record.boundary_ms = record.wake_word_audio_ms
+            await self._send_verdict(run, websocket, ACCEPTED)
+            return
+        for stage in stages:
+            run.stage_tasks[stage["id"]] = asyncio.create_task(self._stage(run, stage))
+
+        results: dict[str, StageResult] = {}
+        pending = {task: sid for sid, task in run.stage_tasks.items()}
+        outcome = decide_early(stages, results)
+        while outcome is None and pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            done, _ = await asyncio.wait(set(pending), timeout=remaining,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                sid = pending.pop(task)
+                results[sid] = _task_result(task, by_id[sid])
+            outcome = decide_early(stages, results)
+        if outcome is None:
+            for task, sid in pending.items():
+                stage = by_id[sid]
+                if stage["role"] in (ROLE_REQUIRED, ROLE_FALLBACK):
+                    results[sid] = StageResult(id=sid, kind=stage["kind"], role=stage["role"],
+                                               verdict=TIMEOUT, reason="no answer in time")
+            outcome = decide([results[s["id"]] for s in stages if s["id"] in results])
+        verdict, decider = outcome
+        record.stages.update(results)
+        record.final_verdict = verdict
+        record.authority = decider.id if decider else "unverified"
+        record.boundary_ms = (decider.boundary_ms if decider and decider.boundary_ms
+                              else record.wake_word_audio_ms)
+        if verdict == REJECTED and decider is not None:
+            record.reason = decider.reason or (
+                f"{decider.id}: {decider.score}" if decider.score is not None else decider.id)
+        await self._send_verdict(run, websocket, verdict)
+
+    async def _send_verdict(self, run: _Run, websocket: WebSocket, verdict: str) -> None:
+        record = run.record
+        if verdict == ACCEPTED:
+            message = {"type": "wake-word-end", "wake_word_output": {
+                "wake_word_phrase": record.wake_word_phrase,
+                "wake_word_audio_ms": int(record.boundary_ms or record.wake_word_audio_ms or 0),
+            }}
+        else:
+            message = {"type": "wake-word-rejected", "wake_word_output": {
+                "wake_word_phrase": record.wake_word_phrase, "reason": record.reason,
+            }}
+        async with run.send_lock:
             try:
-                await websocket.close()
+                await websocket.send_text(json.dumps(message))
             except Exception:
                 pass
+            run.verdict_sent = True
+            if verdict == REJECTED:
+                run.pending_events.clear()
+                run.rejected.set()
+                return
+            for pending in run.pending_events:
+                try:
+                    await websocket.send_text(pending)
+                except Exception:
+                    break
+            run.pending_events.clear()
+
+    def _collect_stages(self, run: _Run) -> None:
+        """Every stage's final word for the log, the late ones included."""
+        if run.config is None:
+            return
+        by_id = {s["id"]: s for s in run.config["stages"]}
+        for sid, task in run.stage_tasks.items():
+            stage = by_id[sid]
+            if task.done() and not task.cancelled():
+                result = _task_result(task, stage)
+                earlier = run.record.stages.get(sid)
+                if earlier is not None and earlier.verdict == TIMEOUT:
+                    result.detail = {**result.detail, "late": True}
+                run.record.stages[sid] = result
+            elif sid not in run.record.stages:
+                run.record.stages[sid] = StageResult(
+                    id=sid, kind=stage["kind"], role=stage["role"], verdict=TIMEOUT,
+                    reason="no answer before the run ended")
 
     @staticmethod
     async def _close(up: Optional[Upstream]) -> None:
@@ -903,14 +1378,20 @@ class WakeProxy:
                 learnt, command_view = await self._learn(record, embedding, clip_name)
 
         en, de = record.verdicts.get(EN, Verdict()), record.verdicts.get(DE, Verdict())
+        stages = [record.stages[sid].to_row() for sid in record.stage_order
+                  if sid in record.stages]
         row = {
             "at": record.started_at,
             "satellite_id": record.satellite_id,
             "wake_word": record.wake_word_phrase,
             "wake_word_audio_ms": record.wake_word_audio_ms,
             "silence_seconds": record.silence_seconds,
+            "mode": record.mode,
             "authority": record.authority,
             "verdict": record.verdict,
+            "reason": record.reason,
+            "boundary_ms": record.boundary_ms,
+            "stages": stages,
             "en": en.verdict, "en_reason": en.reason,
             "en_ms": round(en.ms, 1) if en.ms is not None else None,
             "de": de.verdict, "de_reason": de.reason,
@@ -937,9 +1418,9 @@ class WakeProxy:
         self._append_jsonl(row)
         if record.has_wake_word:
             _LOGGER.info(
-                "[wake] %s: %s — en %s · de %s → %s (%s) · voice %s%s%s",
+                "[wake] %s: %s — %s → %s (%s) · voice %s%s%s",
                 record.satellite_id or "?", record.wake_word_phrase,
-                _describe_verdict(en), _describe_verdict(de) if DE in self.urls else "–",
+                " · ".join(_describe_stage(s) for s in stages) or record.mode,
                 record.verdict or "no verdict", record.authority,
                 _describe_view(wake_view),
                 f" · label {record.label}" if record.label else "",
@@ -960,7 +1441,7 @@ class WakeProxy:
             sid, name = window
             n = self.prints.add(sid, name, embedding, source="enroll", clip=clip_name)
             return f"{name} (enrolment, {n})", None
-        if record.verdict != "accepted" or record.label == LABEL_FALSE:
+        if record.verdict != ACCEPTED or record.label == LABEL_FALSE:
             return None, None
         try:
             view = await self.tools.verify_command(record.command())
@@ -1083,7 +1564,7 @@ class WakeProxy:
             age = _age_seconds(candidate.get("at"))
             if age is None or age > max_age:
                 break
-            if target == TARGET_REJECTED and candidate.get("verdict") != "rejected":
+            if target == TARGET_REJECTED and candidate.get("verdict") != REJECTED:
                 continue
             row = candidate
             break
@@ -1101,7 +1582,7 @@ class WakeProxy:
                 "label": label, "in_progress": False}
 
     def report(self, days: int = 7) -> dict:
-        """Per day: wake word runs, what the deciding verifier did, and what
+        """Per day: wake word runs, what Home Assistant was told, and what
         was marked — false alarms that got through, wake words it missed."""
         cutoff = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
         per_day: dict[str, dict] = {}
@@ -1116,15 +1597,15 @@ class WakeProxy:
             })
             day["runs"] += 1
             verdict = row.get("verdict")
-            day[verdict if verdict in ("accepted", "rejected") else "no_verdict"] += 1
-            if row.get("en") == "accepted":
+            day[verdict if verdict in (ACCEPTED, REJECTED) else "no_verdict"] += 1
+            if row.get("en") == ACCEPTED:
                 day["en_accepted"] += 1
-            if row.get("de") == "accepted":
+            if row.get("de") == ACCEPTED:
                 day["de_accepted"] += 1
             if row.get("label") == LABEL_FALSE:
-                day["false_alarms_through" if verdict == "accepted"
+                day["false_alarms_through" if verdict == ACCEPTED
                     else "false_alarms_caught"] += 1
-            elif row.get("label") == LABEL_WAKE and verdict == "rejected":
+            elif row.get("label") == LABEL_WAKE and verdict == REJECTED:
                 day["missed"] += 1
         totals: dict[str, int] = {}
         for day in per_day.values():
@@ -1150,7 +1631,7 @@ class WakeProxy:
             labelled = [r for r in rows if r.get("label") == label]
             out[label] = {
                 "runs": len(labelled),
-                **{f"{s}_accepted": sum(1 for r in labelled if r.get(s) == "accepted")
+                **{f"{s}_accepted": sum(1 for r in labelled if r.get(s) == ACCEPTED)
                    for s in SOURCES},
                 **{f"{s}_judged": sum(1 for r in labelled if r.get(s)) for s in SOURCES},
             }
@@ -1159,10 +1640,28 @@ class WakeProxy:
             "runs": len(both),
             "agree": sum(1 for r in both if r["en"] == r["de"]),
             "de_only_accepted": sum(1 for r in both
-                                    if r["de"] == "accepted" and r["en"] != "accepted"),
+                                    if r["de"] == ACCEPTED and r["en"] != ACCEPTED),
             "en_only_accepted": sum(1 for r in both
-                                    if r["en"] == "accepted" and r["de"] != "accepted"),
+                                    if r["en"] == ACCEPTED and r["de"] != ACCEPTED),
         }
+        return out
+
+    def _stored_runs(self, *, wake_word: Optional[str], label: Optional[str],
+                     limit: int) -> list[tuple[dict, bytes]]:
+        if self.runs_dir is None:
+            raise ValueError("no data directory")
+        word = _normalize(wake_word) if wake_word else None
+        rows = [r for r in self.history()
+                if r.get("clip") and r.get("wake_word")
+                and (word is None or _normalize(r.get("wake_word")) == word)
+                and (label is None or r.get("label") == label)][-limit:]
+        out = []
+        for row in rows:
+            path = self.runs_dir / row["clip"]
+            if not path.exists():
+                continue
+            with wave.open(str(path), "rb") as w:
+                out.append((row, w.readframes(w.getnframes())))
         return out
 
     async def replay(self, source: str, *, label: Optional[str] = None,
@@ -1171,18 +1670,8 @@ class WakeProxy:
         thresholds, this says what it now makes of the same wake words."""
         if source not in self.urls:
             raise ValueError(f"no {source} verifier configured")
-        if self.runs_dir is None:
-            raise ValueError("no data directory")
-        rows = [r for r in self.history()
-                if r.get("clip") and r.get("wake_word")
-                and (label is None or r.get("label") == label)][-limit:]
         results = []
-        for row in rows:
-            path = self.runs_dir / row["clip"]
-            if not path.exists():
-                continue
-            with wave.open(str(path), "rb") as w:
-                audio = w.readframes(w.getnframes())
+        for row, audio in self._stored_runs(wake_word=None, label=label, limit=limit):
             verdict, reason = await self._replay_one(source, row, audio)
             results.append({"at": row.get("at"), "clip": row["clip"],
                             "label": row.get("label"), "verdict": verdict,
@@ -1220,9 +1709,9 @@ class WakeProxy:
                     event = json.loads(message)
                     output = event.get("wake_word_output") or {}
                     if event.get("type") == "wake-word-end":
-                        return "accepted", None
+                        return ACCEPTED, None
                     if event.get("type") == "wake-word-rejected":
-                        return "rejected", output.get("reason")
+                        return REJECTED, output.get("reason")
                 return None, "closed without a verdict"
 
             try:
@@ -1236,6 +1725,94 @@ class WakeProxy:
                 pass
             await self._close(upstream)
 
+    async def evaluate(self, stages: list[dict], *, wake_word: Optional[str] = None,
+                       label: Optional[str] = None, limit: int = 100,
+                       tail_ms: int = DEFAULT_TAIL_MS) -> dict:
+        """Judge stored wake words with these stages, as a cascade would: a
+        model before it goes live, or a cascade before it decides.
+
+        Per label: how many the cascade accepts, and per model stage the
+        scores, so a threshold can be chosen on the real clips — the
+        highest one that keeps every labelled wake word, and how many
+        labelled false alarms it then catches.
+        """
+        stages = [dict(s) for s in stages if s.get("role", ROLE_REQUIRED) != ROLE_OFF]
+        for stage in stages:
+            stage.setdefault("role", ROLE_REQUIRED)
+            stage["id"] = stage_id(stage)
+        rows = []
+        for row, audio in self._stored_runs(wake_word=wake_word, label=label, limit=limit):
+            results = [await self._offline_stage(stage, row, audio, tail_ms)
+                       for stage in stages]
+            verdict, decider = decide(results)
+            rows.append({"at": row.get("at"), "clip": row["clip"], "label": row.get("label"),
+                         "wake_word": row.get("wake_word"), "recorded": row.get("verdict"),
+                         "verdict": verdict, "decided_by": decider.id if decider else None,
+                         "stages": [r.to_row() for r in results]})
+        summary: dict[str, dict] = {}
+        for row in rows:
+            entry = summary.setdefault(row["label"] or "unlabelled",
+                                       {"runs": 0, "accepted": 0, "rejected": 0})
+            entry["runs"] += 1
+            entry[row["verdict"]] += 1
+        thresholds = {}
+        for stage in stages:
+            if stage["kind"] != KIND_MODEL:
+                continue
+            # A judged clip without a score is one the model found no trace
+            # of the wake word in: below any threshold.
+            scores = {lab: [s.get("score") for r in rows if r["label"] == lab
+                            for s in r["stages"] if s["id"] == stage["id"]
+                            and s["verdict"] in (ACCEPTED, REJECTED)]
+                      for lab in LABELS}
+            wake, false = scores[LABEL_WAKE], scores[LABEL_FALSE]
+            keep_all = (min(wake) if wake and all(s is not None for s in wake) else None)
+            scored_false = [s for s in false if s is not None]
+            thresholds[stage["id"]] = {
+                "wake_scores": sorted(s for s in wake if s is not None),
+                "wake_unmatched": sum(1 for s in wake if s is None),
+                "false_scores": sorted(scored_false),
+                "highest_false": max(scored_false) if scored_false else None,
+                "keeps_every_wake": keep_all,
+                "false_caught_there": (sum(1 for s in false if s is None or s < keep_all)
+                                       if keep_all is not None else None),
+                "false_labelled": len(false),
+            }
+        return {"stages": stages, "summary": summary, "thresholds": thresholds,
+                "results": rows}
+
+    async def _offline_stage(self, stage: dict, row: dict, audio: bytes,
+                             tail_ms: int) -> StageResult:
+        result = StageResult(id=stage["id"], kind=stage["kind"], role=stage["role"])
+        wake_ms = int(row.get("wake_word_audio_ms") or 1500)
+        word = _normalize(row.get("wake_word"))
+        try:
+            if stage["kind"] == KIND_MODEL:
+                model = self.models.get(stage.get("model"))
+                if model is None:
+                    result.verdict = ERROR
+                    result.reason = self.models.errors.get(stage.get("model")) or "no such model"
+                else:
+                    window = analysis_window(audio, wake_ms, tail_ms)
+                    _model_result(result, await asyncio.to_thread(
+                        model.score, window, stage.get("threshold"), stage.get("frames")))
+            elif stage["kind"] == KIND_REMOTE:
+                source = stage.get("source")
+                if source not in self.urls:
+                    result.reason = "not configured"
+                elif word not in self.verifies.get(source, set()):
+                    result.reason = "does not verify this wake word"
+                else:
+                    verdict, reason = await self._replay_one(source, row, audio)
+                    result.verdict = verdict or ERROR
+                    result.reason = reason
+            elif stage["kind"] == KIND_VOICE and self.tools is not None:
+                embedding = await self.tools.embed_wake(audio[: wake_ms * _BYTES_PER_MS])
+                _voice_result(result, self.prints.match(embedding))
+        except Exception as exc:
+            result.verdict, result.reason = ERROR, str(exc) or type(exc).__name__
+        return result
+
     def status(self, recent: int = 20) -> dict[str, Any]:
         window = self.prints.window_speaker()
         label = self._window_label()
@@ -1243,6 +1820,7 @@ class WakeProxy:
             "upstreams": dict(self.urls),
             "verifies": {k: sorted(v) for k, v in self.verifies.items()},
             "settings": dict(self.prints.settings),
+            "wake_words": self.listed_wake_words(),
             "enrolling": {"speaker": window[1], "seconds_left": round(
                 self.prints.enrolling[2] - time.time())} if window else None,
             "labelling": {"label": label, "seconds_left": round(
@@ -1251,6 +1829,46 @@ class WakeProxy:
             "comparison": self.comparison(),
             "recent": self.records[-recent:] if recent else [],
         }
+
+
+def _task_result(task: asyncio.Task, stage: dict) -> StageResult:
+    try:
+        return task.result()
+    except BaseException as exc:  # cancelled or failed: no judgement
+        return StageResult(id=stage["id"], kind=stage["kind"], role=stage["role"],
+                           verdict=ERROR, reason=str(exc) or type(exc).__name__)
+
+
+def _model_result(result: StageResult, score) -> None:
+    result.verdict = ACCEPTED if score.accepted else REJECTED
+    result.score, result.threshold = score.score, score.threshold
+    result.detail = {"peak": score.peak, "frames": score.frames}
+
+
+def _remote_result(result: StageResult, event: Optional[dict]) -> None:
+    if event is None:
+        result.verdict, result.reason = ERROR, "closed without a verdict"
+        return
+    output = event.get("wake_word_output") or {}
+    if event.get("type") == "wake-word-end":
+        result.verdict = ACCEPTED
+        boundary = output.get("wake_word_audio_ms")
+        result.boundary_ms = int(boundary) if isinstance(boundary, int) else None
+    elif event.get("type") == "wake-word-rejected":
+        result.verdict, result.reason = REJECTED, output.get("reason")
+    else:
+        result.verdict = ERROR
+        result.reason = f"{event.get('code')}: {event.get('message')}"
+
+
+def _voice_result(result: StageResult, view: Optional[SpeakerView]) -> None:
+    if view is None or view.error:
+        result.verdict, result.reason = SKIPPED, view.error if view else "not checked"
+        return
+    result.verdict = ACCEPTED if view.is_match else REJECTED
+    result.score = round(view.distance, 4) if view.distance is not None else None
+    result.threshold = view.threshold
+    result.detail = {"speaker": view.speaker, "nearest": view.nearest}
 
 
 def _age_seconds(at: Optional[str]) -> Optional[float]:
@@ -1335,14 +1953,14 @@ def _handle_label_message(proxy: WakeProxy, payload) -> dict:
     return {"ok": True, "labelled": labelled}
 
 
-def _describe_verdict(v: Verdict) -> str:
-    if v.verdict is None:
-        return "no verdict"
-    text = v.verdict
-    if v.reason:
-        text += f" ({v.reason})"
-    if v.ms is not None:
-        text += f" {v.ms:.0f} ms"
+def _describe_stage(stage: dict) -> str:
+    text = f"{stage['id']} {stage['verdict']}"
+    if stage.get("score") is not None:
+        text += f" {stage['score']}"
+    if stage.get("reason"):
+        text += f" ({stage['reason']})"
+    if stage.get("role") != ROLE_REQUIRED:
+        text += f" [{stage.get('role')}]"
     return text
 
 
@@ -1367,9 +1985,9 @@ async def run_wake_proxy(proxy: WakeProxy, host: str, port: int) -> None:
         access_log=False, ws_max_size=16 * 1024 * 1024, proxy_headers=False,
     )
     server = uvicorn.Server(config)
-    _LOGGER.info("Wake word proxy on %s:%d → %s (authority %s)", host, port,
-                 ", ".join(f"{k} {v}" for k, v in proxy.urls.items()),
-                 proxy.prints.settings.get("authority"))
+    _LOGGER.info("Wake word proxy on %s:%d → %s (authority %s, %d uploaded model(s))",
+                 host, port, ", ".join(f"{k} {v}" for k, v in proxy.urls.items()),
+                 proxy.prints.settings.get("authority"), len(proxy.models.meta))
     refresher = asyncio.create_task(proxy.keep_info_fresh())
     try:
         await server.serve()
