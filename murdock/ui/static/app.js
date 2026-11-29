@@ -160,7 +160,7 @@ $$(".tab-btn").forEach((btn) => {
         if (btn.dataset.tab === "recognition") { loadRecognition(); loadSettings(); }
         // The experimental tab hosts settings cards, so it needs the
         // same population pass as the settings tab.
-        if (btn.dataset.tab === "experimental") loadSettings();
+        if (btn.dataset.tab === "experimental") { loadSettings(); loadWake(); }
     });
 });
 
@@ -3072,6 +3072,344 @@ if (qualityRescoreBtn) {
             fb.textContent = t("generic.error", { err: err.message });
         } finally {
             qualityRescoreBtn.disabled = false;
+        }
+    });
+}
+
+// --- Wake word check (experimental) ----------------------------------------
+//
+// Per wake word an ordered list of stages, edited as a draft and saved
+// whole (PUT /api/wake/cascade/{word}). Models are uploaded once and can
+// then be put into any wake word's cascade.
+
+const WAKE_ROLES = ["required", "fallback", "advisory", "off"];
+let wakeStatus = null;
+const wakeDrafts = {};
+
+function wakeModels() {
+    const out = {};
+    ((wakeStatus && wakeStatus.models) || []).forEach((m) => { out[m.id] = m; });
+    return out;
+}
+
+function wakeKindLabel(kind) {
+    return kind === "vsww" ? "vsWakeWord" : kind === "oww" ? "openWakeWord" : kind;
+}
+
+function wakeStageLabel(stage) {
+    if (stage.kind === "model") {
+        const m = wakeModels()[stage.model];
+        return m ? `${m.name} · ${wakeKindLabel(m.kind)}` : stage.model;
+    }
+    if (stage.kind === "remote") return t("wake.stage_remote", { source: (stage.source || "").toUpperCase() });
+    return t("wake.stage_voice");
+}
+
+function wakeDraftFor(word) {
+    if (!wakeDrafts[word]) {
+        const cfg = ((wakeStatus && wakeStatus.words) || []).find((w) => w.id === word);
+        wakeDrafts[word] = cfg
+            ? { id: cfg.id, phrase: cfg.phrase, enabled: cfg.enabled !== false, tail_ms: cfg.tail_ms ?? 300,
+                source: cfg.source, listed: cfg.listed,
+                stages: cfg.stages.map(({ kind, role, model, source, threshold, frames, usable }) =>
+                    ({ kind, role, model, source, threshold, frames, usable })) }
+            : { id: word, phrase: word.replace(/_/g, " "), enabled: true, tail_ms: 300,
+                source: "new", listed: false, stages: [] };
+    }
+    return wakeDrafts[word];
+}
+
+function wakeAddOptions(draft) {
+    const have = new Set(draft.stages.map((s) => s.kind === "model" ? "model:" + s.model
+        : s.kind === "remote" ? "remote:" + s.source : "voice"));
+    const opts = [];
+    Object.values(wakeModels()).forEach((m) => {
+        if (!have.has("model:" + m.id)) opts.push([`model:${m.id}`, `${m.name} · ${wakeKindLabel(m.kind)}`]);
+    });
+    const remote = (wakeStatus && wakeStatus.remote) || {};
+    ["en", "de"].forEach((s) => {
+        if (remote[s] && remote[s].url && !have.has("remote:" + s)) opts.push([`remote:${s}`, t("wake.stage_remote", { source: s.toUpperCase() })]);
+    });
+    if (!have.has("voice")) opts.push(["voice", t("wake.stage_voice")]);
+    return opts;
+}
+
+function renderWakeWord(draft) {
+    const models = wakeModels();
+    const rows = draft.stages.map((s, i) => {
+        const m = s.kind === "model" ? models[s.model] : null;
+        const unusable = s.usable === false && s.role !== "off"
+            ? ` <span class="badge warn">${escapeHtml(t("wake.unusable"))}</span>` : "";
+        const roleSel = `<select data-wake-role>${WAKE_ROLES.map((r) =>
+            `<option value="${r}"${r === s.role ? " selected" : ""}>${escapeHtml(t("wake.role_" + r))}</option>`).join("")}</select>`;
+        const thr = s.kind === "model"
+            ? `<input type="number" step="0.01" data-wake-thr value="${s.threshold ?? ""}" placeholder="${m && m.threshold != null ? m.threshold : ""}" style="width:6em">` : "";
+        const frames = s.kind === "model"
+            ? `<input type="number" min="1" max="10" data-wake-frames value="${s.frames ?? ""}" placeholder="${m && m.frames != null ? m.frames : ""}" style="width:4em">` : "";
+        return `<tr data-idx="${i}"><td>${escapeHtml(wakeStageLabel(s))}${unusable}</td><td>${roleSel}</td>` +
+               `<td>${thr}</td><td>${frames}</td>` +
+               `<td><button type="button" class="secondary small" data-wake-up title="↑">↑</button> ` +
+               `<button type="button" class="danger small" data-wake-del title="×">×</button></td></tr>`;
+    }).join("");
+    const listed = draft.listed
+        ? `<span class="badge ok">${escapeHtml(t("wake.listed"))}</span>`
+        : `<span class="badge warn">${escapeHtml(t("wake.not_listed"))}</span>`;
+    const source = `<span class="badge">${escapeHtml(t("wake.source_" + draft.source))}</span>`;
+    const options = wakeAddOptions(draft).map(([v, l]) => `<option value="${escapeHtml(v)}">${escapeHtml(l)}</option>`).join("");
+    return `<div class="list-item" data-wake-word="${escapeHtml(draft.id)}">
+        <div class="row"><h3>${escapeHtml(draft.phrase || draft.id)} <span class="meta">${escapeHtml(draft.id)}</span></h3>${listed} ${source}</div>
+        <div class="row">
+            <label><span>${escapeHtml(t("wake.phrase"))}</span> <input type="text" data-wake-phrase value="${escapeHtml(draft.phrase || "")}" maxlength="60"></label>
+            <label><span>${escapeHtml(t("wake.tail"))}</span> <input type="number" min="0" max="1000" step="50" data-wake-tail value="${draft.tail_ms}" style="width:6em"></label>
+            <label class="switch"><input type="checkbox" data-wake-enabled${draft.enabled ? " checked" : ""}><span>${escapeHtml(t("wake.enabled"))}</span></label>
+        </div>
+        <table class="distances"><thead><tr><th>${escapeHtml(t("wake.col_stage"))}</th><th>${escapeHtml(t("wake.col_role"))}</th>` +
+        `<th>${escapeHtml(t("wake.col_threshold"))}</th><th>${escapeHtml(t("wake.col_frames"))}</th><th></th></tr></thead>
+        <tbody>${rows || `<tr><td colspan="5" class="meta">${escapeHtml(t("wake.no_stages"))}</td></tr>`}</tbody></table>
+        <div class="row">
+            ${options ? `<select data-wake-add>${options}</select> <button type="button" class="secondary" data-wake-add-btn>${escapeHtml(t("wake.add_stage"))}</button>` : ""}
+        </div>
+        <div class="row">
+            <button type="button" data-wake-save>${escapeHtml(t("generic.save"))}</button>
+            ${draft.source === "configured" ? `<button type="button" class="secondary" data-wake-reset>${escapeHtml(t("wake.reset"))}</button>` : ""}
+            ${draft.source !== "new" ? `<button type="button" class="secondary" data-wake-eval>${escapeHtml(t("wake.evaluate"))}</button>` : ""}
+        </div>
+        <div class="feedback" data-wake-fb></div>
+    </div>`;
+}
+
+function wakeSyncDraft(item) {
+    const draft = wakeDraftFor(item.dataset.wakeWord);
+    draft.phrase = item.querySelector("[data-wake-phrase]").value.trim();
+    draft.tail_ms = parseInt(item.querySelector("[data-wake-tail]").value, 10) || 0;
+    draft.enabled = item.querySelector("[data-wake-enabled]").checked;
+    item.querySelectorAll("tr[data-idx]").forEach((tr) => {
+        const s = draft.stages[parseInt(tr.dataset.idx, 10)];
+        s.role = tr.querySelector("[data-wake-role]").value;
+        const thr = tr.querySelector("[data-wake-thr]");
+        const frames = tr.querySelector("[data-wake-frames]");
+        if (thr) s.threshold = thr.value === "" ? null : parseFloat(thr.value);
+        if (frames) s.frames = frames.value === "" ? null : parseInt(frames.value, 10);
+    });
+    return draft;
+}
+
+function wakeEvalText(result) {
+    const lines = [];
+    Object.entries(result.summary || {}).forEach(([label, s]) => {
+        lines.push(t("wake.eval_line", { label: t("wake.label_" + label), runs: s.runs, accepted: s.accepted, rejected: s.rejected }));
+    });
+    if (!lines.length) lines.push(t("wake.eval_empty"));
+    const several = Object.keys(result.thresholds || {}).length > 1;
+    Object.entries(result.thresholds || {}).forEach(([id, th]) => {
+        const parts = [];
+        if (th.keeps_every_wake != null) {
+            parts.push(t("wake.eval_threshold", { score: th.keeps_every_wake, caught: th.false_caught_there, of: th.false_labelled }));
+        } else if (th.wake_unmatched) {
+            parts.push(t("wake.eval_unmatched", { n: th.wake_unmatched }));
+        }
+        if (th.highest_false != null) parts.push(t("wake.eval_highest_false", { score: th.highest_false }));
+        if (!parts.length) return;
+        const name = several ? wakeStageLabel({ kind: "model", model: id.replace(/^model:/, "") }) + ": " : "";
+        lines.push(name + parts.join(", "));
+    });
+    return lines.join(" · ");
+}
+
+function renderWake() {
+    const words = $("#wake-words");
+    const ids = ((wakeStatus && wakeStatus.words) || []).map((w) => w.id);
+    Object.keys(wakeDrafts).forEach((id) => { if (!ids.includes(id)) ids.push(id); });
+    words.innerHTML = ids.map((id) => renderWakeWord(wakeDraftFor(id))).join("") ||
+        `<p class="meta">${escapeHtml(t("wake.no_words"))}</p>`;
+
+    const models = (wakeStatus && wakeStatus.models) || [];
+    $("#wake-models").innerHTML = models.map((m) => {
+        const state = m.loaded
+            ? `<span class="badge ok">${escapeHtml(t("wake.loaded"))}</span>`
+            : `<span class="badge err">${escapeHtml(m.error || t("wake.not_loaded"))}</span>`;
+        const phon = m.phonemes && m.phonemes.length ? ` · /${escapeHtml(m.phonemes.map((p) => p.join("")).join(", "))}/` : "";
+        return `<div class="list-item" data-wake-model="${escapeHtml(m.id)}">
+            <div class="row"><h3>${escapeHtml(m.name)}</h3><span class="badge">${escapeHtml(wakeKindLabel(m.kind))}</span> ${state}</div>
+            <div class="meta">${escapeHtml(t("wake.model_meta", { word: m.wake_word, threshold: m.threshold ?? "–", frames: m.frames ?? 1 }))}${phon} · ${escapeHtml(m.id)}</div>
+            <div class="row">
+                <button type="button" class="secondary" data-wake-model-use>${escapeHtml(t("wake.use_for", { word: m.wake_word }))}</button>
+                <button type="button" class="secondary" data-wake-model-eval>${escapeHtml(t("wake.evaluate"))}</button>
+                <button type="button" class="danger" data-wake-model-del>${escapeHtml(t("wake.delete"))}</button>
+            </div>
+            <div class="feedback" data-wake-fb></div>
+        </div>`;
+    }).join("") || `<p class="meta">${escapeHtml(t("wake.no_models"))}</p>`;
+
+    const front = $("#wake-frontend");
+    const needs = models.some((m) => m.kind === "oww") && wakeStatus.frontend && !wakeStatus.frontend.ready;
+    front.hidden = !needs;
+    if (needs) front.textContent = t("wake.frontend_missing", { err: wakeStatus.frontend.error || "" });
+}
+
+async function loadWake() {
+    const absent = $("#wake-absent");
+    const body = $("#wake-body");
+    if (!absent || !body) return;
+    try {
+        wakeStatus = await api("/api/wake/cascade");
+    } catch (err) {
+        absent.hidden = false;
+        body.hidden = true;
+        return;
+    }
+    absent.hidden = true;
+    body.hidden = false;
+    Object.keys(wakeDrafts).forEach((k) => delete wakeDrafts[k]);
+    renderWake();
+}
+
+function wakeFeedback(el, kind, text) {
+    if (!el) return;
+    el.className = "feedback " + kind;
+    el.textContent = text;
+}
+
+if ($("#wake-card")) {
+    $("#wake-words").addEventListener("click", async (ev) => {
+        const item = ev.target.closest("[data-wake-word]");
+        if (!item) return;
+        const word = item.dataset.wakeWord;
+        const fb = item.querySelector("[data-wake-fb]");
+        const tr = ev.target.closest("tr[data-idx]");
+        if (ev.target.matches("[data-wake-add-btn]")) {
+            const draft = wakeSyncDraft(item);
+            const value = item.querySelector("[data-wake-add]").value;
+            const [kind, ref] = value.includes(":") ? value.split(/:(.*)/s) : [value, null];
+            const stage = { kind, role: kind === "model" ? "advisory" : "required", usable: true };
+            if (kind === "model") stage.model = ref;
+            if (kind === "remote") stage.source = ref;
+            if (kind === "voice") stage.role = "advisory";
+            draft.stages.push(stage);
+            item.outerHTML = renderWakeWord(draft);
+        } else if (ev.target.matches("[data-wake-del]") && tr) {
+            const draft = wakeSyncDraft(item);
+            draft.stages.splice(parseInt(tr.dataset.idx, 10), 1);
+            item.outerHTML = renderWakeWord(draft);
+        } else if (ev.target.matches("[data-wake-up]") && tr) {
+            const draft = wakeSyncDraft(item);
+            const i = parseInt(tr.dataset.idx, 10);
+            if (i > 0) [draft.stages[i - 1], draft.stages[i]] = [draft.stages[i], draft.stages[i - 1]];
+            item.outerHTML = renderWakeWord(draft);
+        } else if (ev.target.matches("[data-wake-save]")) {
+            const draft = wakeSyncDraft(item);
+            const body = {
+                phrase: draft.phrase || null, enabled: draft.enabled, tail_ms: draft.tail_ms,
+                stages: draft.stages.map(({ kind, role, model, source, threshold, frames }) => {
+                    const s = { kind, role };
+                    if (model) s.model = model;
+                    if (source) s.source = source;
+                    if (threshold != null && !Number.isNaN(threshold)) s.threshold = threshold;
+                    if (frames != null && !Number.isNaN(frames)) s.frames = frames;
+                    return s;
+                }),
+            };
+            try {
+                await api(`/api/wake/cascade/${encodeURIComponent(word)}`, {
+                    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+                });
+                await loadWake();
+                wakeFeedback($(`[data-wake-word="${CSS.escape(word)}"] [data-wake-fb]`), "ok", t("wake.saved"));
+            } catch (err) {
+                wakeFeedback(fb, "err", t("generic.error", { err: err.message }));
+            }
+        } else if (ev.target.matches("[data-wake-reset]")) {
+            try {
+                await api(`/api/wake/cascade/${encodeURIComponent(word)}`, { method: "DELETE" });
+                await loadWake();
+            } catch (err) {
+                wakeFeedback(fb, "err", t("generic.error", { err: err.message }));
+            }
+        } else if (ev.target.matches("[data-wake-eval]")) {
+            wakeFeedback(fb, "", t("wake.evaluating"));
+            try {
+                const result = await api("/api/wake/evaluate", {
+                    method: "POST", headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ wake_word: word, cascade: true }),
+                });
+                wakeFeedback(fb, "ok", wakeEvalText(result));
+            } catch (err) {
+                wakeFeedback(fb, "err", t("generic.error", { err: err.message }));
+            }
+        }
+    });
+
+    $("#wake-models").addEventListener("click", async (ev) => {
+        const item = ev.target.closest("[data-wake-model]");
+        if (!item) return;
+        const id = item.dataset.wakeModel;
+        const model = wakeModels()[id];
+        const fb = item.querySelector("[data-wake-fb]");
+        if (ev.target.matches("[data-wake-model-use]")) {
+            // Into the wake word's cascade as advisory: it watches real wake
+            // words until it is trusted to decide.
+            const draft = wakeDraftFor(model.wake_word);
+            if (!draft.stages.some((s) => s.kind === "model" && s.model === id)) {
+                draft.stages.push({ kind: "model", model: id, role: "advisory", usable: true });
+            }
+            renderWake();
+            const target = $(`[data-wake-word="${CSS.escape(model.wake_word)}"]`);
+            if (target) {
+                wakeFeedback(target.querySelector("[data-wake-fb]"), "warn", t("wake.added_unsaved"));
+                target.scrollIntoView({ behavior: "smooth", block: "center" });
+            }
+        } else if (ev.target.matches("[data-wake-model-eval]")) {
+            wakeFeedback(fb, "", t("wake.evaluating"));
+            try {
+                const result = await api("/api/wake/evaluate", {
+                    method: "POST", headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ model: id }),
+                });
+                wakeFeedback(fb, "ok", wakeEvalText(result));
+            } catch (err) {
+                wakeFeedback(fb, "err", t("generic.error", { err: err.message }));
+            }
+        } else if (ev.target.matches("[data-wake-model-del]")) {
+            if (!confirm(t("wake.confirm_delete", { name: model ? model.name : id }))) return;
+            try {
+                await api(`/api/wake/models/${encodeURIComponent(id)}`, { method: "DELETE" });
+                await loadWake();
+            } catch (err) {
+                wakeFeedback(fb, "err", t("generic.error", { err: err.message }));
+            }
+        }
+    });
+
+    $("#wake-new-btn").addEventListener("click", () => {
+        const raw = $("#wake-new-id").value.trim();
+        const id = raw.toLowerCase().replace(/[-\s]+/g, "_").replace(/[^a-z0-9_]/g, "");
+        if (!id) return;
+        const draft = wakeDraftFor(id);
+        if (draft.source === "new" && raw) draft.phrase = raw;
+        $("#wake-new-id").value = "";
+        renderWake();
+    });
+
+    $("#wake-upload-form").addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const form = ev.target;
+        const fb = $("#wake-feedback");
+        const files = form.querySelector("input[type=file]").files;
+        if (!files.length) return;
+        const data = new FormData();
+        [...files].forEach((f) => data.append("files", f, f.name));
+        const word = form.querySelector("[name=wake_word]").value.trim();
+        if (word) data.append("wake_word", word);
+        wakeFeedback(fb, "", t("wake.uploading"));
+        try {
+            const result = await api("/api/wake/models", { method: "POST", body: data });
+            form.reset();
+            await loadWake();
+            wakeFeedback($("#wake-feedback"), "ok", result.frontend
+                ? t("wake.frontend_uploaded", { name: result.frontend })
+                : t("wake.uploaded", { name: result.name, word: result.wake_word }));
+        } catch (err) {
+            wakeFeedback(fb, "err", t("generic.error", { err: err.message }));
         }
     });
 }

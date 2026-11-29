@@ -305,6 +305,54 @@
                 <div id="whisper-feedback" class="feedback"></div>
             </div>
 
+            <div class="card" id="wake-card">
+                <h2 data-i18n="wake.title">Wake word check (experimental)</h2>
+                <p class="meta" data-i18n="wake.description">
+                    With Home Assistant's next-generation voice, satellites send
+                    the audio of the wake word itself. Murdock checks it before
+                    the command goes on — with models you upload, the Voice
+                    Support apps, and the wake word voiceprints — and refuses
+                    what only sounded like the wake word.
+                </p>
+                <p id="wake-absent" class="meta" hidden data-i18n="wake.absent">
+                    The wake word proxy is not running. Set wake_proxy_upstream
+                    in the add-on configuration to switch it on.
+                </p>
+                <div id="wake-body" hidden>
+                    <h3 data-i18n="wake.words">Wake words</h3>
+                    <p class="meta" data-i18n="wake.words_hint">
+                        Required stages must all accept; a fallback decides only
+                        when no required stage could; advisory stages are only
+                        logged — the way to try a new model on real wake words
+                        before it decides anything. A stage that is broken, slow
+                        or unreachable never refuses a wake word.
+                    </p>
+                    <div id="wake-words" class="list"></div>
+                    <div class="row">
+                        <input type="text" id="wake-new-id" data-i18n-ph="wake.new_word_ph" placeholder="e.g. satori">
+                        <button type="button" class="secondary" id="wake-new-btn" data-i18n="wake.new_word">Add wake word</button>
+                    </div>
+                    <h3 data-i18n="wake.models">Uploaded models</h3>
+                    <div id="wake-frontend" class="meta warn" hidden></div>
+                    <div id="wake-models" class="list"></div>
+                    <form id="wake-upload-form">
+                        <label>
+                            <span data-i18n="wake.upload_files">Model files</span>
+                            <input type="file" name="files" multiple accept=".onnx,.json">
+                        </label>
+                        <label>
+                            <span data-i18n="wake.upload_word">Wake word</span>
+                            <input type="text" name="wake_word" data-i18n-ph="wake.upload_word_ph" placeholder="from the file name if empty">
+                        </label>
+                        <small class="meta" data-i18n="wake.upload_hint">openWakeWord: the .onnx. vsWakeWord: the .onnx together with its .json. microWakeWord (.tflite) cannot be checked here yet.</small>
+                        <div class="row">
+                            <button type="submit" data-i18n="wake.upload">Upload</button>
+                        </div>
+                    </form>
+                    <div id="wake-feedback" class="feedback"></div>
+                </div>
+            </div>
+
         </section>
 
         <section id="tab-settings" class="tab">

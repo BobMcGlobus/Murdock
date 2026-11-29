@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.15.0 (beta)
+
+### A wake word check of its own (experimental)
+
+Home Assistant 2026.12's Labs feature "Next-generation voice" sends every
+voice run to a Voice Support app, with the audio of the wake word itself.
+Murdock can now be that app: set `wake_proxy_upstream` to the official
+Voice Support app and point Home Assistant's Voice support integration
+at Murdock on port 10900.
+
+Per wake word Murdock runs a cascade of stages: models uploaded in the
+Web UI (Experimental → Wake word check), the Voice Support apps, and the
+voiceprint of the wake word. Each stage is required, a fallback,
+advisory (logged only, for trying a model on real wake words), or off.
+One refusal from a required stage refuses the wake word. A stage that is
+broken, missing or too slow for Home Assistant's two seconds never
+refuses one. The official app still decides where the command ends.
+
+Models: openWakeWord classifiers (`.onnx`; Murdock fetches openWakeWord's
+front end once, or takes its two files as an upload) and vsWakeWord
+(`.onnx` with its `vs-wake-word-ctc-v1` manifest). microWakeWord
+(`.tflite`) is not supported yet. Every run's wake word audio is kept with
+each stage's result. "Test on stored wake words" replays a model or a
+cascade over the stored runs, and suggests the threshold that keeps every
+wake word labelled as meant.
+
+Only wake words with a usable cascade are offered to Home Assistant. A
+run that brings no usable wake word audio is accepted unchecked. A wake
+word without a cascade of its own goes by the Voice Support apps that
+know it, as before.
+
 ## 0.14.0
 
 ### The web API requires authentication
