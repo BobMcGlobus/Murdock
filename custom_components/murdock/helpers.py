@@ -11,13 +11,13 @@ from homeassistant.core import HomeAssistant
 
 from .const import DOMAIN, SIGNAL_SPEAKER_UPDATE  # noqa: F401  (re-export)
 from .coordinator import MurdockCoordinator, SpeakerState
+from .selection import pick_coordinator
 
 
-def _coordinator(hass: HomeAssistant) -> MurdockCoordinator | None:
-    entries = hass.data.get(DOMAIN) or {}
-    for coordinator in entries.values():
-        return coordinator
-    return None
+def _coordinator(
+    hass: HomeAssistant, device_id: str | None = None
+) -> MurdockCoordinator | None:
+    return pick_coordinator((hass.data.get(DOMAIN) or {}).values(), device_id)
 
 
 async def async_get_speaker(
@@ -30,7 +30,7 @@ async def async_get_speaker(
     the freshness window. Subscribe to ``SIGNAL_SPEAKER_UPDATE`` via the
     dispatcher to react to speaker changes.
     """
-    coordinator = _coordinator(hass)
+    coordinator = _coordinator(hass, device_id)
     if coordinator is None:
         return None
     return coordinator.state_for_device(device_id)
