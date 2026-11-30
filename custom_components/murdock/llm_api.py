@@ -6,6 +6,10 @@ every turn (`async_get_api_instance` is called fresh per request), which
 is exactly what makes this reliable where `extra_system_prompt` — set
 once per conversation — goes stale.
 
+One API for all entries: its id is the integration's, and Home Assistant
+refuses a second API under the same id. Each turn picks the entry that
+answers for the turn's device (``selection.pick_coordinator``).
+
 Phase 1 ships no tools; the value is the prompt contribution alone.
 """
 
@@ -17,6 +21,7 @@ from typing import TYPE_CHECKING
 from homeassistant.helpers import llm
 
 from .const import DOMAIN
+from .selection import pick_coordinator
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -45,13 +50,15 @@ _HINT_INSTRUCTION = (
 
 
 def build_speaker_line(
-    coordinator: MurdockCoordinator, device_id: str | None
+    coordinator: MurdockCoordinator | None, device_id: str | None
 ) -> str:
     """The one line that must never be missing (plan §18).
 
     A silent absence reads as "no objections, probably the main user" —
     so unknown/stale/uncertain states are spelled out explicitly.
     """
+    if coordinator is None:
+        return "Sprecher: unbekannt"
     state = coordinator.state_for_device(device_id)
     if state is None:
         return "Sprecher: unbekannt"
@@ -71,13 +78,14 @@ def build_speaker_line(
 
 
 def build_api_prompt(
-    coordinator: MurdockCoordinator, llm_context: llm.LLMContext
+    coordinator: MurdockCoordinator | None, llm_context: llm.LLMContext
 ) -> str:
     parts = [
         build_speaker_line(coordinator, llm_context.device_id),
         _INSTRUCTION,
     ]
-    state = coordinator.state_for_device(llm_context.device_id)
+    state = (coordinator.state_for_device(llm_context.device_id)
+             if coordinator is not None else None)
     # Whispering is worth telling the agent even when the speaker is
     # unknown: the useful reaction is a quieter, shorter answer, and that
     # does not depend on knowing who it was.
@@ -102,19 +110,22 @@ def _render_hint(hint) -> str:
 class MurdockLLMApi(llm.API):
     """Prompt-only LLM API exposing the current speaker."""
 
-    def __init__(
-        self, hass: HomeAssistant, coordinator: MurdockCoordinator
-    ) -> None:
+    def __init__(self, hass: HomeAssistant) -> None:
         super().__init__(hass=hass, id=DOMAIN, name="Murdock")
-        self.coordinator = coordinator
+
+    def coordinator_for(self, device_id: str | None) -> MurdockCoordinator | None:
+        return pick_coordinator(
+            (self.hass.data.get(DOMAIN) or {}).values(), device_id
+        )
 
     async def async_get_api_instance(
         self, llm_context: llm.LLMContext
     ) -> llm.APIInstance:
         """Build the per-turn prompt. Tools follow in phase 2."""
+        coordinator = self.coordinator_for(llm_context.device_id)
         return llm.APIInstance(
             api=self,
-            api_prompt=build_api_prompt(self.coordinator, llm_context),
+            api_prompt=build_api_prompt(coordinator, llm_context),
             llm_context=llm_context,
             tools=[],
         )

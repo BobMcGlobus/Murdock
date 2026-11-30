@@ -31,42 +31,73 @@ _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.SENSOR]
 
+#: The LLM API's unregister callback, while any entry is loaded.
+_LLM_API_UNREGISTER = f"{DOMAIN}_llm_api_unregister"
+
+
+@callback
+def _async_hold_llm_api(hass: HomeAssistant) -> None:
+    """Register the LLM API (plan §18), unless another entry already did.
+
+    One API for all entries: its id is the integration's, and Home
+    Assistant refuses a second API under the same id — which used to fail
+    the setup of a new entry added while the old one still existed.
+    """
+    if _LLM_API_UNREGISTER not in hass.data:
+        hass.data[_LLM_API_UNREGISTER] = llm.async_register_api(
+            hass, MurdockLLMApi(hass)
+        )
+
+
+@callback
+def _async_release_llm_api(hass: HomeAssistant) -> None:
+    """Unregister the LLM API with the last entry."""
+    if hass.data.get(DOMAIN):
+        return
+    unregister = hass.data.pop(_LLM_API_UNREGISTER, None)
+    if unregister is not None:
+        unregister()
+
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Murdock from a config entry."""
     coordinator = MurdockCoordinator(hass, entry)
-    await coordinator.async_setup()
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+    try:
+        await coordinator.async_setup()
 
-    # The proxy device must exist before the satellite devices that hang
-    # under it: they point at it by registry id.
-    from .entity import proxy_device_info
+        # The proxy device must exist before the satellite devices that
+        # hang under it: they point at it by registry id.
+        from .entity import proxy_device_info
 
-    proxy = dr.async_get(hass).async_get_or_create(
-        config_entry_id=entry.entry_id, **proxy_device_info(coordinator)
-    )
-    coordinator.proxy_device_id = proxy.id
+        proxy = dr.async_get(hass).async_get_or_create(
+            config_entry_id=entry.entry_id, **proxy_device_info(coordinator)
+        )
+        coordinator.proxy_device_id = proxy.id
 
-    # LLM API (plan §18) — registered like Herold's, unregistered on unload.
-    entry.async_on_unload(
-        llm.async_register_api(hass, MurdockLLMApi(hass, coordinator))
-    )
+        _async_hold_llm_api(hass)
 
-    # Vocabulary mirroring (plan §9), opt-out via options. Deliberately
-    # best-effort: the speaker path is the reason this integration
-    # exists, so a vocabulary problem must never fail the entry setup.
-    options = {**entry.data, **entry.options}
-    if options.get(CONF_MIRROR_VOCABULARY, DEFAULT_MIRROR_VOCABULARY):
-        mirror = VocabularyMirror(hass, coordinator)
-        coordinator.vocabulary_mirror = mirror
-        try:
-            await mirror.async_setup()
-        except Exception:
-            _LOGGER.exception(
-                "Vocabulary mirroring failed to start — continuing without it"
-            )
+        # Vocabulary mirroring (plan §9), opt-out via options. Deliberately
+        # best-effort: the speaker path is the reason this integration
+        # exists, so a vocabulary problem must never fail the entry setup.
+        options = {**entry.data, **entry.options}
+        if options.get(CONF_MIRROR_VOCABULARY, DEFAULT_MIRROR_VOCABULARY):
+            mirror = VocabularyMirror(hass, coordinator)
+            coordinator.vocabulary_mirror = mirror
+            try:
+                await mirror.async_setup()
+            except Exception:
+                _LOGGER.exception(
+                    "Vocabulary mirroring failed to start — continuing without it"
+                )
 
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except Exception:
+        # Home Assistant never unloads an entry whose setup failed, so what
+        # this one started (event, MQTT and poll subscriptions) stops here —
+        # otherwise every retry adds another set next to the last.
+        await _async_teardown(hass, entry)
+        raise
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
 
@@ -75,12 +106,26 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        coordinator: MurdockCoordinator = hass.data[DOMAIN].pop(entry.entry_id)
-        mirror = getattr(coordinator, "vocabulary_mirror", None)
-        if mirror is not None:
-            await mirror.async_shutdown()
-        await coordinator.async_shutdown()
+        await _async_teardown(hass, entry)
     return unload_ok
+
+
+async def _async_teardown(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Stop what an entry started, and the LLM API with the last entry."""
+    coordinator: MurdockCoordinator | None = (
+        hass.data.get(DOMAIN) or {}
+    ).pop(entry.entry_id, None)
+    try:
+        if coordinator is not None:
+            mirror = getattr(coordinator, "vocabulary_mirror", None)
+            if mirror is not None:
+                try:
+                    await mirror.async_shutdown()
+                except Exception:
+                    _LOGGER.exception("Vocabulary mirror did not shut down cleanly")
+            await coordinator.async_shutdown()
+    finally:
+        _async_release_llm_api(hass)
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:

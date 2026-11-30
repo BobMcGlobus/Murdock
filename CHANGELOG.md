@@ -31,6 +31,18 @@ run that brings no usable wake word audio is accepted unchecked. A wake
 word without a cascade of its own goes by the Voice Support apps that
 know it, as before.
 
+### Integration 0.5.1: a second entry no longer fails
+
+Moving Murdock to a new address means adding the new entry before the
+old one is removed. The new entry's setup failed with "API murdock is
+already registered", because every entry registered the LLM API under
+the integration's id. A failed setup also left its event, MQTT and poll
+subscriptions running, and each retry added another set.
+
+There is now one LLM API for all entries. On each turn it asks the entry
+that maps the turn's satellite and is reachable. A failed setup stops
+what it started.
+
 ## 0.14.0
 
 ### The web API requires authentication
