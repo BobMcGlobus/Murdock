@@ -52,6 +52,40 @@ word without a cascade of its own goes by the reachable Voice Support
 apps that know it. With none reachable it is not offered, so satellites
 send no wake word audio for it.
 
+### Trimming: only the voice that said the wake word (experimental)
+
+A television talking before, between or after a command used to keep the
+command open until its longest allowed length, and its words ended up in
+the transcript. Where Murdock is the Voice Support app, a run now follows
+who speaks through the command. Every half second it compares the last
+second, if that second is mostly speech, with the wake word's voice
+(CAM++, the model speaker recognition already loads). Close to the wake
+word is the speaker; far from it is another voice; in between nothing is
+decided and the audio is kept. The thresholds come from the user's own
+recordings: their voice 0.59 median, television 0.93 median.
+
+Settings → Trimming, for the wake word proxy only:
+
+- **Observe** (the default in the beta) changes nothing. The log notes
+  how much of another voice and of pauses would have come out, and where
+  the speaker stopped. The recognition log keeps the trimmed recording
+  and the main service's transcript of it, next to the real answer.
+- **On** ends the command when the speaker stops, even while the
+  television goes on: the other voice counts as silence, once the
+  speaker's own was heard and two windows in a row were someone else's.
+  Speech-to-text gets the command with the other voice cut out and long
+  pauses shortened to 0.15 s on each side, transcribed once more in one
+  piece (the stream heard everything; its reading is logged as the
+  comparison).
+- **Off** follows nobody.
+
+Nothing is cut when the speaker's own voice was never recognised, when
+less than half a second of another voice was found, or when less than
+half a second of speech would be left. It costs one embedding per half
+second of speech, about 13 ms each on a desktop CPU. The idea follows
+Kiosk Satellite Ground Control's "Trimming"; none of its code or models
+are used.
+
 ### Integration 0.5.1: a second entry no longer fails
 
 Moving Murdock to a new address means adding the new entry before the

@@ -141,6 +141,7 @@ async def main() -> None:
             data_dir=settings.data_dir,
             tools=speaker_tools_for(context),
             detector_factory=detector_factory,
+            trimming=context.get_trimming_mode,
         )
         # Not in the set awaited below: a proxy that cannot bind (port
         # taken) is logged and leaves the rest of Murdock running.

@@ -1077,6 +1077,9 @@ async function loadSettings() {
         if (form.silence_abort_sec) {
             form.silence_abort_sec.value = (s.silence_abort_sec ?? 3).toFixed(1);
         }
+        if (form.trimming) {
+            form.trimming.value = s.trimming || "off";
+        }
         if (form.enable_extraction) {
             form.enable_extraction.checked = !!s.enable_extraction;
         }
@@ -1938,6 +1941,9 @@ $("#settings-form").addEventListener("submit", async (e) => {
     if (form.silence_abort_sec && form.silence_abort_sec.value !== "") {
         body.silence_abort_sec = parseFloat(form.silence_abort_sec.value);
     }
+    if (form.trimming) {
+        body.trimming = form.trimming.value;
+    }
     if (form.enable_extraction) {
         body.enable_extraction = form.enable_extraction.checked;
     }
@@ -2745,6 +2751,14 @@ function renderRecognitionEvent(e) {
     }
     if (tt && tt.trimmed_ms > 0) {
         sttParts.push(`-${formatMs(tt.trimmed_ms)} ${t("rec.trimmed")}`);
+    }
+    // Trimming: how much of another voice and of pauses came out, and
+    // whether the service got the trimmed audio or only the log did.
+    if (tt && (tt.trim_other_ms > 0 || tt.trim_pause_ms > 0)) {
+        sttParts.push(t(tt.trim_applied ? "rec.trim_applied" : "rec.trim_observed", {
+            other: formatMs(tt.trim_other_ms || 0),
+            pause: formatMs(tt.trim_pause_ms || 0),
+        }));
     }
     if (tt && tt.answer_ms !== undefined && tt.answer_ms !== null) {
         sttParts.push(`${t("rec.answer")}=${formatMs(tt.answer_ms)}`);

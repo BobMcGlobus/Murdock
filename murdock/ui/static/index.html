@@ -423,6 +423,15 @@
                             <input type="text" name="cancel_words" placeholder="Abbruch, stop">
                             <small class="meta" data-i18n="settings.cancel_words_hint">Comma-separated. Saying one of these drops the turn — for a wake word that fired on a phone call or the television. The phrase has to start the utterance, so "kein Abbruch nötig" is still a normal request. Recognised mid-sentence where the upstream sends interim results, and phonetically, so a mangled "Abruch" still counts. Empty disables it.</small>
                         </label>
+                        <label>
+                            <span data-i18n="settings.trimming">Trimming (wake word proxy)</span>
+                            <select name="trimming">
+                                <option value="off" data-i18n="settings.trimming_off">Off</option>
+                                <option value="observe" data-i18n="settings.trimming_observe">Observe — log and compare, change nothing</option>
+                                <option value="on" data-i18n="settings.trimming_on">On — send only your own voice</option>
+                            </select>
+                            <small class="meta" data-i18n="settings.trimming_hint">Follows the voice of whoever said the wake word through the command. Another voice (the TV) before, between or after is cut out, long pauses are shortened, and when On the command ends as soon as you stop, even while the TV keeps talking. Observe keeps the audio as it is and puts the trimmed transcript next to it in the recognition log.</small>
+                        </label>
                         <label class="switch">
                             <input type="checkbox" name="enable_extraction">
                             <span data-i18n="settings.enable_extraction">Speaker extraction (isolate target from TV/second voice)</span>

@@ -24,6 +24,12 @@ The wake word audio does two things. It sets the gain the detector hears
 the command at, since Silero misses speech far below full scale. And it
 warms Silero, which started cold at the split scored a command said
 straight after the wake word ~0.4 against ~0.8 having heard it all along.
+
+With a ``VoiceTrack`` (trimming, ``murdock.core.trimming``) it also follows
+who speaks. Once the speaker's own voice was heard, another voice counts
+as silence on a second count: the command would end when the speaker
+stops, not when the television does. ``voice_ended_at`` says when that
+was; with ``end_on_other_voice`` the command does end there.
 """
 
 from __future__ import annotations
@@ -33,6 +39,8 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 import numpy as np
+
+from murdock.core.trimming import Embed, VoiceTrack
 
 _LOGGER = logging.getLogger("murdock.endpointer")
 
@@ -131,10 +139,19 @@ class Endpointer:
         settings: Optional[EndOfSpeech] = None,
         gain: float = 1.0,
         warm: bytes = b"",
+        voice: Optional[VoiceTrack] = None,
+        end_on_other_voice: bool = False,
     ) -> None:
         """``warm`` is the audio before the split and ``gain`` what the
-        detector hears the command raised by: both the wake word's."""
+        detector hears the command raised by: both the wake word's.
+        ``voice`` follows who speaks (see the module's docstring)."""
         self.settings = settings or EndOfSpeech()
+        self.voice = voice
+        self.end_on_other_voice = end_on_other_voice and voice is not None
+        self._voice_run = 0.0
+        self.voice_silence_seconds = 0.0
+        self.voice_ended_at: Optional[float] = None
+        """When the command ended with another voice counted as silence."""
         self._detector = detector
         self.chunk_bytes = chunk_bytes
         self.gain = gain
@@ -151,7 +168,8 @@ class Endpointer:
         """When the command began, in seconds from the split."""
         self.ended_at: Optional[float] = None
         self.reason: Optional[str] = None
-        """Why it ended: "silence", "no_speech" or "max_seconds"."""
+        """Why it ended: "silence", "no_speech", "max_seconds" or
+        "other_voice"."""
         if warm:
             self._warm(warm)
 
@@ -184,14 +202,18 @@ class Endpointer:
                 return self._end("no_speech")
             if self.elapsed >= settings.max_seconds - 1e-9:
                 return self._end("max_seconds")
-            if probability is None:
-                continue
-            if self._settle:
-                self._settle -= 1
+            if probability is None or self._settle:
+                if probability is not None:
+                    self._settle -= 1
+                if self.voice is not None:
+                    self.voice.push(chunk, False)
                 continue
 
             self.speaking = probability >= (
                 settings.silence_threshold if self.speaking else settings.speech_threshold)
+            if self.voice is not None:
+                # The microphone's audio, not the louder copy Silero hears.
+                self.voice.push(chunk, self.speaking)
             if self.speaking:
                 self.speech_seconds += seconds
                 self._run += seconds
@@ -205,8 +227,32 @@ class Endpointer:
                 if self.speech_started_at is not None:
                     self.silence_seconds += seconds
                     if self.silence_seconds >= settings.silence_seconds - 1e-9:
+                        if self.voice_ended_at is None and self.voice is not None:
+                            self.voice_ended_at = self.elapsed
                         return self._end("silence")
+            if self._count_voice(seconds):
+                return self._end("other_voice")
         return False
+
+    def _count_voice(self, seconds: float) -> bool:
+        """The second count, on which another voice is silence; True when it
+        ends the command."""
+        if self.voice is None or self.speech_started_at is None or \
+                self.voice_ended_at is not None:
+            return False
+        settings = self.settings
+        own_speech = self.speaking and not (self.voice.own_heard and self.voice.other_now)
+        if own_speech:
+            self._voice_run += seconds
+            if self._voice_run >= settings.resume_seconds - 1e-9:
+                self.voice_silence_seconds = 0.0
+            return False
+        self._voice_run = 0.0
+        self.voice_silence_seconds += seconds
+        if self.voice_silence_seconds < settings.silence_seconds - 1e-9:
+            return False
+        self.voice_ended_at = self.elapsed
+        return self.end_on_other_voice
 
     def _end(self, reason: str) -> bool:
         self.ended_at = self.elapsed
@@ -221,15 +267,24 @@ def endpointer_for(
     silence_seconds: float,
     wake: bytes,
     command_head: bytes,
+    *,
+    embed: Optional[Embed] = None,
+    end_on_other_voice: bool = False,
 ) -> Endpointer:
     """An endpointer for one run: warmed on the wake word, hearing the
     command at the louder of the wake word's and the command's own level —
     a wake word said into the microphone and a command said from across the
-    room left the command 23 dB down, too quiet to be called speech."""
+    room left the command 23 dB down, too quiet to be called speech.
+
+    With ``embed`` (a speaker model) it follows who speaks, against the
+    wake word; without one, or when the wake word cannot be embedded, it
+    does not."""
     detector, chunk_bytes = make_detector()
+    voice = VoiceTrack.from_wake(wake, embed, chunk_bytes) if embed is not None else None
     return Endpointer(
         detector, chunk_bytes, for_silence_seconds(silence_seconds),
         gain=max(vad_gain(wake), vad_gain(command_head)), warm=wake,
+        voice=voice, end_on_other_voice=end_on_other_voice,
     )
 
 

@@ -172,11 +172,13 @@ async def event_audio(
     ``kind`` is ``mic`` for the untouched capture or ``upload`` for the
     copy the speech-to-text service received — listening to both is what
     settles whether a wrong transcript came from the audio or the model.
+    ``trimmed`` is the command with the other voices and long pauses cut
+    out, kept whenever trimming changed something.
     """
     from murdock.core.audio import encode_wav
 
-    if kind not in ("mic", "upload"):
-        raise HTTPException(status_code=400, detail="kind must be mic or upload")
+    if kind not in ("mic", "upload", "trimmed"):
+        raise HTTPException(status_code=400, detail="kind must be mic, upload or trimmed")
     found = ctx.recognition.get_audio(event_id, kind)
     if found is None:
         raise HTTPException(status_code=404, detail="no audio stored for this event")

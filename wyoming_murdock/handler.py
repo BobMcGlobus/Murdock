@@ -49,6 +49,7 @@ from murdock.core.context import AppContext
 from murdock.core.extraction import extract_target_speaker
 from murdock.core.info_cache import UpstreamInfoCache
 from murdock.core.liveness import analyze_pcm as analyze_liveness
+from murdock.core.trimming import TRIM_OFF, TRIM_ON, TrimResult, trim
 from murdock.core.recognition_log import (
     OUTCOME_BLOCKED_EARLY_REJECT,
     OUTCOME_BLOCKED_EMBED_FAILED,
@@ -331,6 +332,10 @@ class MurdockHandler(AsyncEventHandler):
         self._speakers: list = []
         # Extraction declined and heard another voice: the clip is mixed.
         self._mixed_clip = False
+        # Trimming (another voice cut out of the command): what it found,
+        # and whether the command was replaced by the trimmed audio.
+        self._trim = None
+        self._trimmed = False
 
     @property
     def upstream_uri(self) -> str:
@@ -575,6 +580,8 @@ class MurdockHandler(AsyncEventHandler):
         self._voice_style = None
         self._speakers = []
         self._mixed_clip = False
+        self._trim = None
+        self._trimmed = False
         # Only create an upstream transcript future for Wyoming mode.
         # In Voxtral mode, transcription happens on-demand after AudioStop.
         if not self._is_voxtral:
@@ -1422,7 +1429,9 @@ class MurdockHandler(AsyncEventHandler):
         """
         started = time.monotonic()
         try:
-            if self._is_voxtral:
+            # A trimmed command is not what the stream heard: it goes to the
+            # main service once more, as a whole.
+            if self._is_voxtral or getattr(self, "_trimmed", False):
                 return await self._main_with_patience(audio_16k)
             text = await self._wait_for_upstream_transcript()
             if self._upstream_failed:
@@ -1559,6 +1568,49 @@ class MurdockHandler(AsyncEventHandler):
     # ------------------------------------------------------------------
     # Gate + verify
     # ------------------------------------------------------------------
+
+    async def _apply_trimming(self, audio_16k: bytes, duration: float) -> tuple[bytes, float]:
+        """Cut another voice out of the command (``murdock.core.trimming``).
+
+        Only for a command linked to its wake run, whose endpointer followed
+        who spoke against the wake word. "observe" logs what would be cut
+        and has the trimmed audio transcribed on the side; "on" replaces the
+        command with it. Never raises: any failure keeps the command whole.
+        """
+        sid = self._session_id
+        turn = self._wake_turn
+        track = turn.voice if turn is not None else None
+        if track is None:
+            return audio_16k, duration
+        try:
+            mode = self.context.get_trimming_mode()
+        except Exception:
+            mode = TRIM_OFF
+        if mode == TRIM_OFF:
+            return audio_16k, duration
+        try:
+            result: TrimResult = await asyncio.to_thread(
+                trim, audio_16k, track, turn.voice_offset_seconds
+            )
+        except Exception:
+            _LOGGER.debug("[%s] Trimming failed; keeping the command whole", sid, exc_info=True)
+            return audio_16k, duration
+        self._trim = result
+        if not result.applied:
+            _LOGGER.debug("[%s] Trimming: nothing cut (%s)", sid, result.reason)
+            return audio_16k, duration
+        summary = track.summary()
+        _LOGGER.info(
+            "[%s] TRIM (%s): %.2fs of another voice and %.2fs of pauses out, "
+            "%.2fs of %.2fs kept (windows own %d, unsure %d, other %d)",
+            sid, mode, result.cut_other_seconds, result.cut_pause_seconds,
+            result.kept_seconds, duration, summary["own"], summary["unsure"],
+            summary["other"],
+        )
+        if mode != TRIM_ON:
+            return audio_16k, duration
+        self._trimmed = True
+        return result.audio, len(result.audio) / (16000 * 2)
 
     def _link_wake_turn(self, event: Event, arrived: float) -> None:
         """Find the Voice Support run this command came from, at its first
@@ -1845,6 +1897,10 @@ class MurdockHandler(AsyncEventHandler):
             )
             self._log_total_latency("cancelled")
             return
+
+        # Another voice out of the command, where the wake run followed who
+        # spoke. With trimming on, everything below hears the trimmed audio.
+        audio_16k, duration = await self._apply_trimming(audio_16k, duration)
 
         settings = self.context.settings
         speaker_count = len(self.context.speakers.list_speakers())
@@ -2470,6 +2526,7 @@ class MurdockHandler(AsyncEventHandler):
         if self._late_main is not None:
             asyncio.create_task(self._log_late_main(event_id, self._late_main))
             self._late_main = None
+        self._spawn_trim_comparison(event_id)
         if not audio_16k:
             return
         shadows = self.context.get_shadow_services()
@@ -2479,6 +2536,71 @@ class MurdockHandler(AsyncEventHandler):
             event_id, audio_16k, self._prepared_audio, self._language,
             self._session_id, shadows, prefetched=dict(self._prefetch),
         ))
+
+    def _spawn_trim_comparison(self, event_id: int) -> None:
+        """The other reading of a trimmed command, next to the answer in the
+        recognition log: with trimming observed, the main service on the
+        trimmed audio; with it on, what the stream made of the whole command.
+        """
+        result = getattr(self, "_trim", None)
+        if not event_id or result is None or not result.applied:
+            return
+        main = self.context.get_main_service()
+        if main is None:
+            return
+        log = self.context.recognition
+        sid, language, audio = self._session_id, self._language, result.audio
+        if self._trimmed:
+            whole = self._upstream_transcript
+            if whole is None:
+                return
+
+            async def _whole() -> None:
+                # The stream heard everything and was told it had ended
+                # before the trimmed request went out; it is usually done.
+                try:
+                    text = await asyncio.wait_for(asyncio.shield(whole), timeout=3.0)
+                except Exception:
+                    return
+                if not text:
+                    return
+                _LOGGER.info("[%s] TRIM (on): the whole command read %r", sid, text)
+                await asyncio.to_thread(
+                    log.add_shadow_result, event_id, service_id=None,
+                    engine=f"{main.name} (whole)", transcript=text, ms=None,
+                )
+
+            asyncio.create_task(_whole())
+            return
+        prep = self.context.get_enable_stt_prep()
+        vad = self.context.vad
+
+        async def _call():
+            prepared = None
+            if prep:
+                from murdock.core.stt_prep import prepare_for_upload
+
+                prepared, _ = await asyncio.to_thread(prepare_for_upload, audio, vad)
+            return await self._call_service(main, audio, prepared=prepared, language=language)
+
+        async def _observe() -> None:
+            try:
+                answer = await _SHADOW_GATE.run(_call)
+            except Exception:
+                _LOGGER.debug("[%s] Trimmed comparison failed", sid, exc_info=True)
+                return
+            _LOGGER.info(
+                "[%s] TRIM (observe): %s on the trimmed audio (%.0fms): %s",
+                sid, main.name, answer["ms"],
+                f"error {answer['error']}" if answer["error"] else repr(answer["text"]),
+            )
+            await asyncio.to_thread(
+                log.add_shadow_result, event_id, service_id=None,
+                engine=f"{main.name} (trimmed)", transcript=answer["text"],
+                ms=answer["ms"], error=answer["error"],
+            )
+
+        asyncio.create_task(_observe())
 
     async def _log_late_main(self, event_id: int, task: asyncio.Task) -> None:
         """Record what an overtaken main eventually said, and when.
@@ -2520,6 +2642,8 @@ class MurdockHandler(AsyncEventHandler):
         if keep <= 0:
             return
         upload = self._prepared_audio
+        trim_result = getattr(self, "_trim", None)
+        trimmed = trim_result.audio if trim_result is not None and trim_result.applied else None
         log = self.context.recognition
 
         async def _store() -> None:
@@ -2529,6 +2653,10 @@ class MurdockHandler(AsyncEventHandler):
             if upload and upload != mic:
                 await asyncio.to_thread(
                     log.store_audio, event_id, "upload", upload, keep_events=keep
+                )
+            if trimmed and trimmed != upload:
+                await asyncio.to_thread(
+                    log.store_audio, event_id, "trimmed", trimmed, keep_events=keep
                 )
 
         asyncio.create_task(_store())
@@ -2645,6 +2773,11 @@ class MurdockHandler(AsyncEventHandler):
             timing["gate_ms"] = round(self._gate_ms, 1)
         if self._answer_ms is not None:
             timing["answer_ms"] = round(self._answer_ms, 1)
+        trimmed = getattr(self, "_trim", None)
+        if trimmed is not None and trimmed.applied:
+            timing["trim_other_ms"] = round(trimmed.cut_other_seconds * 1000)
+            timing["trim_pause_ms"] = round(trimmed.cut_pause_seconds * 1000)
+            timing["trim_applied"] = bool(getattr(self, "_trimmed", False))
         return timing or None
 
     async def _capture_for_training(self, audio_16k: bytes, duration: float) -> None:
