@@ -43,13 +43,13 @@ ports:
   "10350/tcp": 10350
   # Web UI direct access — optional; ingress works without exposing it.
   "8099/tcp": null
-  # Wake word proxy (experimental). Home Assistant reaches it on the
+  # Voice Support app (experimental). Home Assistant reaches it on the
   # internal network; it needs no port on the host.
   "10900/tcp": null
 ports_description:
   "10350/tcp": "Wyoming protocol (satellites connect here)"
   "8099/tcp": "Web UI (use ingress instead if possible)"
-  "10900/tcp": "Wake word proxy for Voice Support (experimental)"
+  "10900/tcp": "Voice Support app: wake word check and command end (experimental)"
 # Allow the addon to reach HA's WebSocket/API so it can push recognition
 # state changes. Using the addon's injected SUPERVISOR_TOKEN is better
 # than asking the user to paste a long-lived token — but we keep both
@@ -74,6 +74,7 @@ options:
   log_level: "info"
   advertised_languages: "de,en"
   mqtt_enabled: true
+  wake_proxy: false
   wake_proxy_upstream: ""
   wake_proxy_upstream_de: ""
 schema:
@@ -115,15 +116,15 @@ schema:
   # host/credentials can still be overridden from the Web UI.
   mqtt_enabled: bool?
   # Experimental, Home Assistant 2026.12+ with Labs "Next-generation
-  # voice": where the Voice Support app listens, normally
-  # http://core-voice-support:10900. Murdock then answers Home Assistant's
-  # voice runs on port 10900 itself: it checks the wake word with the
-  # cascade set up in the Web UI (Experimental → Wake word check) and lets
-  # the app find where the command ends. Point the Voice support
-  # integration at this add-on to use it. Empty: off.
+  # voice": Murdock is the Voice Support app. It answers Home Assistant's
+  # voice runs on port 10900, checks the wake word with the cascade set up
+  # in the Web UI (Experimental → Wake word check), finds where the command
+  # ends with Silero, and keeps the wake word audio for speaker
+  # recognition. No Voice Support app needs to run. Point the Voice support
+  # integration at this add-on to use it.
+  wake_proxy: bool?
+  # Optional verifiers, asked as cascade stages while they are reachable:
+  # the official Voice Support app (http://core-voice-support:10900) and
+  # its German build (add-on "Voice Support (Deutsch)"). Empty: none.
   wake_proxy_upstream: str?
-  # Optional second verifier, the German build of the app (add-on "Voice
-  # Support (Deutsch)"): a stage the cascades can use, and the one that
-  # decides for wake words without a cascade of their own when the wake
-  # proxy's authority is set to "de".
   wake_proxy_upstream_de: str?

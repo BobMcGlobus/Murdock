@@ -118,7 +118,7 @@ async def main() -> None:
     wyoming_task = asyncio.create_task(server.run(handler_factory))
     wake_task = None
     label_task = None
-    if settings.wake_proxy_upstream:
+    if settings.wake_proxy or settings.wake_proxy_upstream or settings.wake_proxy_upstream_de:
         from .wake_proxy import (
             WakeProxy,
             listen_for_labels,
@@ -126,11 +126,21 @@ async def main() -> None:
             speaker_tools_for,
         )
 
+        detector_factory = None
+        if context.vad is not None:
+            vad = context.vad
+
+            def detector_factory():
+                # One Silero state per run, sharing the loaded model.
+                stream = vad.stream()
+                return stream, stream.chunk_bytes
+
         context.wake_proxy = WakeProxy(
             settings.wake_proxy_upstream,
             secondary_url=settings.wake_proxy_upstream_de,
             data_dir=settings.data_dir,
             tools=speaker_tools_for(context),
+            detector_factory=detector_factory,
         )
         # Not in the set awaited below: a proxy that cannot bind (port
         # taken) is logged and leaves the rest of Murdock running.

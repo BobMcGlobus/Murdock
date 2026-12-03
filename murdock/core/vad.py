@@ -89,46 +89,37 @@ class SileroVAD:
         )
 
     def _reset_state(self) -> None:
+        self._state, self._context = self._initial_state()  # type: ignore[assignment]
+
+    def _initial_state(self):
+        """A fresh (state, context) pair for this model's version."""
         if self._is_v5:
-            self._state = np.zeros((2, 1, 128), dtype=np.float32)
             # v5 prepends the previous step's last 64 samples to the input.
-            self._context = np.zeros((1, _CONTEXT_SAMPLES), dtype=np.float32)
-        else:
-            # v4 keeps two independent LSTM states; no audio context.
-            self._state = {
-                "h": np.zeros((2, 1, 64), dtype=np.float32),
-                "c": np.zeros((2, 1, 64), dtype=np.float32),
-            }  # type: ignore[assignment]
-            self._context = None
+            return (np.zeros((2, 1, 128), dtype=np.float32),
+                    np.zeros((1, _CONTEXT_SAMPLES), dtype=np.float32))
+        # v4 keeps two independent LSTM states; no audio context.
+        return ({"h": np.zeros((2, 1, 64), dtype=np.float32),
+                 "c": np.zeros((2, 1, 64), dtype=np.float32)}, None)
 
-    def _run_chunk(self, chunk: np.ndarray) -> float:
+    def _step(self, chunk: np.ndarray, state, context):
+        """One 512-sample step: (probability, new state, new context).
+        Pure in the state, so streams can share the session."""
         assert self._session is not None
-        assert self._state is not None
-
         sr_tensor = np.array(_SAMPLE_RATE, dtype=np.int64)
         # Always (1, samples) float32.
         chunk_tensor = chunk[np.newaxis, :].astype(np.float32)
 
         if self._is_v5:
-            assert self._context is not None
             # Concatenate the previous tail context (64 samples) with the new
             # 512-sample chunk → (1, 576). Without this prefix the model gets
             # cold inputs and returns probabilities near zero.
-            input_tensor = np.concatenate([self._context, chunk_tensor], axis=1)
             inputs = {
-                "input": input_tensor,
-                "state": self._state,
+                "input": np.concatenate([context, chunk_tensor], axis=1),
+                "state": state,
                 "sr": sr_tensor,
             }
         else:
-            assert isinstance(self._state, dict)
-            input_tensor = chunk_tensor
-            inputs = {
-                "input": input_tensor,
-                "h": self._state["h"],
-                "c": self._state["c"],
-                "sr": sr_tensor,
-            }
+            inputs = {"input": chunk_tensor, "h": state["h"], "c": state["c"], "sr": sr_tensor}
         # Drop inputs the model doesn't declare (safety net).
         inputs = {k: v for k, v in inputs.items() if k in self._input_names}
 
@@ -142,25 +133,38 @@ class SileroVAD:
                 if arr.ndim <= 2 and arr.size <= 4:
                     prob_array = arr
                     break
-        if prob_array is None:
-            return 0.0
-        prob = float(np.asarray(prob_array).reshape(-1)[0])
+        prob = float(np.asarray(prob_array).reshape(-1)[0]) if prob_array is not None else 0.0
 
         # Update recurrent state and audio context.
         if self._is_v5:
             new_state = named.get("stateN")
             if new_state is not None:
-                self._state = new_state
+                state = new_state
             # Carry over the last 64 samples of the *new* chunk for next step.
-            self._context = chunk_tensor[:, -_CONTEXT_SAMPLES:].copy()
+            context = chunk_tensor[:, -_CONTEXT_SAMPLES:].copy()
         else:
-            assert isinstance(self._state, dict)
+            state = dict(state)
             if "hn" in named:
-                self._state["h"] = named["hn"]
+                state["h"] = named["hn"]
             if "cn" in named:
-                self._state["c"] = named["cn"]
+                state["c"] = named["cn"]
+        return prob, state, context
 
+    def _run_chunk(self, chunk: np.ndarray) -> float:
+        assert self._state is not None
+        prob, self._state, self._context = self._step(chunk, self._state, self._context)
         return prob
+
+    def stream(self) -> "SileroStream":
+        """A detector with state of its own, for one live audio stream.
+
+        Shares this model's session (onnxruntime runs it from several
+        threads at once) but not its state, so streams neither wait on the
+        clip analyses nor disturb them."""
+        with self._lock:
+            self._ensure_session()
+            state, context = self._initial_state()
+        return SileroStream(self, state, context)
 
     def analyze_pcm(self, pcm_bytes: bytes) -> VADResult:
         """Run VAD on raw 16-kHz mono PCM and return a summary."""
@@ -231,3 +235,23 @@ class SileroVAD:
         # Back to int16 PCM.
         from .audio import float32_to_pcm16_bytes
         return float32_to_pcm16_bytes(trimmed)
+
+
+class SileroStream:
+    """Silero over a live stream: 512 samples (32 ms) of 16-bit PCM in, the
+    probability of speech out, with the model's state carried from chunk
+    to chunk. Made by ``SileroVAD.stream()``."""
+
+    chunk_bytes = _WINDOW_SAMPLES * 2
+
+    def __init__(self, vad: SileroVAD, state, context) -> None:
+        self._vad = vad
+        self._state = state
+        self._context = context
+
+    def __call__(self, chunk: bytes) -> Optional[float]:
+        if len(chunk) < self.chunk_bytes:
+            return None
+        audio = pcm16_bytes_to_float32(chunk[: self.chunk_bytes])
+        prob, self._state, self._context = self._vad._step(audio, self._state, self._context)
+        return prob
