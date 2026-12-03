@@ -233,6 +233,9 @@ class MurdockHandler(AsyncEventHandler):
         # Room/area of the satellite (from the active_satellite signal),
         # used to check whether media is playing in the same room.
         self._satellite_area: Optional[str] = None
+        # The Voice Support run this command came from, when Murdock is
+        # that app: the satellite, and the wake word audio HA cuts off.
+        self._wake_turn = None
 
         # Upstream streaming state. The transcript future is (re)created at
         # each AudioStart so we never reuse a resolved future across sessions.
@@ -395,6 +398,7 @@ class MurdockHandler(AsyncEventHandler):
             arrived = time.monotonic()
             if self._first_chunk_at is None:
                 self._first_chunk_at = arrived
+                self._link_wake_turn(event, arrived)
             elif self._last_chunk_at is not None:
                 self._max_gap = max(self._max_gap, arrived - self._last_chunk_at)
             self._last_chunk_at = arrived
@@ -525,6 +529,7 @@ class MurdockHandler(AsyncEventHandler):
         self._responded = False
         self._stream_start = time.monotonic()
         self._first_chunk_at = None
+        self._wake_turn = None
         self._last_chunk_at = None
         self._chunk_count = 0
         self._max_gap = 0.0
@@ -1555,29 +1560,67 @@ class MurdockHandler(AsyncEventHandler):
     # Gate + verify
     # ------------------------------------------------------------------
 
-    def _resolve_satellite_id(self) -> None:
-        """Fill in the satellite id from MQTT when HA didn't send one.
-
-        HA's Assist pipeline doesn't pass the originating device to the
-        Wyoming STT stage (``Transcribe.name`` arrives as None), so the
-        satellite is learned from the ``murdock/active_satellite`` topic
-        that a small HA automation publishes when a satellite starts
-        listening. Only fills when still unknown, so a name explicitly
-        sent by a direct Wyoming satellite always wins.
-        """
-        # The room is useful even when HA did send a Wyoming name, so
-        # refresh it independently of the id.
-        try:
-            area = self.context.mqtt.get_active_satellite_area()
-        except Exception:
-            area = None
-        if area:
-            self._satellite_area = area
-        if self._satellite_id:
+    def _link_wake_turn(self, event: Event, arrived: float) -> None:
+        """Find the Voice Support run this command came from, at its first
+        chunk, while that run is still streaming. Only when Murdock is the
+        Voice Support app; nothing changes without one."""
+        proxy = getattr(self.context, "wake_proxy", None)
+        if proxy is None:
             return
         try:
+            from .wake_proxy import WakeTurn
+
+            chunk = AudioChunk.from_event(event)
+            plain = (chunk.rate, chunk.width, chunk.channels) == (16000, 2, 1)
+            turn = proxy.claim_turn(
+                arrived_at=arrived, satellite_id=self._satellite_id,
+                head=chunk.audio if plain else b"",
+            )
+        except Exception:
+            _LOGGER.debug("[%s] Linking the wake run failed", self._session_id, exc_info=True)
+            return
+        if isinstance(turn, WakeTurn):
+            self._wake_turn = turn
+            _LOGGER.info(
+                "[%s] Wake run linked (%s): %s, %s %s, %d ms wake word audio",
+                self._session_id, turn.link, turn.satellite_id or "?",
+                turn.wake_word or "no wake word", turn.verdict or "",
+                len(turn.wake_audio) // 32,
+            )
+
+    def _resolve_satellite_id(self) -> None:
+        """Fill in the satellite id when HA didn't send one.
+
+        HA's Assist pipeline doesn't pass the originating device to the
+        Wyoming STT stage (``Transcribe.name`` arrives as None). Where
+        Murdock is the Voice Support app, the run this command came from
+        names it; otherwise it is learned from the
+        ``murdock/active_satellite`` topic that a small HA automation
+        publishes when a satellite starts listening. Only fills when still
+        unknown, so a name explicitly sent by a direct Wyoming satellite
+        always wins.
+        """
+        try:
+            area = self.context.mqtt.get_active_satellite_area()
             active = self.context.mqtt.get_active_satellite()
         except Exception:
+            area = active = None
+        turn = self._wake_turn
+        if not self._satellite_id and turn is not None and turn.satellite_id:
+            self._satellite_id = turn.satellite_id
+            if active and active != turn.satellite_id:
+                _LOGGER.info(
+                    "[%s] Satellite from the wake run: %s (MQTT said %s)",
+                    self._session_id, turn.satellite_id, active,
+                )
+        # The room is useful even when HA did send a Wyoming name, so
+        # refresh it independently of the id — unless MQTT names another
+        # satellite than the run this command came from.
+        other = (turn is not None and self._satellite_id == turn.satellite_id
+                 and bool(active) and active != self._satellite_id)
+        if area and not other:
+            self._satellite_area = area
+        if self._satellite_id:
             return
         if active:
             self._satellite_id = active

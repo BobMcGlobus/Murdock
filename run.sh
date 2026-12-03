@@ -34,6 +34,7 @@ OPENAI_MODEL="$(cfg openai_model)"
 LOG_LEVEL="$(cfg log_level)"
 ADVERTISED="$(cfg advertised_languages)"
 MQTT_ENABLED="$(cfg mqtt_enabled)"
+WAKE_PROXY="$(cfg wake_proxy)"
 WAKE_PROXY_UPSTREAM="$(cfg wake_proxy_upstream)"
 WAKE_PROXY_UPSTREAM_DE="$(cfg wake_proxy_upstream_de)"
 
@@ -75,15 +76,19 @@ if [ -n "$ADVERTISED" ]; then
     export ADVERTISED_LANGUAGES="$ADVERTISED"
 fi
 
-# Experimental: relay Home Assistant's Voice Support runs (wake word
-# verification) through Murdock. Empty leaves it off.
+# Experimental: Murdock as Home Assistant's Voice Support app (wake word
+# check, command end). The verifier apps are optional stages.
+if [ "$WAKE_PROXY" = "true" ]; then
+    export WAKE_PROXY="true"
+    log "Voice Support: port 10900"
+fi
 if [ -n "$WAKE_PROXY_UPSTREAM" ]; then
     export WAKE_PROXY_UPSTREAM
-    log "Wake proxy:   port 10900 → $WAKE_PROXY_UPSTREAM"
-    if [ -n "$WAKE_PROXY_UPSTREAM_DE" ]; then
-        export WAKE_PROXY_UPSTREAM_DE
-        log "Wake proxy:   German verifier $WAKE_PROXY_UPSTREAM_DE"
-    fi
+    log "Voice Support: verifier en $WAKE_PROXY_UPSTREAM"
+fi
+if [ -n "$WAKE_PROXY_UPSTREAM_DE" ]; then
+    export WAKE_PROXY_UPSTREAM_DE
+    log "Voice Support: verifier de $WAKE_PROXY_UPSTREAM_DE"
 fi
 
 # --- Home Assistant hand-off ----------------------------------------------

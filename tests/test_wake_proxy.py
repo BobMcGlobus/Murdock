@@ -32,14 +32,13 @@ EN_URL, DE_URL = "http://en:10900", "http://de:10900"
 
 
 class _App:
-    """A scripted Voice Support app: what it knows, its verdicts in order
-    (one per run it judges), where its commands end, and how many
+    """A scripted Voice Support app, asked as a verifier: what it knows,
+    its verdicts in order (one per run it judges), and how many
     connections it refuses before taking one."""
 
-    def __init__(self, *verdicts, knows=("okay_nabu",), vad_end=2500, refuse=0):
+    def __init__(self, *verdicts, knows=("okay_nabu",), refuse=0):
         self.verdicts = [v if isinstance(v, tuple) else (v, None) for v in verdicts]
         self.knows = set(knows)
-        self.vad_end = vad_end
         self.refuse = refuse
         self.connections: list[_FakeApp] = []
 
@@ -50,18 +49,12 @@ class _App:
     def judged(self) -> list["_FakeApp"]:
         return [c for c in self.connections if c.judging]
 
-    @property
-    def endpointer(self) -> "_FakeApp":
-        [conn] = [c for c in self.connections if not c.judging]
-        return conn
-
 
 class _FakeApp(Upstream):
     """One connection to a scripted app, behaving like the real one: a run
     with a wake word it knows is judged once the wake word audio is here
-    (a refusal ends it); a run without one is only endpointed. It says
-    where speech starts once past the wake word, and where the command
-    ends when audio-end arrives."""
+    (a refusal ends it). Its endpointing is not Murdock's concern: it says
+    nothing more."""
 
     def __init__(self, app: _App):
         self.app = app
@@ -85,9 +78,6 @@ class _FakeApp(Upstream):
                 if self.judging:
                     self._verdict = self.app.next_verdict()
             elif event["type"] == "audio-end":
-                if not (self.judging and self._verdict[0] == "rejected"):
-                    await self._out.put(json.dumps({"type": "stt-vad-end",
-                                                    "timestamp": self.app.vad_end}))
                 await self._out.put(None)
             return
         self.received_audio += message
@@ -107,7 +97,6 @@ class _FakeApp(Upstream):
                     "wake_word_output": {"wake_word_phrase": "okay nabu",
                                          "wake_word_audio_ms": self._wake_ms + 40},
                 }))
-            await self._out.put(json.dumps({"type": "stt-vad-start", "timestamp": 1600}))
 
     async def __aiter__(self):
         while True:
@@ -155,9 +144,18 @@ class _Model:
                           score=self.value, peak=self.value, threshold=thr, frames=2)
 
 
+def _detector():
+    """A stand-in for Silero: a loud chunk is speech."""
+    def detect(chunk: bytes):
+        samples = np.frombuffer(chunk, dtype="<i2").astype(np.int32)
+        return 1.0 if np.abs(samples).mean() > 500 else 0.0
+    return detect, 1024
+
+
 def _proxy(tmp_path, en: _App | None = None, de: _App | None = None, tools=None, *,
-           authority=None):
-    """A proxy in front of scripted apps (an English one always: it endpoints)."""
+           authority=None, endpoint=True):
+    """A proxy with scripted verifiers (an English one always), both
+    reachable, endpointing with a loudness detector."""
     en = en or _App()
     apps = {"ws://en:10900/run": en}
     if de is not None:
@@ -178,10 +176,13 @@ def _proxy(tmp_path, en: _App | None = None, de: _App | None = None, tools=None,
                 "wake_words": [{"id": w, "phrase": w.replace("_", " ")} for w in en.knows]}
 
     proxy = WakeProxy(EN_URL, secondary_url=DE_URL if de is not None else None,
-                      data_dir=tmp_path, tools=tools, connect=connect, fetch_info=info)
+                      data_dir=tmp_path, tools=tools, connect=connect, fetch_info=info,
+                      detector_factory=_detector if endpoint else None)
     proxy.verifies[EN] = set(en.knows)
+    proxy._reachable_at[EN] = time.time()
     if de is not None:
         proxy.verifies[DE] = set(de.knows)
+        proxy._reachable_at[DE] = time.time()
     if authority:
         proxy.prints.update_settings(authority=authority)
     return proxy
@@ -208,21 +209,33 @@ def _chunk(value: int, ms: int = 100) -> bytes:
     return bytes([value & 0xFF, 0x10]) * (ms * 16)
 
 
+def _silence(ms: int = 100) -> bytes:
+    return b"\x00\x00" * (ms * 16)
+
+
 def _audio(n: int = 30) -> bytes:
     return b"".join(_chunk(i) for i in range(n))
 
 
-def _drive(client, *, wake_ms=1500, chunks=30, phrase="Okay Nabu", audio=None):
+def _spoken(n: int = 30) -> list[bytes]:
+    """The wake word and a command, ``n`` × 100 ms of sound, then 1.2 s of
+    silence: enough for the command to end (the 0.7 s Home Assistant asks
+    for, +0.3 s)."""
+    return [_chunk(i) for i in range(n)] + [_silence()] * 12
+
+
+def _drive(client, *, wake_ms=1500, chunks=30, phrase="Okay Nabu", audio=None,
+           until_end=True):
     """Act as Home Assistant: start, stream, read the answers to the end."""
     events = []
     with client.websocket_connect("/run") as ws:
         ws.send_text(json.dumps(_run_start(wake_ms, phrase)))
-        for chunk in (audio if audio is not None else [_chunk(i) for i in range(chunks)]):
+        for chunk in (audio if audio is not None else _spoken(chunks)):
             ws.send_bytes(chunk)
         events.append(json.loads(ws.receive_text()))
         if events[-1]["type"] != "wake-word-rejected":
             ws.send_text(json.dumps({"type": "audio-end"}))
-            while events[-1]["type"] != "stt-vad-end":
+            while until_end and events[-1]["type"] != "stt-vad-end":
                 events.append(json.loads(ws.receive_text()))
     return events
 
@@ -261,16 +274,16 @@ def test_a_wake_word_with_a_model_is_listed_and_one_without_a_usable_stage_is_no
     assert not any(w["id"] == "hey_luna" for w in words)   # model not loaded
 
 
-def test_info_without_the_app_is_a_503(tmp_path):
-    async def down(url):
-        raise OSError("refused")
-
-    proxy = WakeProxy(EN_URL, data_dir=tmp_path, fetch_info=down)
+def test_info_needs_no_other_app(tmp_path):
+    """Murdock is the app: /info answers with nothing else running."""
+    proxy = WakeProxy(data_dir=tmp_path)
     with TestClient(proxy.build_app()) as client:
-        assert client.get("/info").status_code == 503
+        info = client.get("/info").json()
+    assert info["name"] == "Murdock" and info["api_version"] == 1
+    assert info["max_run_ms"] == 30_000 and info["wake_words"] == []
 
 
-def test_a_recent_info_stands_in_while_the_app_is_away(tmp_path, monkeypatch):
+def test_a_verifier_counts_only_while_it_answers(tmp_path, monkeypatch):
     state = {"up": True}
 
     async def info(url):
@@ -280,19 +293,33 @@ def test_a_recent_info_stands_in_while_the_app_is_away(tmp_path, monkeypatch):
                 "wake_words": [{"id": "okay_nabu"}]}
 
     proxy = WakeProxy(EN_URL, data_dir=tmp_path, fetch_info=info)
-    with TestClient(proxy.build_app()) as client:
-        assert client.get("/info").status_code == 200
-        state["up"] = False
-        assert client.get("/info").json()["wake_words"] == [
-            {"id": "okay_nabu", "phrase": "okay nabu"}]
+    assert proxy.listed_wake_words() == []           # not asked yet
+    asyncio.run(proxy.refresh_remote_info())
+    assert proxy.reachable(EN)
+    assert proxy.listed_wake_words() == [{"id": "okay_nabu", "phrase": "okay nabu"}]
+    # A restart while it is up: the stored answer stands until the first refresh.
     again = WakeProxy(EN_URL, data_dir=tmp_path, fetch_info=info)
-    with TestClient(again.build_app()) as client:
-        assert client.get("/info").status_code == 200
-        monkeypatch.setattr(mod, "_INFO_STALE_SECONDS", 0)
-        assert client.get("/info").status_code == 503
+    assert again.reachable(EN) and again.listed_wake_words()
+    # Gone: left out at once, and no longer listed.
+    state["up"] = False
+    asyncio.run(again.refresh_remote_info())
+    assert not again.reachable(EN) and again.listed_wake_words() == []
+    assert again.config_for("okay_nabu") is None
+    # A stored answer too old does not count after a restart either.
+    monkeypatch.setattr(mod, "_REMOTE_STALE_SECONDS", 0)
+    assert not WakeProxy(EN_URL, data_dir=tmp_path, fetch_info=info).reachable(EN)
 
 
-# --- the endpointer and one verifier -------------------------------------------------
+def test_the_stored_info_of_older_versions_is_read(tmp_path):
+    runs = tmp_path / "wake_runs"
+    runs.mkdir()
+    (runs / "info.json").write_text(json.dumps({
+        "info": {"wake_words": [{"id": "okay_nabu"}]}, "at": time.time()}))
+    proxy = WakeProxy(EN_URL, data_dir=tmp_path)
+    assert proxy.reachable(EN) and proxy.verifies[EN] == {"okay_nabu"}
+
+
+# --- Murdock's endpointer and one verifier -------------------------------------------
 
 
 def test_an_accepted_wake_word_reaches_home_assistant_with_the_commands_end(tmp_path):
@@ -305,32 +332,82 @@ def test_an_accepted_wake_word_reaches_home_assistant_with_the_commands_end(tmp_
     assert _types(events) == ["wake-word-end", "stt-vad-start", "stt-vad-end"]
     # The verifier's boundary is the one Home Assistant gets.
     assert events[0]["wake_word_output"]["wake_word_audio_ms"] == 1540
-    # The app endpoints without the wake word to judge, and gets every byte.
-    endpointer = en.endpointer
-    assert endpointer.received_text[0] == {**_run_start(), "wake_word_phrase": None}
-    assert endpointer.received_text[-1] == {"type": "audio-end"}
-    assert bytes(endpointer.received_audio) == _audio()
-    # The wake word is judged on a connection of its own, with the phrase.
+    # Murdock endpoints from the satellite's split (1500 ms): speech after
+    # 0.2 s settling and 0.2 s of speech, the end after 1.0 s of silence
+    # following the sound that stopped at 3000 ms. 32 ms chunks.
+    assert events[1] == {"type": "stt-vad-start", "timestamp": 1916}
+    assert events[2] == {"type": "stt-vad-end", "timestamp": 4028}
+    # The wake word is judged on a connection of its own, with the phrase,
+    # and the verifier is asked nothing else.
     [judge] = en.judged
     assert judge.received_text[0] == _run_start()
+    assert len(en.connections) == 1
     [clip] = tools.wake_clips
     assert len(clip) == 1500 * _BYTES_PER_MS
     [row] = proxy.records
     assert row["verdict"] == "accepted" and row["en"] == "accepted" and row["de"] is None
     assert row["mode"] == "cascade" and row["authority"] == "remote:en"
-    assert row["vad_end_ms"] == 2500 and row["boundary_ms"] == 1540
+    assert row["vad_end_ms"] == 4028 and row["endpoint"] == "silence"
+    assert row["boundary_ms"] == 1540
     assert [s["id"] for s in row["stages"]] == ["remote:en", "voice"]
 
 
-def test_without_the_app_the_run_is_closed_so_home_assistant_falls_back(tmp_path):
-    proxy = _proxy(tmp_path, en=_App(refuse=1), tools=_Tools())
+def test_without_a_detector_home_assistant_endpoints_itself(tmp_path):
+    proxy = _proxy(tmp_path, en=_App("accepted"), tools=_Tools(), endpoint=False)
+    with TestClient(proxy.build_app()) as client:
+        events = _drive(client, until_end=False)
+        _settle(client, proxy)
+    assert _types(events) == ["wake-word-end"]
+    [row] = proxy.records
+    assert row["endpoint"] == "no detector" and row["vad_end_ms"] is None
+
+
+def test_no_endpointing_when_home_assistant_asks_for_none(tmp_path):
+    proxy = _proxy(tmp_path, en=_App("accepted"), tools=_Tools())
     with TestClient(proxy.build_app()) as client:
         with client.websocket_connect("/run") as ws:
-            ws.send_text(json.dumps(_run_start()))
-            with pytest.raises(Exception):
-                ws.receive_text()
+            ws.send_text(json.dumps({**_run_start(), "silence_seconds": None}))
+            for chunk in _spoken():
+                ws.send_bytes(chunk)
+            assert json.loads(ws.receive_text())["type"] == "wake-word-end"
+            ws.send_text(json.dumps({"type": "audio-end"}))
         _settle(client, proxy)
-    assert proxy.records[0]["upstream_failed"] is True
+    assert proxy.records[0]["endpoint"] == "not asked"
+
+
+def test_a_run_longer_than_it_holds_ends_there(tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "_MAX_RUN_MS", 2000)
+    proxy = _proxy(tmp_path, en=_App("accepted"), tools=_Tools())
+    with TestClient(proxy.build_app()) as client:
+        events = _drive(client, audio=[_chunk(i) for i in range(30)])
+        _settle(client, proxy)
+    assert events[-1] == {"type": "stt-vad-end", "timestamp": 2000}
+    assert proxy.records[0]["endpoint"] == "max_run_ms"
+
+
+def test_without_any_other_app_a_model_checks_and_murdock_endpoints(tmp_path):
+    proxy = WakeProxy(data_dir=tmp_path, tools=_Tools(), detector_factory=_detector)
+    _add_model(proxy)
+    _satori(proxy, {"kind": "model", "model": "satori-vsww-1", "role": "required"})
+    with TestClient(proxy.build_app()) as client:
+        assert client.get("/info").json()["wake_words"] == [{"id": "satori", "phrase": "Satori"}]
+        events = _drive(client, phrase="Satori")
+        _settle(client, proxy)
+    assert _types(events) == ["wake-word-end", "stt-vad-start", "stt-vad-end"]
+    assert proxy.records[0]["authority"] == "model:satori-vsww-1"
+
+
+def test_an_unreachable_verifier_is_not_asked(tmp_path):
+    en = _App("rejected")
+    proxy = _proxy(tmp_path, en=en, tools=_Tools())
+    proxy._reachable_at.clear()
+    with TestClient(proxy.build_app()) as client:
+        assert client.get("/info").json()["wake_words"] == []
+        events = _drive(client)
+        _settle(client, proxy)
+    # Not listed, so not checked: only endpointed, and the app never asked.
+    assert _types(events) == ["stt-vad-start", "stt-vad-end"]
+    assert en.connections == [] and proxy.records[0]["mode"] == "none"
 
 
 def test_a_run_without_a_wake_word_is_only_endpointed(tmp_path):
@@ -340,8 +417,8 @@ def test_a_run_without_a_wake_word_is_only_endpointed(tmp_path):
     with TestClient(proxy.build_app()) as client:
         with client.websocket_connect("/run") as ws:
             ws.send_text(json.dumps(_run_start(phrase=None)))
-            for i in range(5):
-                ws.send_bytes(_chunk(i))
+            for chunk in _spoken(5):
+                ws.send_bytes(chunk)
             ws.send_text(json.dumps({"type": "audio-end"}))
             events = [json.loads(ws.receive_text())]
             while events[-1]["type"] != "stt-vad-end":
@@ -374,19 +451,18 @@ def test_with_english_authority_german_is_only_heard_in_the_log(tmp_path):
 
 def test_with_german_authority_home_assistant_hears_the_german_verdict(tmp_path):
     """English refuses the German "Nabu" as "namu"; German accepts it."""
-    en = _App(("rejected", "confusable: 'namu'"), vad_end=3100)
+    en = _App(("rejected", "confusable: 'namu'"))
     de = _App("accepted")
     proxy = _proxy(tmp_path, en=en, de=de, tools=_Tools(), authority=DE)
     with TestClient(proxy.build_app()) as client:
         events = _drive(client)
         _settle(client, proxy)
     assert events[0]["type"] == "wake-word-end"
-    assert events[-1] == {"type": "stt-vad-end", "timestamp": 3100}
     # The run went on to the end even though English judged it lost.
-    assert bytes(en.endpointer.received_audio) == _audio()
+    assert events[-1] == {"type": "stt-vad-end", "timestamp": 4028}
     [row] = proxy.records
     assert row["authority"] == "remote:de" and row["verdict"] == "accepted"
-    assert row["en"] == "rejected" and row["vad_end_ms"] == 3100
+    assert row["en"] == "rejected" and row["vad_end_ms"] == 4028
 
 
 def test_german_authority_refuses_what_german_refuses(tmp_path):
@@ -404,14 +480,15 @@ def test_german_authority_refuses_what_german_refuses(tmp_path):
 
 
 def test_a_long_command_outlives_the_other_verifiers_refusal(tmp_path):
-    en = _App("accepted", vad_end=9000)
+    en = _App("accepted")
     de = _App(("rejected", "last"))
     proxy = _proxy(tmp_path, en=en, de=de, tools=_Tools())
     with TestClient(proxy.build_app()) as client:
         events = _drive(client, chunks=90)
         _settle(client, proxy)
-    assert events[-1] == {"type": "stt-vad-end", "timestamp": 9000}
-    assert bytes(en.endpointer.received_audio) == _audio(90)
+    # Sound until 9000 ms, then a second of silence.
+    assert events[-1]["type"] == "stt-vad-end" and 10_000 <= events[-1]["timestamp"] < 10_100
+    assert proxy.records[0]["endpoint"] == "silence"
 
 
 def test_a_wake_word_german_does_not_verify_goes_by_english(tmp_path):
@@ -539,7 +616,7 @@ def test_a_listed_wake_word_without_usable_wake_audio_is_accepted_at_once(tmp_pa
     _satori(proxy, {"kind": "model", "model": "satori-vsww-1", "role": "required"})
     with TestClient(proxy.build_app()) as client:
         short = _drive(client, phrase="Satori", wake_ms=200)
-        silent = _drive(client, phrase="Satori", audio=[b"\x00\x00" * 1600] * 30)
+        silent = _drive(client, phrase="Satori", audio=[_silence()] * 30, until_end=False)
         _settle(client, proxy)
     assert short[0]["type"] == silent[0]["type"] == "wake-word-end"
     assert [(r["mode"], r["reason"]) for r in proxy.records] == [
@@ -672,8 +749,8 @@ def test_a_false_alarm_said_into_the_run_itself_labels_that_run(tmp_path):
     with TestClient(proxy.build_app()) as client:
         with client.websocket_connect("/run") as ws:
             ws.send_text(json.dumps(_run_start()))
-            for i in range(30):
-                ws.send_bytes(_chunk(i))
+            for chunk in _spoken():
+                ws.send_bytes(chunk)
             assert json.loads(ws.receive_text())["type"] == "wake-word-end"
             labelled = client.portal.call(lambda: proxy.label_last("false"))
             assert labelled["in_progress"] is True
@@ -770,7 +847,7 @@ def test_an_accepted_wake_word_teaches_the_commands_speaker(tmp_path):
         _settle(client, proxy)
     [command] = tools.commands
     # From the verified end of the wake word to the end of the command.
-    assert len(command) == (2500 - 1540) * _BYTES_PER_MS
+    assert len(command) == (4028 - 1540) * _BYTES_PER_MS
     assert proxy.records[0]["learnt"] == "Jonas (auto, 1)"
 
 
@@ -824,6 +901,73 @@ def test_voiceprints_need_a_margin_to_the_next_person(tmp_path):
 def test_an_unknown_authority_is_refused(tmp_path):
     with pytest.raises(ValueError):
         WakePrints(None).update_settings(authority="fr")
+
+
+# --- the speech-to-text side ------------------------------------------------------------
+
+
+def _command_head(boundary_ms=1540):
+    """The first bytes speech-to-text gets: the run's audio after the wake word."""
+    audio = b"".join(_spoken())
+    start = boundary_ms * _BYTES_PER_MS
+    return audio[start:start + 640]
+
+
+def test_the_stt_session_finds_its_run_by_its_first_bytes(tmp_path):
+    proxy = _proxy(tmp_path, en=_App("accepted"), tools=_Tools())
+    with TestClient(proxy.build_app()) as client:
+        with client.websocket_connect("/run") as ws:
+            ws.send_text(json.dumps(_run_start()))
+            for chunk in _spoken():
+                ws.send_bytes(chunk)
+            assert json.loads(ws.receive_text())["type"] == "wake-word-end"
+            # Speech-to-text starts on the command, once speech has begun.
+            assert json.loads(ws.receive_text())["type"] == "stt-vad-start"
+            turn = client.portal.call(lambda: proxy.claim_turn(head=_command_head()))
+            again = client.portal.call(lambda: proxy.claim_turn(head=_command_head()))
+            ws.send_text(json.dumps({"type": "audio-end"}))
+            while json.loads(ws.receive_text())["type"] != "stt-vad-end":
+                pass
+        _settle(client, proxy)
+    assert turn.link == "audio" and turn.satellite_id == "assist_satellite.wohnzimmer"
+    assert turn.wake_word == "Okay Nabu" and turn.verdict == "accepted"
+    assert turn.wake_audio == _audio()[:1500 * _BYTES_PER_MS]
+    assert again is None                     # claimed once
+    [row] = proxy.records
+    assert row["stt_link"] == "audio" and row["stt_after_ms"] >= 0
+
+
+def test_without_matching_bytes_only_a_single_candidate_is_taken(tmp_path):
+    proxy = _proxy(tmp_path, en=_App("accepted", "accepted"), tools=_Tools())
+    with TestClient(proxy.build_app()) as client:
+        _drive(client)
+        _settle(client, proxy)
+        # One run, ended: the only one there is.
+        assert client.portal.call(lambda: proxy.claim_turn()).link == "time"
+        _drive(client)
+        _drive(client)
+        _settle(client, proxy)
+    # Two unclaimed runs and bytes that are in neither: no guess.
+    assert proxy.claim_turn(head=b"\x01\x02" * 320) is None
+    # The bytes name one (both runs had the same audio here: still two).
+    assert proxy.claim_turn(head=_command_head()) is None
+
+
+def test_a_refused_run_is_not_offered_to_speech_to_text(tmp_path):
+    proxy = _proxy(tmp_path, en=_App(("rejected", "confusable")), tools=_Tools())
+    with TestClient(proxy.build_app()) as client:
+        _drive(client)
+        _settle(client, proxy)
+    assert proxy.claim_turn() is None
+
+
+def test_old_runs_are_not_offered(tmp_path, monkeypatch):
+    proxy = _proxy(tmp_path, en=_App("accepted"), tools=_Tools())
+    with TestClient(proxy.build_app()) as client:
+        _drive(client)
+        _settle(client, proxy)
+    monkeypatch.setattr(mod, "_TURN_SECONDS", 0.0)
+    assert proxy.claim_turn() is None
 
 
 # --- web API ---------------------------------------------------------------------------

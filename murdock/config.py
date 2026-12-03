@@ -42,14 +42,15 @@ class Settings(BaseSettings):
     # Empty: generated into <data_dir>/api_token on first start.
     api_token: Optional[str] = Field(default=None)
 
-    # Wake word proxy (experimental): where Home Assistant's Voice Support
-    # app listens, e.g. http://core-voice-support:10900. Set, Murdock serves
-    # the app's protocol on wake_proxy_port and relays every run to it,
-    # keeping a copy of the wake word. Empty: off.
-    wake_proxy_upstream: Optional[str] = Field(default=None)
+    # Murdock as Home Assistant's Voice Support app (experimental): on,
+    # Murdock serves the app's protocol on wake_proxy_port, checks wake words
+    # and endpoints every run itself — no other app needed.
+    wake_proxy: bool = Field(default=False)
     wake_proxy_port: int = Field(default=10900)
-    # Optional second verifier asked on every run (the German build of the
-    # app, voice_support_de/); compared in the log, authority if set so.
+    # Optional verifiers asked as cascade stages where they are reachable:
+    # the official app (e.g. http://core-voice-support:10900) and its German
+    # build (voice_support_de/). Either one set also turns the proxy on.
+    wake_proxy_upstream: Optional[str] = Field(default=None)
     wake_proxy_upstream_de: Optional[str] = Field(default=None)
 
     # Paths

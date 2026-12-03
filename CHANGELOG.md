@@ -6,17 +6,37 @@
 
 Home Assistant 2026.12's Labs feature "Next-generation voice" sends every
 voice run to a Voice Support app, with the audio of the wake word itself.
-Murdock can now be that app: set `wake_proxy_upstream` to the official
-Voice Support app and point Home Assistant's Voice support integration
-at Murdock on port 10900.
+Murdock can now be that app, with no other one running: turn on
+`wake_proxy` (on by default in the beta) and point Home Assistant's Voice
+support integration at Murdock on port 10900.
 
 Per wake word Murdock runs a cascade of stages: models uploaded in the
-Web UI (Experimental → Wake word check), the Voice Support apps, and the
-voiceprint of the wake word. Each stage is required, a fallback,
-advisory (logged only, for trying a model on real wake words), or off.
-One refusal from a required stage refuses the wake word. A stage that is
-broken, missing or too slow for Home Assistant's two seconds never
-refuses one. The official app still decides where the command ends.
+Web UI (Experimental → Wake word check), the Voice Support apps where they
+are installed, and the voiceprint of the wake word. Each stage is
+required, a fallback, advisory (logged only, for trying a model on real
+wake words), or off. One refusal from a required stage refuses the wake
+word. A stage that is broken, missing or too slow for Home Assistant's
+two seconds never refuses one.
+
+Murdock also decides where the command ends, with the Silero model it
+already loads. The endpointer is adapted from the official app's
+(Apache-2.0, credited in `wyoming_murdock/LICENSE.app-voice-support`).
+It uses the same thresholds, the same gain taken from the wake word and
+the same warm start on it. A run costs about 0.05 MiB and 3 ms of CPU
+per second of audio on a desktop CPU; no second Silero is loaded. Without
+the VAD model, or when Home Assistant asks for no endpointing, Murdock
+says nothing and Home Assistant's own segmenter decides.
+
+The Voice Support apps are optional stages now (`wake_proxy_upstream`,
+`wake_proxy_upstream_de`, both empty by default). One counts only while
+its `/info` answers. Until then it is left out: Murdock does not ask it,
+and lists none of the wake words only it knows. Murdock's `/info` no
+longer depends on any of them.
+
+The speech-to-text session finds the run its command came from: by its
+first bytes, or, failing that, as the one run still streaming. It then
+knows the satellite before MQTT's `active_satellite`, and has the wake
+word audio for speaker recognition.
 
 Models: openWakeWord classifiers (`.onnx`; Murdock fetches openWakeWord's
 front end once, or takes its two files as an upload) and vsWakeWord
@@ -28,8 +48,9 @@ wake word labelled as meant.
 
 Only wake words with a usable cascade are offered to Home Assistant. A
 run that brings no usable wake word audio is accepted unchecked. A wake
-word without a cascade of its own goes by the Voice Support apps that
-know it, as before.
+word without a cascade of its own goes by the reachable Voice Support
+apps that know it. With none reachable it is not offered, so satellites
+send no wake word audio for it.
 
 ### Integration 0.5.1: a second entry no longer fails
 

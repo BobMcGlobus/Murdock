@@ -8,14 +8,18 @@ speech-to-text provider — the pipeline cuts it off first — so this is the
 only place Murdock can hear it.
 
 Murdock speaks the app's protocol (``GET /info`` and a websocket at
-``/run``) and answers the wake word question itself, with a **cascade** per
-wake word (see ``wake_cascade``): uploaded models run here, Voice Support
-apps asked as further stages (``en``: the official app; ``de``: the same
-app built with a German model, "Voice Support (Deutsch)"), and the wake
-word voiceprints. Where the command ends is still the official app's job:
-it gets every run as a plain endpointing run, without the wake word to
-judge, and its ``stt-vad-*`` events reach Home Assistant once Murdock has
-accepted the wake word.
+``/run``) and is the app: no other one needs to run. It answers the wake
+word question with a **cascade** per wake word (see ``wake_cascade``):
+uploaded models run here, Voice Support apps asked as further stages where
+they are installed and reachable (``en``: the official app; ``de``: the
+same app built with a German model, "Voice Support (Deutsch)"), and the
+wake word voiceprints. Where the command ends it decides itself, with
+Silero (see ``endpointer``): its ``stt-vad-*`` events reach Home Assistant
+once the wake word is accepted.
+
+The speech-to-text handler takes the same command a moment later, cut
+after the wake word; ``claim_turn`` tells it which run that was, so it
+knows the satellite and has the wake word audio as well.
 
 Which runs are checked:
 
@@ -28,9 +32,12 @@ Which runs are checked:
   endpointed.
 
 A wake word without a cascade of its own gets one made up from the
-verifiers that know it: the ``authority`` (setting ``en``|``de``) decides,
-the other stands in when it cannot. That is the behaviour from before the
-cascade, and what "Okay Nabu" runs on until it is given one by hand.
+reachable verifiers that know it: the ``authority`` (setting ``en``|``de``)
+decides, the other stands in when it cannot. That is the behaviour from
+before the cascade, and what "Okay Nabu" runs on until it is given one by
+hand. With no verifier reachable and no cascade, a wake word is not listed:
+satellites then send no wake word audio for it, and its runs are only
+endpointed.
 
 Alongside, as data for calibrating all of this:
 
@@ -61,8 +68,8 @@ from typing import Any, Awaitable, Callable, Optional
 import httpx
 import numpy as np
 from fastapi import FastAPI, WebSocket
-from fastapi.responses import JSONResponse
 
+from .endpointer import GAIN_WINDOW_MS, WAKE_SECONDS, Detector, endpointer_for
 from .wake_cascade import (
     ACCEPTED,
     DEFAULT_TAIL_MS,
@@ -100,12 +107,17 @@ _CLIP_TAIL_MS = 1500
 _KEEP_RUNS = 300
 _INFO_TIMEOUT = 5.0
 _CONNECT_TIMEOUT = 1.0
-#: How long the app's last /info answer stands in while it is down. Long
-#: enough to reinstall or restart the app without Home Assistant dropping
-#: the entry; short, because a stale answer keeps satellites sending wake
-#: word audio (and detecting at their lower threshold) with nobody checking.
-_INFO_STALE_SECONDS = 30 * 60
+#: A verifier's /info stored at a restart counts this long: it bridges a
+#: restart of Murdock, not an outage of the verifier — a refresh that fails
+#: drops it at once, because a listed wake word keeps satellites sending
+#: wake word audio (and detecting at their lower threshold).
+_REMOTE_STALE_SECONDS = 30 * 60
 _INFO_REFRESH_SECONDS = 300
+#: How long after a run started the speech-to-text handler may still claim
+#: it (it starts once the wake word is accepted, within about 2 s).
+_TURN_SECONDS = 20.0
+#: How much of its first chunk the handler offers to find its run by.
+_TURN_HEAD_BYTES = 640
 #: Wake word voiceprint samples kept per person, newest win.
 _MAX_PRINTS = 40
 #: Speech shorter than this after trimming is not trusted on its own; the
@@ -253,9 +265,15 @@ class RunRecord:
     stage_order: list[str] = field(default_factory=list)
     vad_start_ms: Optional[int] = None
     vad_end_ms: Optional[int] = None
+    #: Why the endpointer ended the command ("silence", "no_speech",
+    #: "max_seconds", "max_run_ms"), or why it did not endpoint at all.
+    endpoint: Optional[str] = None
     error: Optional[str] = None
-    upstream_failed: bool = False
     label: Optional[str] = None
+    #: The speech-to-text handler took this run's command: after how many
+    #: ms from run-start, and how it found the run ("audio" or "time").
+    stt_after_ms: Optional[float] = None
+    stt_link: Optional[str] = None
 
     def on_ha_text(self, text: str) -> Optional[dict]:
         try:
@@ -337,6 +355,25 @@ class RunRecord:
         end_ms = (self.wake_word_audio_ms or 0) + _CLIP_TAIL_MS
         end = min(len(self.audio), end_ms * _BYTES_PER_MS)
         return bytes(self.audio[: end - end % 2])
+
+
+@dataclass(frozen=True)
+class WakeTurn:
+    """The wake run a speech-to-text session took its command from: what
+    Home Assistant does not tell the handler (the satellite) and what never
+    reaches it (the wake word audio)."""
+
+    satellite_id: Optional[str]
+    wake_word: Optional[str]
+    verdict: Optional[str]
+    started_at: str
+    wake_word_audio_ms: Optional[int]
+    boundary_ms: Optional[int]
+    wake_audio: bytes
+    """The satellite's audio before its detection: the wake word."""
+    link: str
+    """How the run was found: "audio" (the command's first bytes are in it)
+    or "time" (the only run that fits)."""
 
 
 @dataclass
@@ -613,13 +650,18 @@ class _Feed:
         self.audio_end = self.audio_end or audio_end
         self._changed.set()
 
+    @property
+    def overflowed(self) -> bool:
+        """More came than a run holds (``_MAX_RUN_MS``): nothing further will."""
+        return self.record.audio_bytes_seen > len(self.record.audio)
+
     async def wait_for(self, num_bytes: int) -> bool:
         """Wait until this much audio is here. False if it never will be."""
         while len(self.record.audio) < num_bytes:
-            if self.closed:
+            if self.closed or self.overflowed:
                 return False
             self._changed.clear()
-            if len(self.record.audio) >= num_bytes or self.closed:
+            if len(self.record.audio) >= num_bytes or self.closed or self.overflowed:
                 continue
             await self._changed.wait()
         return True
@@ -662,7 +704,7 @@ class WakeProxy:
 
     def __init__(
         self,
-        upstream_url: str,
+        upstream_url: Optional[str] = None,
         *,
         secondary_url: Optional[str] = None,
         data_dir: Optional[Path] = None,
@@ -670,12 +712,21 @@ class WakeProxy:
         connect: Callable[[str], Awaitable[Upstream]] = _connect_websocket,
         fetch_info: Optional[Callable[[str], Awaitable[dict]]] = None,
         models: Optional[ModelStore] = None,
+        detector_factory: Optional[Callable[[], tuple[Detector, int]]] = None,
     ) -> None:
-        self.urls: dict[str, str] = {EN: upstream_url.rstrip("/")}
+        """``upstream_url`` / ``secondary_url``: the Voice Support apps to
+        ask as verifiers, English and German — both optional.
+        ``detector_factory``: a fresh speech detector per run, and the chunk
+        size it takes; without one, Home Assistant endpoints itself."""
+        #: The verifiers configured, by source. Configured is not reachable.
+        self.urls: dict[str, str] = {}
+        if upstream_url:
+            self.urls[EN] = upstream_url.rstrip("/")
         if secondary_url:
             self.urls[DE] = secondary_url.rstrip("/")
         self.runs_dir = Path(data_dir) / "wake_runs" if data_dir else None
         self.tools = tools
+        self.detector_factory = detector_factory
         self._connect = connect
         self._fetch_info = fetch_info or self._fetch_info_http
         self.prints = WakePrints(self.runs_dir / "prints.json" if self.runs_dir else None)
@@ -685,35 +736,64 @@ class WakeProxy:
         self.records: list[dict] = []          # newest last, since start
         self._background: set[asyncio.Task] = set()
         self._active = 0
-        self._info: Optional[dict] = None
-        self._info_at: Optional[float] = None   # wall clock, survives restarts
         #: Wake word ids each verifier says it can verify, and what they say.
         self.verifies: dict[str, set[str]] = {}
         self.phrases: dict[str, str] = {}
+        #: Per verifier, when its /info last answered (wall clock) — and
+        #: the verifiers whose last refresh failed, so that is said once.
+        self._reachable_at: dict[str, float] = {}
+        self._down: set[str] = set()
         #: (label, until — wall clock) while a labelling window is open.
         self.labelling: Optional[tuple[str, float]] = None
         #: Runs in progress, by id(), so a label can reach one before it ends.
         self._live: dict[int, RunRecord] = {}
+        #: Runs started in the last ``_TURN_SECONDS``, oldest first, for
+        #: the speech-to-text handler to claim.
+        self._recent: list[RunRecord] = []
         self._load_info()
 
-    @property
-    def upstream_url(self) -> str:
-        return self.urls[EN]
-
-    # -- /info -------------------------------------------------------------
+    # -- the verifiers' /info --------------------------------------------------
     @property
     def _info_path(self) -> Optional[Path]:
         return self.runs_dir / "info.json" if self.runs_dir else None
 
     def _load_info(self) -> None:
+        """What the verifiers said before a restart, while it is recent."""
         path = self._info_path
         if path is None or not path.exists():
             return
         try:
             stored = json.loads(path.read_text(encoding="utf-8"))
-            self._info, self._info_at = stored["info"], float(stored["at"])
-            self._note_wake_words(EN, self._info)
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError):
+            return
+        # Before 0.15.0b8 only the official app's answer was kept.
+        sources = stored.get("sources") if isinstance(stored, dict) else None
+        if sources is None and isinstance(stored, dict) and "info" in stored:
+            sources = {EN: stored}
+        for source, entry in (sources or {}).items():
+            try:
+                at = float(entry["at"])
+                info = entry["info"]
+            except (KeyError, TypeError, ValueError):
+                continue
+            if source in self.urls and time.time() - at < _REMOTE_STALE_SECONDS:
+                self._note_wake_words(source, info)
+                self._reachable_at[source] = at
+
+    def _save_info(self, source: str, info: dict) -> None:
+        path = self._info_path
+        if path is None:
+            return
+        try:
+            stored = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except (OSError, ValueError):
+            stored = {}
+        sources = stored.get("sources") if isinstance(stored.get("sources"), dict) else {}
+        sources[source] = {"info": info, "at": self._reachable_at[source]}
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"sources": sources}), encoding="utf-8")
+        except OSError:
             pass
 
     def _note_wake_words(self, source: str, info: dict) -> None:
@@ -726,50 +806,43 @@ class WakeProxy:
         except AttributeError:
             pass
 
-    async def current_info(self) -> dict:
-        """The official app's /info, or its last answer while it is away.
+    def reachable(self, source: str) -> bool:
+        """Whether a verifier answered its last /info: only then is it asked."""
+        at = self._reachable_at.get(source)
+        return source in self.urls and at is not None \
+            and time.time() - at < _REMOTE_STALE_SECONDS
 
-        The app is the endpointer every run needs, so this is also how
-        Murdock knows it can take runs at all."""
-        try:
-            data = await self._fetch_info(self.urls[EN])
-        except Exception as exc:
-            age = time.time() - self._info_at if self._info_at else None
-            if self._info is not None and age is not None and age < _INFO_STALE_SECONDS:
-                _LOGGER.warning(
-                    "Voice Support app at %s unreachable (%s) — answering with "
-                    "its info from %.0f s ago", self.urls[EN], exc, age,
-                )
-                return self._info
-            raise
-        self._info, self._info_at = data, time.time()
-        self._note_wake_words(EN, data)
-        path = self._info_path
-        if path is not None:
+    async def refresh_remote_info(self) -> None:
+        """Ask every configured verifier what it verifies. One that does not
+        answer is left out until it does: Murdock needs none of them."""
+        for source, url in self.urls.items():
             try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(json.dumps({"info": data, "at": self._info_at}),
-                                encoding="utf-8")
-            except OSError:
-                pass
-        return data
-
-    async def refresh_secondary_info(self) -> None:
-        if DE not in self.urls:
-            return
-        try:
-            self._note_wake_words(DE, await self._fetch_info(self.urls[DE]))
-        except Exception as exc:
-            _LOGGER.debug("German verifier info refresh failed: %s", exc)
+                info = await self._fetch_info(url)
+                if not isinstance(info, dict):
+                    raise ValueError("not an /info document")
+            except Exception as exc:
+                self._reachable_at.pop(source, None)
+                if source not in self._down:
+                    self._down.add(source)
+                    _LOGGER.info("[wake] %s verifier at %s not reachable (%s) — "
+                                 "left out until it answers", source, url, exc)
+                else:
+                    _LOGGER.debug("[wake] %s verifier still not reachable: %s", source, exc)
+                continue
+            if source in self._down:
+                self._down.discard(source)
+                _LOGGER.info("[wake] %s verifier at %s reachable again", source, url)
+            self._note_wake_words(source, info)
+            self._reachable_at[source] = time.time()
+            self._save_info(source, info)
 
     async def keep_info_fresh(self) -> None:
-        """Ask the verifiers now and then, so a short outage has a recent answer."""
+        """Ask the verifiers now and then; load the model frontend once."""
         while True:
             try:
-                await self.current_info()
-            except Exception as exc:
-                _LOGGER.debug("Voice Support app info refresh failed: %s", exc)
-            await self.refresh_secondary_info()
+                await self.refresh_remote_info()
+            except Exception:
+                _LOGGER.debug("Verifier info refresh failed", exc_info=True)
             if self.models.needs_frontend():
                 await self.models.ensure_frontend()
             await asyncio.sleep(_INFO_REFRESH_SECONDS)
@@ -780,15 +853,16 @@ class WakeProxy:
             resp.raise_for_status()
             return resp.json()
 
-    def info_document(self, base: dict) -> dict:
-        """Murdock's /info: the endpointer's protocol, Murdock's wake words."""
+    # -- Murdock's own /info ---------------------------------------------------
+    def info_document(self) -> dict:
+        """Murdock's /info: protocol version 1, the wake words it checks."""
         from murdock import __version__
 
         return {
-            "api_version": base.get("api_version", 1),
+            "api_version": 1,
             "name": "Murdock",
             "version": __version__,
-            "max_run_ms": int(base.get("max_run_ms") or _MAX_RUN_MS),
+            "max_run_ms": _MAX_RUN_MS,
             "wake_words": self.listed_wake_words(),
         }
 
@@ -798,17 +872,13 @@ class WakeProxy:
 
         @app.get("/info")
         async def info():
-            try:
-                base = await self.current_info()
-            except Exception as exc:
-                _LOGGER.warning("Voice Support app at %s unreachable: %s",
-                                self.urls[EN], exc)
-                return JSONResponse({"error": "upstream unreachable"}, status_code=503)
-            return self.info_document(base if isinstance(base, dict) else {})
+            return self.info_document()
 
         @app.get("/health")
         async def health():
-            return {"ok": True, "upstreams": self.urls}
+            return {"ok": True, "endpointing": self.detector_factory is not None,
+                    "remote": {s: {"url": u, "reachable": self.reachable(s)}
+                               for s, u in self.urls.items()}}
 
         @app.websocket("/run")
         async def run(websocket: WebSocket):
@@ -818,17 +888,19 @@ class WakeProxy:
 
     # -- cascades ------------------------------------------------------------
     def auto_config(self, word: str) -> Optional[dict]:
-        """The cascade of a wake word nobody configured: the verifiers that
-        know it, the authority deciding and the other standing in."""
+        """The cascade of a wake word nobody configured: the reachable
+        verifiers that know it, the authority deciding and the other
+        standing in."""
         word = _normalize(word)
-        sources = [s for s in SOURCES if s in self.urls and word in self.verifies.get(s, set())]
+        sources = [s for s in SOURCES
+                   if self.reachable(s) and word in self.verifies.get(s, set())]
         if not sources:
             return None
         wanted = self.prints.settings.get("authority")
         authority = wanted if wanted in sources else sources[0]
         stages = [{"kind": KIND_REMOTE, "source": authority, "role": ROLE_REQUIRED}]
         stages += [{"kind": KIND_REMOTE, "source": s, "role": ROLE_FALLBACK}
-                   for s in SOURCES if s in self.urls and s != authority]
+                   for s in SOURCES if self.reachable(s) and s != authority]
         if self.tools is not None:
             stages.append({"kind": KIND_VOICE, "role": ROLE_ADVISORY})
         for stage in stages:
@@ -849,7 +921,7 @@ class WakeProxy:
             return self.models.get(stage.get("model")) is not None
         if stage["kind"] == KIND_REMOTE:
             source = stage.get("source")
-            return source in self.urls and word in self.verifies.get(source, set())
+            return self.reachable(source) and word in self.verifies.get(source, set())
         return False   # a voice alone checks nobody's words
 
     def usable(self, config: Optional[dict]) -> bool:
@@ -896,8 +968,10 @@ class WakeProxy:
             "models": self.models.list(),
             "frontend": {"ready": self.models.frontend is not None,
                          "error": self.models.frontend_error},
-            "remote": {s: {"url": self.urls.get(s), "verifies": sorted(self.verifies.get(s, ()))}
+            "remote": {s: {"url": self.urls.get(s), "reachable": self.reachable(s),
+                           "verifies": sorted(self.verifies.get(s, ()))}
                        for s in SOURCES},
+            "endpointing": self.detector_factory is not None,
             "deadline_ms": int(_VERDICT_DEADLINE_SECONDS * 1000),
         }
 
@@ -954,6 +1028,7 @@ class WakeProxy:
         if start is None:
             self._live.pop(id(record), None)
             return
+        self._remember(record)
         self._plan(run)
 
         async def from_ha() -> None:
@@ -976,52 +1051,17 @@ class WakeProxy:
             finally:
                 run.feed.close(audio_end=False)
 
-        # Home Assistant's audio is taken from the start, whatever the
-        # upstreams are still doing: each is sent the run from the beginning.
+        # Home Assistant's audio is taken from the start, whatever else is
+        # still getting ready: every reader is given the run from the beginning.
         reader = asyncio.create_task(from_ha())
-        try:
-            endpointer = await self._connect(_ws_url(self.urls[EN]))
-        except Exception as exc:
-            _LOGGER.warning("[wake] Voice Support app not reachable for a run: %s", exc)
-            record.upstream_failed = True
-            reader.cancel()
-            try:
-                await reader
-            except (asyncio.CancelledError, Exception):
-                pass
-            # Closing tells Home Assistant there is no app for this run; it
-            # falls back to the satellite's detection and its own segmenter.
-            await websocket.close()
-            self._finish(record, None)
-            return
-        run.upstreams.append(endpointer)
-        # The app only says where the command ends: the wake word is ours.
-        tasks: list[asyncio.Task] = [reader, asyncio.create_task(
-            self._feed_target(endpointer, {**start, "wake_word_phrase": None}, run.feed))]
+        tasks: list[asyncio.Task] = [reader]
         if record.mode == MODE_CASCADE:
             tasks += await self._open_remote_stages(run, start)
         else:
             run.verdict_sent = record.mode == MODE_NONE
 
-        async def endpointer_answers() -> None:
-            async for message in endpointer:
-                if not isinstance(message, str):
-                    continue
-                try:
-                    event = json.loads(message)
-                except ValueError:
-                    continue
-                if event.get("type") in ("wake-word-end", "wake-word-rejected"):
-                    continue  # not its question
-                record.on_endpointer_event(event)
-                async with run.send_lock:
-                    if not run.verdict_sent:
-                        run.pending_events.append(message)
-                    elif not run.rejected.is_set():
-                        await websocket.send_text(message)
-
         self._maybe_start_wake_check(run)
-        listener = asyncio.create_task(endpointer_answers())
+        endpointing = asyncio.create_task(self._endpoint(run, websocket))
         rejected = asyncio.create_task(run.rejected.wait())
         decider: Optional[asyncio.Task] = None
         if record.mode == MODE_CASCADE:
@@ -1030,31 +1070,19 @@ class WakeProxy:
             record.final_verdict, record.authority = ACCEPTED, "unverified"
             record.boundary_ms = record.wake_word_audio_ms
             await self._send_verdict(run, websocket, ACCEPTED)
-        tasks += [listener, rejected]
+        tasks += [endpointing, rejected]
         try:
-            # The run lasts as long as Home Assistant streams and the app
-            # endpoints — or until Murdock refuses the wake word.
+            # The run lasts as long as Home Assistant streams: once the
+            # command has ended it stops and closes the run itself. Or until
+            # Murdock refuses the wake word.
             while True:
                 if run.rejected.is_set():
                     # Home Assistant ends the run on a refusal; it gets a moment.
                     await asyncio.wait({reader}, timeout=1.0)
                     break
                 if reader.done():
-                    # Home Assistant hung up; a moment for the app's last words.
-                    if not listener.done():
-                        await asyncio.wait({listener}, timeout=0.5)
                     break
-                if listener.done():
-                    # The app's last event (or it went away). An answer still
-                    # owed is given first; Home Assistant closes the socket itself.
-                    if decider is not None and not decider.done():
-                        await asyncio.wait({decider}, timeout=_VERDICT_DEADLINE_SECONDS)
-                    await asyncio.wait({reader}, timeout=5.0)
-                    if not reader.done():
-                        _LOGGER.debug("[wake] HA kept the run open after the app ended it")
-                    break
-                await asyncio.wait({reader, listener, rejected},
-                                   return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.wait({reader, rejected}, return_when=asyncio.FIRST_COMPLETED)
             if decider is not None and not decider.done():
                 await asyncio.wait({decider}, timeout=0.5)
             # Stages that decide nothing are wanted for the log, not waited on long.
@@ -1101,6 +1129,132 @@ class WakeProxy:
         except Exception:
             pass  # that upstream has let the run go
 
+    async def _endpoint(self, run: _Run, websocket: WebSocket) -> None:
+        """Say where speech begins and where the command ends (see
+        ``endpointer``), timed from the first byte of the run.
+
+        Nothing is said when Home Assistant asked for no endpointing or
+        there is no detector: its own segmenter then decides, as it does
+        when no app runs at all."""
+        record = run.record
+        if record.silence_seconds is None:
+            record.endpoint = "not asked"
+            return
+        if self.detector_factory is None:
+            record.endpoint = "no detector"
+            return
+        split_ms = record.wake_word_audio_ms or 0
+        split = split_ms * _BYTES_PER_MS
+        head = GAIN_WINDOW_MS * _BYTES_PER_MS
+        await run.feed.wait_for(split + head)
+        # The wake word, not the whole pre-roll: what is further back sets
+        # neither the level nor what Silero carries over.
+        wake = bytes(record.audio[max(0, split - int(WAKE_SECONDS * 1000) * _BYTES_PER_MS):split])
+        command = bytes(record.audio[split:split + head])
+        try:
+            # Off the loop, like every step below: a detector is made and
+            # warmed on the wake word, and what piled up meanwhile judged.
+            endpointer = await asyncio.to_thread(
+                endpointer_for, self.detector_factory, float(record.silence_seconds),
+                wake, command)
+        except Exception as exc:
+            _LOGGER.warning("[wake] no endpointing for this run: %s", exc)
+            record.endpoint = f"error: {exc}"
+            return
+
+        offset, spoke = split, False
+        while True:
+            chunk = await run.feed.wait_beyond(offset)
+            if not chunk:
+                break
+            offset += len(chunk)
+            ended = await asyncio.to_thread(endpointer.process, chunk)
+            if not spoke and endpointer.speech_started_at is not None:
+                spoke = True
+                await self._emit(run, websocket, {
+                    "type": "stt-vad-start",
+                    "timestamp": split_ms + round(endpointer.speech_started_at * 1000)})
+            if ended:
+                record.endpoint = endpointer.reason
+                await self._emit(run, websocket, {
+                    "type": "stt-vad-end",
+                    "timestamp": split_ms + round(endpointer.ended_at * 1000)})
+                return
+        if run.feed.overflowed:
+            # As much as a run holds: the command ends there.
+            record.endpoint = "max_run_ms"
+            await self._emit(run, websocket, {
+                "type": "stt-vad-end", "timestamp": len(record.audio) // _BYTES_PER_MS})
+            return
+        record.endpoint = "audio ended"
+
+    async def _emit(self, run: _Run, websocket: WebSocket, event: dict) -> None:
+        """An endpointing event for Home Assistant: held back until the wake
+        word is accepted (the verdict comes first), dropped if it is refused."""
+        run.record.on_endpointer_event(event)
+        message = json.dumps(event)
+        async with run.send_lock:
+            if not run.verdict_sent:
+                run.pending_events.append(message)
+            elif not run.rejected.is_set():
+                try:
+                    await websocket.send_text(message)
+                except Exception:
+                    pass
+
+    # -- the speech-to-text side ---------------------------------------------
+    def _remember(self, record: RunRecord) -> None:
+        self._prune_recent(time.monotonic())
+        self._recent.append(record)
+
+    def _prune_recent(self, now: float) -> None:
+        self._recent = [r for r in self._recent if now - r.started <= _TURN_SECONDS]
+
+    def claim_turn(self, *, arrived_at: Optional[float] = None,
+                   satellite_id: Optional[str] = None,
+                   head: bytes = b"") -> Optional[WakeTurn]:
+        """The run a speech-to-text session's command comes from, if it is
+        certain which: Home Assistant gives the handler neither the
+        satellite nor the wake word audio, and the run has both.
+
+        ``arrived_at`` is when the session's first audio came (monotonic),
+        ``head`` its first bytes (16 kHz mono PCM). A run whose audio holds
+        those bytes is the one; failing that, the one run still streaming
+        that nobody has claimed. Each run is claimed once; refused runs
+        never reach speech-to-text and are not offered."""
+        now = time.monotonic()
+        arrived_at = now if arrived_at is None else arrived_at
+        self._prune_recent(now)
+        candidates = [
+            r for r in self._recent
+            if r.stt_link is None and r.final_verdict != REJECTED and r.started <= arrived_at
+            and (not satellite_id or r.satellite_id in (None, satellite_id))
+        ]
+        chosen: Optional[RunRecord] = None
+        link = None
+        head = bytes(head[:_TURN_HEAD_BYTES])
+        if len(head) == _TURN_HEAD_BYTES and any(head):
+            by_audio = [r for r in candidates if head in r.audio]
+            if len(by_audio) == 1:
+                chosen, link = by_audio[0], "audio"
+        if chosen is None:
+            live = [r for r in candidates if id(r) in self._live]
+            pool = live or candidates
+            if len(pool) == 1:
+                chosen, link = pool[0], "time"
+            elif pool:
+                _LOGGER.debug("[wake] %d runs could be this command's; none taken", len(pool))
+        if chosen is None or link is None:
+            return None
+        chosen.stt_link = link
+        chosen.stt_after_ms = round((arrived_at - chosen.started) * 1000, 1)
+        return WakeTurn(
+            satellite_id=chosen.satellite_id, wake_word=chosen.wake_word_phrase,
+            verdict=chosen.final_verdict, started_at=chosen.started_at,
+            wake_word_audio_ms=chosen.wake_word_audio_ms, boundary_ms=chosen.boundary_ms,
+            wake_audio=chosen.pre_roll() if chosen.has_wake_word else b"", link=link,
+        )
+
     async def _open_remote_stages(self, run: _Run, start: dict) -> list[asyncio.Task]:
         """Connect the Voice Support apps this run's cascade asks."""
         word = run.config["id"]
@@ -1111,6 +1265,8 @@ class WakeProxy:
             source = stage["source"]
             if source not in self.urls:
                 run.remote_missing[source] = (SKIPPED, "not configured")
+            elif not self.reachable(source):
+                run.remote_missing[source] = (SKIPPED, "not reachable")
             elif word not in self.verifies.get(source, set()):
                 run.remote_missing[source] = (SKIPPED, "does not verify this wake word")
             elif source not in sources:
@@ -1398,9 +1554,11 @@ class WakeProxy:
             "de_ms": round(de.ms, 1) if de.ms is not None else None,
             "vad_start_ms": record.vad_start_ms,
             "vad_end_ms": record.vad_end_ms,
+            "endpoint": record.endpoint,
             "audio_ms": round(record.audio_bytes_seen / _BYTES_PER_MS),
             "error": record.error,
-            "upstream_failed": record.upstream_failed,
+            "stt_link": record.stt_link,
+            "stt_after_ms": record.stt_after_ms,
             "label": record.label,
             "wake_speaker": wake_view.speaker if wake_view else None,
             "wake_nearest": wake_view.nearest if wake_view else None,
@@ -1418,20 +1576,19 @@ class WakeProxy:
         self._append_jsonl(row)
         if record.has_wake_word:
             _LOGGER.info(
-                "[wake] %s: %s — %s → %s (%s) · voice %s%s%s",
+                "[wake] %s: %s — %s → %s (%s) · voice %s · end %s%s%s%s",
                 record.satellite_id or "?", record.wake_word_phrase,
                 " · ".join(_describe_stage(s) for s in stages) or record.mode,
                 record.verdict or "no verdict", record.authority,
-                _describe_view(wake_view),
+                _describe_view(wake_view), _describe_end(record),
+                f" · stt by {record.stt_link}" if record.stt_link else "",
                 f" · label {record.label}" if record.label else "",
                 f" · learnt for {learnt}" if learnt else "",
             )
-        elif record.upstream_failed:
-            _LOGGER.info("[wake] %s: run without the app (unreachable)",
-                         record.satellite_id or "?")
         else:
-            _LOGGER.debug("[wake] %s: run without a wake word, %d ms, command end %s",
-                          record.satellite_id or "?", row["audio_ms"], record.vad_end_ms)
+            _LOGGER.debug("[wake] %s: run without a wake word, %d ms, end %s%s",
+                          record.satellite_id or "?", row["audio_ms"], _describe_end(record),
+                          f" · stt by {record.stt_link}" if record.stt_link else "")
 
     async def _learn(self, record: RunRecord, embedding: np.ndarray,
                      clip_name: Optional[str]) -> tuple[Optional[str], Optional[SpeakerView]]:
@@ -1818,6 +1975,8 @@ class WakeProxy:
         label = self._window_label()
         return {
             "upstreams": dict(self.urls),
+            "reachable": {s: self.reachable(s) for s in self.urls},
+            "endpointing": self.detector_factory is not None,
             "verifies": {k: sorted(v) for k, v in self.verifies.items()},
             "settings": dict(self.prints.settings),
             "wake_words": self.listed_wake_words(),
@@ -1964,6 +2123,12 @@ def _describe_stage(stage: dict) -> str:
     return text
 
 
+def _describe_end(record: RunRecord) -> str:
+    if record.vad_end_ms is not None:
+        return f"{record.vad_end_ms} ms ({record.endpoint})"
+    return record.endpoint or "–"
+
+
 def _describe_view(view: Optional[SpeakerView]) -> str:
     if view is None:
         return "not checked"
@@ -1985,9 +2150,12 @@ async def run_wake_proxy(proxy: WakeProxy, host: str, port: int) -> None:
         access_log=False, ws_max_size=16 * 1024 * 1024, proxy_headers=False,
     )
     server = uvicorn.Server(config)
-    _LOGGER.info("Wake word proxy on %s:%d → %s (authority %s, %d uploaded model(s))",
-                 host, port, ", ".join(f"{k} {v}" for k, v in proxy.urls.items()),
-                 proxy.prints.settings.get("authority"), len(proxy.models.meta))
+    _LOGGER.info(
+        "Voice Support app on %s:%d — endpointing %s, verifiers %s, authority %s, "
+        "%d uploaded model(s)", host, port,
+        "with Silero" if proxy.detector_factory is not None else "off (no VAD model)",
+        ", ".join(f"{k} {v}" for k, v in proxy.urls.items()) or "none",
+        proxy.prints.settings.get("authority"), len(proxy.models.meta))
     refresher = asyncio.create_task(proxy.keep_info_fresh())
     try:
         await server.serve()
@@ -2005,6 +2173,7 @@ __all__ = [
     "Upstream",
     "WakePrints",
     "WakeProxy",
+    "WakeTurn",
     "listen_for_labels",
     "run_wake_proxy",
     "speaker_tools_for",
