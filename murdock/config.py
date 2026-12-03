@@ -100,6 +100,11 @@ class Settings(BaseSettings):
     # clean concatenation. Fast-path skips it entirely for single-region
     # utterances, so the common case pays only one cheap VAD pass.
     enable_extraction: bool = Field(default=True)
+    # Trimming (Murdock as the Voice Support app): follow who speaks in a
+    # command against the wake word, end the command when the speaker stops
+    # and cut another voice out of what is transcribed. "observe" only logs
+    # what it would do, "on" does it, "off" does neither.
+    trimming: str = Field(default="observe")
     # Condition the audio sent to a cloud STT endpoint: trim the silence
     # before and after the utterance, and normalise the level. Upload
     # copy only — the speaker embedding is computed from the untouched

@@ -264,6 +264,25 @@ class AppContext:
     def set_enable_extraction(self, enabled: bool) -> None:
         set_setting(self.db, "enable_extraction", "true" if enabled else "false")
 
+    def get_trimming_mode(self) -> str:
+        """Trimming: "off", "observe" (log what it would do) or "on"."""
+        from .trimming import TRIM_MODES, TRIM_OFF
+
+        override = get_setting(self.db, "trimming")
+        if override in TRIM_MODES:
+            return override
+        default = (self.settings.trimming or "").strip().lower()
+        return default if default in TRIM_MODES else TRIM_OFF
+
+    def set_trimming_mode(self, mode: str) -> None:
+        from .trimming import TRIM_MODES
+
+        if mode not in TRIM_MODES:
+            raise ValueError(
+                f"Invalid trimming mode: {mode!r} (allowed: {', '.join(TRIM_MODES)})"
+            )
+        set_setting(self.db, "trimming", mode)
+
     def get_liveness_media_boost(self) -> float:
         override = get_setting(self.db, "liveness_media_boost")
         if override:

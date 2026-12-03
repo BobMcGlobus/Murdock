@@ -69,6 +69,8 @@ import httpx
 import numpy as np
 from fastapi import FastAPI, WebSocket
 
+from murdock.core.trimming import TRIM_OFF, TRIM_ON, Embed, VoiceTrack
+
 from .endpointer import GAIN_WINDOW_MS, WAKE_SECONDS, Detector, endpointer_for
 from .wake_cascade import (
     ACCEPTED,
@@ -274,6 +276,14 @@ class RunRecord:
     #: ms from run-start, and how it found the run ("audio" or "time").
     stt_after_ms: Optional[float] = None
     stt_link: Optional[str] = None
+    #: Where the speech-to-text audio starts in this run's, when the run was
+    #: found by it.
+    stt_start_ms: Optional[int] = None
+    #: Who spoke in the command, window by window (trimming), and where the
+    #: command ended with another voice counted as silence, when that was
+    #: earlier than where it did end.
+    voice: Optional[VoiceTrack] = None
+    voice_end_ms: Optional[int] = None
 
     def on_ha_text(self, text: str) -> Optional[dict]:
         try:
@@ -374,6 +384,23 @@ class WakeTurn:
     link: str
     """How the run was found: "audio" (the command's first bytes are in it)
     or "time" (the only run that fits)."""
+    stt_start_ms: Optional[int] = None
+    """Where the speech-to-text audio starts in the run's audio, when known."""
+    run: Optional[RunRecord] = field(default=None, repr=False, compare=False)
+    """The run itself, still growing while the command streams."""
+
+    @property
+    def voice(self) -> Optional[VoiceTrack]:
+        """Who spoke in the command, as the run's endpointer followed it."""
+        return self.run.voice if self.run is not None else None
+
+    @property
+    def voice_offset_seconds(self) -> float:
+        """Where the speech-to-text audio starts, in seconds from the start
+        of the command as the run judged it: 0 when not known."""
+        if self.stt_start_ms is None or not self.wake_word_audio_ms:
+            return 0.0
+        return (self.stt_start_ms - self.wake_word_audio_ms) / 1000.0
 
 
 @dataclass
@@ -563,10 +590,20 @@ class SpeakerTools:
     def speakers(self) -> dict[int, str]:  # pragma: no cover
         raise NotImplementedError
 
+    def voice_model(self) -> Optional[Embed]:
+        """The speaker model as a plain function (PCM in, embedding out), for
+        work already off the event loop: trimming follows who speaks with
+        it. None without one."""
+        return None
+
 
 class ContextSpeakerTools(SpeakerTools):
     def __init__(self, context) -> None:
         self.context = context
+
+    def voice_model(self) -> Optional[Embed]:
+        embedder = self.context.embedder
+        return embedder.embed_pcm if embedder is not None else None
 
     async def _speech_only(self, audio: bytes) -> bytes:
         if self.context.vad is None:
@@ -713,11 +750,15 @@ class WakeProxy:
         fetch_info: Optional[Callable[[str], Awaitable[dict]]] = None,
         models: Optional[ModelStore] = None,
         detector_factory: Optional[Callable[[], tuple[Detector, int]]] = None,
+        trimming: Optional[Callable[[], str]] = None,
     ) -> None:
         """``upstream_url`` / ``secondary_url``: the Voice Support apps to
         ask as verifiers, English and German — both optional.
         ``detector_factory``: a fresh speech detector per run, and the chunk
-        size it takes; without one, Home Assistant endpoints itself."""
+        size it takes; without one, Home Assistant endpoints itself.
+        ``trimming``: the trimming mode ("off", "observe", "on"), asked at
+        every run."""
+        self.trimming_mode: Callable[[], str] = trimming or (lambda: TRIM_OFF)
         #: The verifiers configured, by source. Configured is not reachable.
         self.urls: dict[str, str] = {}
         if upstream_url:
@@ -972,6 +1013,7 @@ class WakeProxy:
                            "verifies": sorted(self.verifies.get(s, ()))}
                        for s in SOURCES},
             "endpointing": self.detector_factory is not None,
+            "trimming": self.trimming_mode(),
             "deadline_ms": int(_VERDICT_DEADLINE_SECONDS * 1000),
         }
 
@@ -1151,16 +1193,23 @@ class WakeProxy:
         # neither the level nor what Silero carries over.
         wake = bytes(record.audio[max(0, split - int(WAKE_SECONDS * 1000) * _BYTES_PER_MS):split])
         command = bytes(record.audio[split:split + head])
+        # Trimming follows who speaks, against the wake word: only where
+        # there is one, and a speaker model to tell voices apart.
+        mode = self.trimming_mode()
+        embed = None
+        if mode != TRIM_OFF and record.has_wake_word and self.tools is not None:
+            embed = self.tools.voice_model()
         try:
             # Off the loop, like every step below: a detector is made and
             # warmed on the wake word, and what piled up meanwhile judged.
             endpointer = await asyncio.to_thread(
                 endpointer_for, self.detector_factory, float(record.silence_seconds),
-                wake, command)
+                wake, command, embed=embed, end_on_other_voice=mode == TRIM_ON)
         except Exception as exc:
             _LOGGER.warning("[wake] no endpointing for this run: %s", exc)
             record.endpoint = f"error: {exc}"
             return
+        record.voice = endpointer.voice
 
         offset, spoke = split, False
         while True:
@@ -1176,6 +1225,9 @@ class WakeProxy:
                     "timestamp": split_ms + round(endpointer.speech_started_at * 1000)})
             if ended:
                 record.endpoint = endpointer.reason
+                voice_end = endpointer.voice_ended_at
+                if voice_end is not None and voice_end < endpointer.ended_at - 1e-9:
+                    record.voice_end_ms = split_ms + round(voice_end * 1000)
                 await self._emit(run, websocket, {
                     "type": "stt-vad-end",
                     "timestamp": split_ms + round(endpointer.ended_at * 1000)})
@@ -1232,11 +1284,13 @@ class WakeProxy:
         ]
         chosen: Optional[RunRecord] = None
         link = None
+        stt_start_ms = None
         head = bytes(head[:_TURN_HEAD_BYTES])
         if len(head) == _TURN_HEAD_BYTES and any(head):
             by_audio = [r for r in candidates if head in r.audio]
             if len(by_audio) == 1:
                 chosen, link = by_audio[0], "audio"
+                stt_start_ms = chosen.audio.find(head) // _BYTES_PER_MS
         if chosen is None:
             live = [r for r in candidates if id(r) in self._live]
             pool = live or candidates
@@ -1248,11 +1302,13 @@ class WakeProxy:
             return None
         chosen.stt_link = link
         chosen.stt_after_ms = round((arrived_at - chosen.started) * 1000, 1)
+        chosen.stt_start_ms = stt_start_ms
         return WakeTurn(
             satellite_id=chosen.satellite_id, wake_word=chosen.wake_word_phrase,
             verdict=chosen.final_verdict, started_at=chosen.started_at,
             wake_word_audio_ms=chosen.wake_word_audio_ms, boundary_ms=chosen.boundary_ms,
             wake_audio=chosen.pre_roll() if chosen.has_wake_word else b"", link=link,
+            stt_start_ms=stt_start_ms, run=chosen,
         )
 
     async def _open_remote_stages(self, run: _Run, start: dict) -> list[asyncio.Task]:
@@ -1559,6 +1615,12 @@ class WakeProxy:
             "error": record.error,
             "stt_link": record.stt_link,
             "stt_after_ms": record.stt_after_ms,
+            "stt_start_ms": record.stt_start_ms,
+            "voice": record.voice.summary() if record.voice is not None else None,
+            "voice_windows": [
+                [w.start, w.end, w.distance, w.label] for w in record.voice.windows
+            ] if record.voice is not None else None,
+            "voice_end_ms": record.voice_end_ms,
             "label": record.label,
             "wake_speaker": wake_view.speaker if wake_view else None,
             "wake_nearest": wake_view.nearest if wake_view else None,
@@ -1977,6 +2039,7 @@ class WakeProxy:
             "upstreams": dict(self.urls),
             "reachable": {s: self.reachable(s) for s in self.urls},
             "endpointing": self.detector_factory is not None,
+            "trimming": self.trimming_mode(),
             "verifies": {k: sorted(v) for k, v in self.verifies.items()},
             "settings": dict(self.prints.settings),
             "wake_words": self.listed_wake_words(),
@@ -2125,8 +2188,23 @@ def _describe_stage(stage: dict) -> str:
 
 def _describe_end(record: RunRecord) -> str:
     if record.vad_end_ms is not None:
-        return f"{record.vad_end_ms} ms ({record.endpoint})"
-    return record.endpoint or "–"
+        text = f"{record.vad_end_ms} ms ({record.endpoint})"
+    else:
+        text = record.endpoint or "–"
+    if record.voice is not None:
+        text += f" · voices {_describe_voice(record.voice)}"
+        if record.voice_end_ms is not None:
+            text += f", without the other voice at {record.voice_end_ms} ms"
+    return text
+
+
+def _describe_voice(track: VoiceTrack) -> str:
+    """"own 4, unsure 1, other 3 (d 0.41–0.93)" for the log."""
+    s = track.summary()
+    if not s["windows"]:
+        return "none judged"
+    return (f"own {s['own']}, unsure {s['unsure']}, other {s['other']} "
+            f"(d {s['min']:.2f}–{s['max']:.2f})")
 
 
 def _describe_view(view: Optional[SpeakerView]) -> str:

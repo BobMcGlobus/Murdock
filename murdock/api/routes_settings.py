@@ -45,6 +45,7 @@ class SettingsOut(BaseModel):
     min_liveness_score: float
     auto_enroll: bool
     enable_extraction: bool = True
+    trimming: str = "observe"
     enable_stt_prep: bool = True
     enable_event_audio: bool = True
     event_audio_keep: int = 20
@@ -125,6 +126,7 @@ class SettingsPatch(BaseModel):
     min_liveness_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     auto_enroll: Optional[bool] = None
     enable_extraction: Optional[bool] = None
+    trimming: Optional[str] = None
     enable_stt_prep: Optional[bool] = None
     enable_event_audio: Optional[bool] = None
     stt_patience_sec: Optional[float] = Field(default=None, ge=0.0, le=30.0)
@@ -209,6 +211,7 @@ def _build_settings_out(ctx: AppContext) -> SettingsOut:
         min_liveness_score=ctx.get_min_liveness_score(),
         auto_enroll=ctx.get_auto_enroll(),
         enable_extraction=ctx.get_enable_extraction(),
+        trimming=ctx.get_trimming_mode(),
         enable_stt_prep=ctx.get_enable_stt_prep(),
         enable_event_audio=ctx.get_enable_event_audio(),
         event_audio_keep=ctx.get_event_audio_keep(),
@@ -308,6 +311,11 @@ async def patch_settings(
         ctx.set_auto_enroll(body.auto_enroll)
     if body.enable_extraction is not None:
         ctx.set_enable_extraction(body.enable_extraction)
+    if body.trimming is not None:
+        try:
+            ctx.set_trimming_mode(body.trimming)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
     if body.enable_stt_prep is not None:
         ctx.set_enable_stt_prep(body.enable_stt_prep)
     if body.enable_event_audio is not None:

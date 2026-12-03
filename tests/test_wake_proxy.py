@@ -966,7 +966,9 @@ def test_old_runs_are_not_offered(tmp_path, monkeypatch):
     with TestClient(proxy.build_app()) as client:
         _drive(client)
         _settle(client, proxy)
-    monkeypatch.setattr(mod, "_TURN_SECONDS", 0.0)
+    # Below zero: on Windows the monotonic clock ticks every ~16 ms, so a
+    # run that started in the same tick would still be 0.0 s old.
+    monkeypatch.setattr(mod, "_TURN_SECONDS", -1.0)
     assert proxy.claim_turn() is None
 
 
