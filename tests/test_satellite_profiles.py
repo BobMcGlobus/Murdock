@@ -76,6 +76,18 @@ def test_sub_centroids_rebuilt_on_sample_delete(tmp_path):
     assert store.list_satellite_profiles(sid) == {}
 
 
+def test_voiceprints_give_each_speaker_and_this_microphones_profile(tmp_path):
+    store = _store(tmp_path)
+    for i in range(3):
+        store.enroll("anna", _pcm(i), 2.0, skip_vad=True, satellite_id="kitchen")
+    store.enroll("ben", _pcm(10), 2.0, skip_vad=True)
+    prints = {p["name"]: p for p in store.voiceprints("kitchen")}
+    assert set(prints) == {"anna", "ben"}
+    assert prints["anna"]["centroid"].shape == (192,)
+    assert prints["anna"]["satellite"] is not None and prints["ben"]["satellite"] is None
+    assert all(p["satellite"] is None for p in store.voiceprints(None))
+
+
 # --- verification with sub-profiles --------------------------------------------
 
 

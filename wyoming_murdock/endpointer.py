@@ -270,6 +270,7 @@ def endpointer_for(
     *,
     embed: Optional[Embed] = None,
     end_on_other_voice: bool = False,
+    **track_options,
 ) -> Endpointer:
     """An endpointer for one run: warmed on the wake word, hearing the
     command at the louder of the wake word's and the command's own level —
@@ -278,9 +279,10 @@ def endpointer_for(
 
     With ``embed`` (a speaker model) it follows who speaks, against the
     wake word; without one, or when the wake word cannot be embedded, it
-    does not."""
+    does not. ``track_options`` go to the ``VoiceTrack``."""
     detector, chunk_bytes = make_detector()
-    voice = VoiceTrack.from_wake(wake, embed, chunk_bytes) if embed is not None else None
+    voice = VoiceTrack.from_wake(wake, embed, chunk_bytes, **track_options) \
+        if embed is not None else None
     return Endpointer(
         detector, chunk_bytes, for_silence_seconds(silence_seconds),
         gain=max(vad_gain(wake), vad_gain(command_head)), warm=wake,

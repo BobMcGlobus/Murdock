@@ -86,6 +86,22 @@ second of speech, about 13 ms each on a desktop CPU. The idea follows
 Kiosk Satellite Ground Control's "Trimming"; none of its code or models
 are used.
 
+The first live test missed. A television in the room came out at 0.44 to
+0.81 from the wake word, mostly as "own", so nothing was cut. The
+thresholds above came from recordings that never went through a Voice PE.
+Two things help to calibrate again on real runs:
+
+- While trimming is on or observed, each whole run is kept: the wake word,
+  the command, and 0.3 s after where it ended. These go to
+  `wake_runs/trim` in the add-on's data, the newest 100.
+- `POST /api/wake/trim-evaluate` follows stored runs through their
+  commands again, exactly as the run did, and measures every window
+  against more readings of the speaker: all of the wake word's speech,
+  and each enrolled person's wake word voiceprint, profile and
+  same-microphone profile. Its body takes `since`, `until` (ISO, as in
+  the run list), `limit`, and `window` and `hop` in seconds. It changes
+  nothing.
+
 ### Integration 0.5.1: a second entry no longer fails
 
 Moving Murdock to a new address means adding the new entry before the
