@@ -40,7 +40,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from murdock.core.trimming import Embed, VoiceTrack
+from murdock.core.trimming import VoiceTrack
 
 _LOGGER = logging.getLogger("murdock.endpointer")
 
@@ -268,21 +268,18 @@ def endpointer_for(
     wake: bytes,
     command_head: bytes,
     *,
-    embed: Optional[Embed] = None,
+    track: Optional[Callable[[int], Optional[VoiceTrack]]] = None,
     end_on_other_voice: bool = False,
-    **track_options,
 ) -> Endpointer:
     """An endpointer for one run: warmed on the wake word, hearing the
     command at the louder of the wake word's and the command's own level —
     a wake word said into the microphone and a command said from across the
     room left the command 23 dB down, too quiet to be called speech.
 
-    With ``embed`` (a speaker model) it follows who speaks, against the
-    wake word; without one, or when the wake word cannot be embedded, it
-    does not. ``track_options`` go to the ``VoiceTrack``."""
+    With ``track`` (a ``VoiceTrack`` made for the detector's frame size, or
+    None) it follows who speaks; without one it does not."""
     detector, chunk_bytes = make_detector()
-    voice = VoiceTrack.from_wake(wake, embed, chunk_bytes, **track_options) \
-        if embed is not None else None
+    voice = track(chunk_bytes) if track is not None else None
     return Endpointer(
         detector, chunk_bytes, for_silence_seconds(silence_seconds),
         gain=max(vad_gain(wake), vad_gain(command_head)), warm=wake,

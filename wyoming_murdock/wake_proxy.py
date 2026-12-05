@@ -71,6 +71,7 @@ from fastapi import FastAPI, WebSocket
 
 from murdock.core.trimming import (
     HOP_SECONDS,
+    REFERENCE_SECONDS,
     TRIM_OFF,
     TRIM_ON,
     WINDOW_SECONDS,
@@ -119,6 +120,15 @@ _KEEP_RUNS = 300
 _KEEP_TRIM_RUNS = 100
 #: Audio kept after where the command ended.
 _TRIM_TAIL_MS = 300
+#: Trimming follows the person whose wake word voiceprint the wake word is
+#: this close to. Looser than the voiceprint's own threshold: it only picks
+#: whose profile to hold the command against, and a command that never
+#: sounds like that profile is not cut at all. Live, the user's own wake
+#: words came out at 0.37 to 0.62 (2026-12-05), the voiceprint's own spread
+#: reaches 0.61.
+_TRIM_SPEAKER_DISTANCE = 0.65
+#: How long the endpointer waits for the wake word to be recognised.
+_TRIM_SPEAKER_WAIT_SECONDS = 1.0
 _INFO_TIMEOUT = 5.0
 _CONNECT_TIMEOUT = 1.0
 #: A verifier's /info stored at a restart counts this long: it bridges a
@@ -296,6 +306,11 @@ class RunRecord:
     #: earlier than where it did end.
     voice: Optional[VoiceTrack] = None
     voice_end_ms: Optional[int] = None
+    #: The trimming mode the run was endpointed under (None: off, or no wake
+    #: word); whose command it followed, or why it followed nobody.
+    trim_mode: Optional[str] = None
+    trim_speaker: Optional[str] = None
+    trim_note: Optional[str] = None
 
     def on_ha_text(self, text: str) -> Optional[dict]:
         try:
@@ -425,6 +440,7 @@ class SpeakerView:
     threshold: Optional[float] = None
     is_match: bool = False
     nearest: Optional[str] = None
+    nearest_id: Optional[int] = None
     margin: Optional[float] = None
     samples: Optional[int] = None
     error: Optional[str] = None
@@ -547,7 +563,7 @@ class WakePrints:
         return SpeakerView(
             speaker=name if ok else None, speaker_id=sid if ok else None,
             distance=distance, threshold=threshold, is_match=ok, nearest=name,
-            margin=margin, samples=n,
+            nearest_id=sid, margin=margin, samples=n,
         )
 
     def stats(self) -> list[dict]:
@@ -583,6 +599,34 @@ class WakePrints:
             return self.enrolling[0], self.enrolling[1]
         self.enrolling = None
         return None
+
+
+def pick_trim_speaker(
+    view: Optional[SpeakerView], profiles: list[dict], min_margin: float,
+) -> tuple[Optional[str], list[np.ndarray], Optional[str]]:
+    """Whose command trimming follows: the person the wake word sounds like
+    (``view``, from the wake word voiceprints), held against their profile
+    — their centroid and, where there is one, their centroid for this
+    microphone. Returns (name, voiceprints, why nobody)."""
+    if view is None:
+        return None, [], "wake word not recognised in time"
+    if view.error:
+        return None, [], view.error
+    if view.nearest is None or view.distance is None:
+        return None, [], "no wake word voiceprints"
+    if view.distance > _TRIM_SPEAKER_DISTANCE:
+        return None, [], f"wake word like nobody (nearest {view.nearest}, {view.distance:.2f})"
+    if view.margin is not None and view.margin < min_margin:
+        return None, [], f"wake word between {view.nearest} and someone else"
+    for profile in profiles:
+        same = profile.get("id") == view.nearest_id if profile.get("id") is not None \
+            else profile.get("name") == view.nearest
+        if same and profile.get("centroid") is not None:
+            voice = [profile["centroid"]]
+            if profile.get("satellite") is not None:
+                voice.append(profile["satellite"])
+            return view.nearest, voice, None
+    return None, [], f"{view.nearest} has no speaker profile"
 
 
 # ---------------------------------------------------------------------------
@@ -1193,6 +1237,33 @@ class WakeProxy:
         except Exception:
             pass  # that upstream has let the run go
 
+    async def _trim_track(self, run: _Run) -> Optional[Callable[[int], Optional[VoiceTrack]]]:
+        """How the endpointer makes the run's voice track, or None (and why,
+        in the record) when nobody is followed. Waits a moment for the wake
+        word check: the command meanwhile piles up and is judged after."""
+        record = run.record
+        embed = self.tools.voice_model() if self.tools is not None else None
+        if embed is None:
+            record.trim_note = "no speaker model"
+            return None
+        if run.wake_task is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(run.wake_task),
+                                       timeout=_TRIM_SPEAKER_WAIT_SECONDS)
+            except Exception:
+                pass
+        try:
+            profiles = await asyncio.to_thread(self.tools.voiceprints, record.satellite_id)
+        except Exception as exc:
+            _LOGGER.debug("No speaker profiles for trimming: %s", exc)
+            profiles = []
+        name, voice, why = pick_trim_speaker(
+            run.wake_view, profiles, float(self.prints.settings["min_margin"]))
+        record.trim_speaker, record.trim_note = name, why
+        if name is None:
+            return None
+        return lambda frame_bytes: VoiceTrack.for_speaker(voice, embed, frame_bytes)
+
     async def _endpoint(self, run: _Run, websocket: WebSocket) -> None:
         """Say where speech begins and where the command ends (see
         ``endpointer``), timed from the first byte of the run.
@@ -1215,18 +1286,20 @@ class WakeProxy:
         # neither the level nor what Silero carries over.
         wake = bytes(record.audio[max(0, split - int(WAKE_SECONDS * 1000) * _BYTES_PER_MS):split])
         command = bytes(record.audio[split:split + head])
-        # Trimming follows who speaks, against the wake word: only where
-        # there is one, and a speaker model to tell voices apart.
+        # Trimming follows the person who said the wake word, against their
+        # profile: only where there is a wake word, a speaker model, and
+        # someone it sounds like.
         mode = self.trimming_mode()
-        embed = None
-        if mode != TRIM_OFF and record.has_wake_word and self.tools is not None:
-            embed = self.tools.voice_model()
+        track = None
+        if mode != TRIM_OFF and record.has_wake_word:
+            record.trim_mode = mode
+            track = await self._trim_track(run)
         try:
             # Off the loop, like every step below: a detector is made and
             # warmed on the wake word, and what piled up meanwhile judged.
             endpointer = await asyncio.to_thread(
                 endpointer_for, self.detector_factory, float(record.silence_seconds),
-                wake, command, embed=embed, end_on_other_voice=mode == TRIM_ON)
+                wake, command, track=track, end_on_other_voice=mode == TRIM_ON)
         except Exception as exc:
             _LOGGER.warning("[wake] no endpointing for this run: %s", exc)
             record.endpoint = f"error: {exc}"
@@ -1644,6 +1717,8 @@ class WakeProxy:
                 [w.start, w.end, w.distance, w.label] for w in record.voice.windows
             ] if record.voice is not None else None,
             "voice_end_ms": record.voice_end_ms,
+            "trim_speaker": record.trim_speaker,
+            "trim_note": record.trim_note,
             "label": record.label,
             "wake_speaker": wake_view.speaker if wake_view else None,
             "wake_nearest": wake_view.nearest if wake_view else None,
@@ -1725,11 +1800,11 @@ class WakeProxy:
         return self.runs_dir / "trim" if self.runs_dir else None
 
     def _store_trim_audio(self, record: RunRecord, clip_name: Optional[str]) -> bool:
-        """The whole run, wake word and command, when its command was
-        followed (trimming on or observed): what trimming can be measured
-        again on. Kept under the wake clip's name."""
+        """The whole run, wake word and command, when it was endpointed with
+        trimming on or observed — whether or not anyone was followed: what
+        trimming can be measured again on. Kept under the wake clip's name."""
         folder = self._trim_dir
-        if folder is None or clip_name is None or record.voice is None:
+        if folder is None or clip_name is None or record.trim_mode is None:
             return False
         end = len(record.audio)
         if record.vad_end_ms:
@@ -2088,13 +2163,15 @@ class WakeProxy:
         self, *, since: Optional[str] = None, until: Optional[str] = None,
         limit: int = 10, window: float = WINDOW_SECONDS, hop: float = HOP_SECONDS,
     ) -> dict:
-        """Follow stored runs through their commands again, as trimming did,
-        and measure every window against more readings of the speaker than
-        the end of the wake word: all of its speech (``wake_voiced``), each
-        enrolled person's wake word voiceprint (``prints:``), profile
-        (``profile:``) and same-microphone profile (``mic:``). Which of them
-        tells the speaker from a television is what this is for; nothing
-        is changed. ``since``/``until`` are ISO times as in the run list."""
+        """Follow stored runs through their commands again, as trimming does
+        now, and measure every window against more readings of the speaker
+        as well: the end of the wake word (``wake``), all of its speech
+        (``wake_voiced``), each enrolled person's wake word voiceprint
+        (``prints:``), profile (``profile:``) and same-microphone profile
+        (``mic:``). The first reference is what judged: the profile of the
+        person the wake word sounds like (``speaker:``), or, with nobody,
+        the end of the wake word. Nothing is changed. ``since``/``until``
+        are ISO times as in the run list."""
         folder = self._trim_dir
         if folder is None:
             raise ValueError("no data directory")
@@ -2127,13 +2204,16 @@ class WakeProxy:
         wake = audio[max(0, split - int(WAKE_SECONDS * 1000) * _BYTES_PER_MS):split]
         command = audio[split:]
         others: dict[str, np.ndarray] = {}
+        view: Optional[SpeakerView] = None
         try:
-            others["wake_voiced"] = await self.tools.embed_wake(audio[:split])
+            wake_voiced = await self.tools.embed_wake(audio[:split])
+            others["wake_voiced"] = wake_voiced
+            view = self.prints.match(wake_voiced)
         except Exception as exc:
             _LOGGER.debug("No voiced wake word for %s: %s", row.get("clip"), exc)
         others.update(prints)
         try:
-            profiles = self.tools.voiceprints(row.get("satellite_id"))
+            profiles = await asyncio.to_thread(self.tools.voiceprints, row.get("satellite_id"))
         except Exception as exc:
             _LOGGER.debug("No speaker profiles: %s", exc)
             profiles = []
@@ -2141,22 +2221,37 @@ class WakeProxy:
             others[f"profile:{profile['name']}"] = profile["centroid"]
             if profile.get("satellite") is not None:
                 others[f"mic:{profile['name']}"] = profile["satellite"]
+        speaker, voice, why = pick_trim_speaker(
+            view, profiles, float(self.prints.settings["min_margin"]))
+        if speaker is not None:
+            try:
+                tail = wake[-int(REFERENCE_SECONDS * _RATE) * 2:]
+                others = {"wake": await asyncio.to_thread(embed, tail), **others}
+            except Exception as exc:
+                _LOGGER.debug("No wake word reference for %s: %s", row.get("clip"), exc)
+
+        def make_track(frame_bytes: int) -> Optional[VoiceTrack]:
+            options = {"others": others, "window_seconds": window, "hop_seconds": hop}
+            if speaker is not None:
+                return VoiceTrack.for_speaker(voice, embed, frame_bytes, **options)
+            return VoiceTrack.from_wake(wake, embed, frame_bytes, **options)
 
         def follow():
             endpointer = endpointer_for(
                 self.detector_factory, float(row.get("silence_seconds") or 0.7),
-                wake, command[:GAIN_WINDOW_MS * _BYTES_PER_MS], embed=embed,
-                others=others, window_seconds=window, hop_seconds=hop)
+                wake, command[:GAIN_WINDOW_MS * _BYTES_PER_MS], track=make_track)
             endpointer.process(command)
             return endpointer
 
         endpointer = await asyncio.to_thread(follow)
         track = endpointer.voice
-        names = ["wake"] + (track.other_names if track is not None else [])
+        first = f"speaker:{speaker}" if speaker is not None else "wake"
+        names = [first] + (track.other_names if track is not None else [])
         return {
             "at": row.get("at"), "satellite_id": row.get("satellite_id"),
             "clip": row["clip"], "label": row.get("label"),
             "endpoint": row.get("endpoint"), "endpoint_again": endpointer.reason,
+            "speaker": speaker, "speaker_note": why,
             "wake_nearest": row.get("wake_nearest"),
             "command_speaker": row.get("command_speaker"),
             "references": names,
@@ -2325,9 +2420,12 @@ def _describe_end(record: RunRecord) -> str:
     else:
         text = record.endpoint or "–"
     if record.voice is not None:
-        text += f" · voices {_describe_voice(record.voice)}"
+        who = f" ({record.trim_speaker})" if record.trim_speaker else ""
+        text += f" · voices{who} {_describe_voice(record.voice)}"
         if record.voice_end_ms is not None:
             text += f", without the other voice at {record.voice_end_ms} ms"
+    elif record.trim_mode is not None and record.trim_note:
+        text += f" · voices not followed: {record.trim_note}"
     return text
 
 
