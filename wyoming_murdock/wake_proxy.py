@@ -69,7 +69,14 @@ import httpx
 import numpy as np
 from fastapi import FastAPI, WebSocket
 
-from murdock.core.trimming import TRIM_OFF, TRIM_ON, Embed, VoiceTrack
+from murdock.core.trimming import (
+    HOP_SECONDS,
+    TRIM_OFF,
+    TRIM_ON,
+    WINDOW_SECONDS,
+    Embed,
+    VoiceTrack,
+)
 
 from .endpointer import GAIN_WINDOW_MS, WAKE_SECONDS, Detector, endpointer_for
 from .wake_cascade import (
@@ -107,6 +114,11 @@ _MAX_RUN_MS = 30_000
 _CLIP_TAIL_MS = 1500
 #: Clips older than the newest this many are deleted.
 _KEEP_RUNS = 300
+#: Whole runs (wake word and command) kept while trimming is on or observed,
+#: to measure it again on: the newest this many, in ``wake_runs/trim``.
+_KEEP_TRIM_RUNS = 100
+#: Audio kept after where the command ended.
+_TRIM_TAIL_MS = 300
 _INFO_TIMEOUT = 5.0
 _CONNECT_TIMEOUT = 1.0
 #: A verifier's /info stored at a restart counts this long: it bridges a
@@ -596,6 +608,11 @@ class SpeakerTools:
         it. None without one."""
         return None
 
+    def voiceprints(self, satellite_id: Optional[str]) -> list[dict]:
+        """The enrolled speakers' profiles: ``{"name", "centroid",
+        "satellite"}``, the last the same-microphone one (or None)."""
+        return []
+
 
 class ContextSpeakerTools(SpeakerTools):
     def __init__(self, context) -> None:
@@ -604,6 +621,11 @@ class ContextSpeakerTools(SpeakerTools):
     def voice_model(self) -> Optional[Embed]:
         embedder = self.context.embedder
         return embedder.embed_pcm if embedder is not None else None
+
+    def voiceprints(self, satellite_id: Optional[str]) -> list[dict]:
+        if self.context.speakers is None:
+            return []
+        return self.context.speakers.voiceprints(satellite_id)
 
     async def _speech_only(self, audio: bytes) -> bytes:
         if self.context.vad is None:
@@ -1570,6 +1592,7 @@ class WakeProxy:
             if self.prints.window_speaker() is not None and record.label is None:
                 record.label = LABEL_WAKE   # an enrolment is meant wake words
         clip_name = self._store_clip(record)
+        trim_audio = self._store_trim_audio(record, clip_name)
 
         if record.has_wake_word and self.tools is not None:
             if run is not None and run.wake_task is not None:
@@ -1632,6 +1655,7 @@ class WakeProxy:
             if command_view and command_view.distance is not None else None,
             "learnt": learnt,
             "clip": clip_name,
+            "trim_audio": trim_audio,
         }
         self.records.append(row)
         del self.records[:-_KEEP_RUNS]
@@ -1695,6 +1719,34 @@ class WakeProxy:
         except OSError as exc:
             _LOGGER.debug("Could not store wake clip: %s", exc)
             return None
+
+    @property
+    def _trim_dir(self) -> Optional[Path]:
+        return self.runs_dir / "trim" if self.runs_dir else None
+
+    def _store_trim_audio(self, record: RunRecord, clip_name: Optional[str]) -> bool:
+        """The whole run, wake word and command, when its command was
+        followed (trimming on or observed): what trimming can be measured
+        again on. Kept under the wake clip's name."""
+        folder = self._trim_dir
+        if folder is None or clip_name is None or record.voice is None:
+            return False
+        end = len(record.audio)
+        if record.vad_end_ms:
+            end = min(end, (record.vad_end_ms + _TRIM_TAIL_MS) * _BYTES_PER_MS)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            with wave.open(str(folder / clip_name), "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(_RATE)
+                w.writeframes(bytes(record.audio[: end - end % 2]))
+            for old in sorted(folder.glob("*.wav"))[:-_KEEP_TRIM_RUNS]:
+                old.unlink(missing_ok=True)
+            return True
+        except OSError as exc:
+            _LOGGER.debug("Could not store the run for trimming: %s", exc)
+            return False
 
     @property
     def _jsonl(self) -> Optional[Path]:
@@ -2031,6 +2083,87 @@ class WakeProxy:
         except Exception as exc:
             result.verdict, result.reason = ERROR, str(exc) or type(exc).__name__
         return result
+
+    async def evaluate_trimming(
+        self, *, since: Optional[str] = None, until: Optional[str] = None,
+        limit: int = 10, window: float = WINDOW_SECONDS, hop: float = HOP_SECONDS,
+    ) -> dict:
+        """Follow stored runs through their commands again, as trimming did,
+        and measure every window against more readings of the speaker than
+        the end of the wake word: all of its speech (``wake_voiced``), each
+        enrolled person's wake word voiceprint (``prints:``), profile
+        (``profile:``) and same-microphone profile (``mic:``). Which of them
+        tells the speaker from a television is what this is for; nothing
+        is changed. ``since``/``until`` are ISO times as in the run list."""
+        folder = self._trim_dir
+        if folder is None:
+            raise ValueError("no data directory")
+        if self.detector_factory is None:
+            raise ValueError("no speech detector")
+        embed = self.tools.voice_model() if self.tools is not None else None
+        if embed is None:
+            raise ValueError("no speaker model")
+        rows = [r for r in self.history()
+                if r.get("trim_audio") and r.get("clip")
+                and (since is None or (r.get("at") or "") >= since)
+                and (until is None or (r.get("at") or "") <= until)][-limit:]
+        prints = {f"prints:{name}": centroid
+                  for _sid, name, centroid, _n in self.prints._centroids()}
+        runs = []
+        for row in rows:
+            path = folder / row["clip"]
+            if not path.exists():
+                continue
+            with wave.open(str(path), "rb") as w:
+                audio = w.readframes(w.getnframes())
+            runs.append(await self._follow_again(row, audio, embed, prints, window, hop))
+        return {"window": window, "hop": hop, "runs": runs}
+
+    async def _follow_again(self, row: dict, audio: bytes, embed: Embed,
+                            prints: dict[str, np.ndarray], window: float,
+                            hop: float) -> dict:
+        split_ms = int(row.get("wake_word_audio_ms") or 0)
+        split = split_ms * _BYTES_PER_MS
+        wake = audio[max(0, split - int(WAKE_SECONDS * 1000) * _BYTES_PER_MS):split]
+        command = audio[split:]
+        others: dict[str, np.ndarray] = {}
+        try:
+            others["wake_voiced"] = await self.tools.embed_wake(audio[:split])
+        except Exception as exc:
+            _LOGGER.debug("No voiced wake word for %s: %s", row.get("clip"), exc)
+        others.update(prints)
+        try:
+            profiles = self.tools.voiceprints(row.get("satellite_id"))
+        except Exception as exc:
+            _LOGGER.debug("No speaker profiles: %s", exc)
+            profiles = []
+        for profile in profiles:
+            others[f"profile:{profile['name']}"] = profile["centroid"]
+            if profile.get("satellite") is not None:
+                others[f"mic:{profile['name']}"] = profile["satellite"]
+
+        def follow():
+            endpointer = endpointer_for(
+                self.detector_factory, float(row.get("silence_seconds") or 0.7),
+                wake, command[:GAIN_WINDOW_MS * _BYTES_PER_MS], embed=embed,
+                others=others, window_seconds=window, hop_seconds=hop)
+            endpointer.process(command)
+            return endpointer
+
+        endpointer = await asyncio.to_thread(follow)
+        track = endpointer.voice
+        names = ["wake"] + (track.other_names if track is not None else [])
+        return {
+            "at": row.get("at"), "satellite_id": row.get("satellite_id"),
+            "clip": row["clip"], "label": row.get("label"),
+            "endpoint": row.get("endpoint"), "endpoint_again": endpointer.reason,
+            "wake_nearest": row.get("wake_nearest"),
+            "command_speaker": row.get("command_speaker"),
+            "references": names,
+            "windows": [[w.start, w.end, w.distance, *(w.others.get(n) for n in names[1:])]
+                        for w in track.windows] if track is not None else [],
+            "error": None if track is not None else "the wake word could not be embedded",
+        }
 
     def status(self, recent: int = 20) -> dict[str, Any]:
         window = self.prints.window_speaker()

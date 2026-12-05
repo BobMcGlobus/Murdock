@@ -1090,6 +1090,31 @@ class SpeakerStore:
                 (speaker_id, sat, _embedding_to_blob(centroid), count, now),
             )
 
+    def voiceprints(self, satellite_id: Optional[str] = None) -> List[Dict]:
+        """Every enrolled speaker's centroid and, when ``satellite_id`` has
+        one, the same-microphone sub-centroid: ``{"id", "name", "centroid",
+        "satellite"}`` (``satellite`` None without one)."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT se.speaker_id AS speaker_id, s.name AS name, se.embedding AS embedding "
+                "FROM speaker_embeddings se JOIN speakers s ON s.id = se.speaker_id",
+            ).fetchall()
+            subs = {}
+            if satellite_id:
+                subs = {
+                    int(r["speaker_id"]): _blob_to_embedding(bytes(r["embedding"]))
+                    for r in self.conn.execute(
+                        "SELECT speaker_id, embedding FROM speaker_satellite_centroids "
+                        "WHERE satellite_id = ?", (satellite_id,),
+                    ).fetchall()
+                }
+        return [
+            {"id": int(r["speaker_id"]), "name": r["name"],
+             "centroid": _blob_to_embedding(bytes(r["embedding"])),
+             "satellite": subs.get(int(r["speaker_id"]))}
+            for r in rows
+        ]
+
     def list_satellite_profiles(self, speaker_id: int) -> Dict[str, int]:
         """Return ``{satellite_id: sample_count}`` for the speaker's sub-profiles."""
         rows = self.conn.execute(

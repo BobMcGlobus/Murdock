@@ -59,6 +59,17 @@ class ReplayIn(BaseModel):
     limit: int = Field(default=100, ge=1, le=300)
 
 
+class TrimEvaluateIn(BaseModel):
+    """Stored runs between two times (ISO, as in the run list), the newest
+    ``limit``; windows of ``window`` seconds every ``hop``."""
+
+    since: Optional[str] = None
+    until: Optional[str] = None
+    limit: int = Field(default=10, ge=1, le=50)
+    window: float = Field(default=1.0, ge=0.5, le=3.0)
+    hop: float = Field(default=0.5, ge=0.25, le=2.0)
+
+
 @router.get("/status")
 async def status(recent: int = 20, ctx: AppContext = Depends(get_context)):
     return _proxy(ctx).status(recent=max(0, min(recent, 300)))
@@ -146,6 +157,19 @@ async def replay(body: ReplayIn, ctx: AppContext = Depends(get_context)):
     """Send stored clips through a verifier again, for calibration."""
     try:
         return await _proxy(ctx).replay(body.source, label=body.label, limit=body.limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/trim-evaluate")
+async def trim_evaluate(body: TrimEvaluateIn, ctx: AppContext = Depends(get_context)):
+    """Follow stored runs through their commands again, measuring every
+    window against several readings of the speaker: for calibrating
+    trimming. Changes nothing."""
+    try:
+        return await _proxy(ctx).evaluate_trimming(
+            since=body.since, until=body.until, limit=body.limit,
+            window=body.window, hop=body.hop)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

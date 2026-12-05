@@ -24,13 +24,17 @@ The distances were measured on the user's own recordings (2026-12-03,
 session 0.59 median, 0.74 at the 95th percentile, 0.82 at the 99th;
 German television 0.93 median, 0.79 at the 5th percentile. Within one
 session the user's own distances run about 0.2 lower.
+
+Live on a Voice PE (2026-12-05) a television in the room measured 0.44 to
+0.81, mostly "own": these numbers do not hold there and are being measured
+again on stored runs (``WakeProxy.evaluate_trimming``).
 """
 
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
-from typing import Callable, Optional
+from dataclasses import dataclass, field
+from typing import Callable, Mapping, Optional
 
 import numpy as np
 
@@ -75,6 +79,15 @@ class VoiceWindow:
     end: float
     distance: float
     label: str
+    others: dict = field(default_factory=dict, compare=False)
+    """Distances to the track's other references, by name: measured for
+    calibration, never used to judge."""
+
+
+def _unit(vector) -> Optional[np.ndarray]:
+    vec = np.asarray(vector, dtype=np.float32).ravel()
+    norm = float(np.linalg.norm(vec))
+    return vec / norm if norm > 1e-9 else None
 
 
 def label_for(distance: float) -> str:
@@ -94,13 +107,25 @@ class VoiceTrack:
     it grows: ``snapshot`` copies it under a lock.
     """
 
-    def __init__(self, reference: np.ndarray, embed: Embed, frame_bytes: int) -> None:
+    def __init__(
+        self, reference: np.ndarray, embed: Embed, frame_bytes: int, *,
+        others: Optional[Mapping[str, np.ndarray]] = None,
+        window_seconds: float = WINDOW_SECONDS, hop_seconds: float = HOP_SECONDS,
+    ) -> None:
+        """``others``: more voices to measure each window against, by name
+        (another reading of the speaker, for calibration). Only
+        ``reference`` decides a window's label."""
         self.reference = np.asarray(reference, dtype=np.float32)
         self._embed = embed
         self.frame_bytes = frame_bytes
         self.frame_seconds = frame_bytes / BYTES_PER_SECOND
-        self._window_frames = max(1, round(WINDOW_SECONDS / self.frame_seconds))
-        self._hop_frames = max(1, round(HOP_SECONDS / self.frame_seconds))
+        self._window_frames = max(1, round(window_seconds / self.frame_seconds))
+        self._hop_frames = max(1, round(hop_seconds / self.frame_seconds))
+        self._others: dict[str, np.ndarray] = {}
+        for name, vector in (others or {}).items():
+            unit = _unit(vector)
+            if unit is not None and unit.shape == self.reference.ravel().shape:
+                self._others[name] = unit
         self._audio = bytearray()
         self._speech: list[bool] = []
         self._windows: list[VoiceWindow] = []
@@ -108,9 +133,11 @@ class VoiceTrack:
         self.errors = 0
 
     @classmethod
-    def from_wake(cls, wake: bytes, embed: Embed, frame_bytes: int) -> Optional["VoiceTrack"]:
+    def from_wake(cls, wake: bytes, embed: Embed, frame_bytes: int,
+                  **options) -> Optional["VoiceTrack"]:
         """A track judged against the wake word at the end of ``wake``; None
-        when it is too short or the model cannot embed it."""
+        when it is too short or the model cannot embed it. ``options`` go to
+        the constructor."""
         clip = wake[-int(REFERENCE_SECONDS * RATE) * 2:]
         if len(clip) < int(0.5 * RATE) * 2:
             return None
@@ -118,7 +145,11 @@ class VoiceTrack:
             reference = embed(clip)
         except Exception:
             return None
-        return cls(reference, embed, frame_bytes)
+        return cls(reference, embed, frame_bytes, **options)
+
+    @property
+    def other_names(self) -> list[str]:
+        return list(self._others)
 
     # -- feeding -----------------------------------------------------------
     def push(self, frame: bytes, speech: bool) -> Optional[VoiceWindow]:
@@ -141,9 +172,15 @@ class VoiceTrack:
             self.errors += 1
             return None
         distance = float(1.0 - np.dot(embedding, self.reference))
+        others = {}
+        if self._others:
+            unit = _unit(embedding)
+            for name, vector in self._others.items():
+                others[name] = round(float(1.0 - np.dot(unit, vector)), 4) \
+                    if unit is not None and unit.shape == vector.shape else None
         window = VoiceWindow(
             start=round(first * self.frame_seconds, 3), end=round(n * self.frame_seconds, 3),
-            distance=round(distance, 4), label=label_for(distance),
+            distance=round(distance, 4), label=label_for(distance), others=others,
         )
         with self._lock:
             self._windows.append(window)

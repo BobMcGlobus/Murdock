@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import wave
 from types import SimpleNamespace
 
 import numpy as np
@@ -106,6 +107,26 @@ def test_another_voice_is_heard_now_after_two_windows_of_it():
     track, _ = _track(("own", 62), ("other", 62))
     assert track.other_now
     assert track.summary()[OWN] == 4 and track.summary()[OTHER] == 2
+
+
+def test_other_references_are_measured_but_never_judge():
+    others = {"tv": np.asarray((0.0, 1.0, 0.0)), "silent": np.zeros(3), "foreign": np.ones(5)}
+    track = VoiceTrack.from_wake(_frames("own", 40), _embed, FRAME, others=others)
+    assert track.other_names == ["tv"]          # nothing to measure against, or not comparable
+    for _ in range(31):
+        track.push(_frames("other"), True)
+    [window] = track.windows
+    assert window.label == OTHER and window.distance == pytest.approx(1.0, abs=1e-4)
+    assert window.others == {"tv": pytest.approx(0.0, abs=1e-4)}
+
+
+def test_window_and_hop_can_be_chosen():
+    track = VoiceTrack.from_wake(_frames("own", 40), _embed, FRAME,
+                                 window_seconds=2.0, hop_seconds=1.0)
+    for _ in range(94):
+        track.push(_frames("own"), True)
+    # 2 s (62 frames) every 1 s (31 frames): at 62 and 93.
+    assert [(w.start, w.end) for w in track.windows] == [(0.0, 1.984), (0.992, 2.976)]
 
 
 def test_a_failing_model_is_counted_not_raised():
@@ -231,8 +252,31 @@ class _VoiceTools(_Tools):
         return _embed
 
 
+class _ProfileTools(_VoiceTools):
+    def voiceprints(self, satellite_id):
+        own = np.asarray((1.0, 0.0, 0.0), dtype=np.float32)
+        here = satellite_id == "assist_satellite.wohnzimmer"
+        return [{"name": "Jonas", "centroid": own, "satellite": own if here else None},
+                {"name": "Sarah", "centroid": np.asarray((0.0, 0.0, 1.0)), "satellite": None}]
+
+
 def _ms(kind: str, ms: int) -> list[bytes]:
     return [np.full(1600, LEVELS[kind], dtype="<i2").tobytes()] * (ms // 100)
+
+
+def _send_run(client, audio) -> list[dict]:
+    with client.websocket_connect("/run") as ws:
+        ws.send_text(json.dumps({
+            "type": "run-start", "satellite_id": "assist_satellite.wohnzimmer",
+            "silence_seconds": 0.7, "wake_word_phrase": "Okay Nabu",
+            "wake_word_audio_ms": 1500}))
+        for chunk in audio:
+            ws.send_bytes(chunk)
+        events = [json.loads(ws.receive_text())]
+        ws.send_text(json.dumps({"type": "audio-end"}))
+        while events[-1]["type"] != "stt-vad-end":
+            events.append(json.loads(ws.receive_text()))
+    return events
 
 
 @pytest.mark.parametrize("mode", [TRIM_ON, TRIM_OBSERVE])
@@ -286,6 +330,42 @@ def test_without_trimming_the_run_follows_nobody(tmp_path):
         _settle(client, proxy)
     [row] = proxy.records
     assert row["voice"] is None and row["endpoint"] == "silence"
+    assert row["trim_audio"] is False
+    assert not (tmp_path / "wake_runs" / "trim").exists()
+
+
+def test_an_observed_run_is_kept_whole_and_measured_again_against_every_reference(tmp_path):
+    proxy = _proxy(tmp_path, en=_App("accepted"), tools=_ProfileTools())
+    proxy.trimming_mode = lambda: TRIM_OBSERVE
+    proxy.prints.add(1, "Jonas", np.asarray((1.0, 0.0, 0.0)), source="enroll")
+    audio = _ms("own", 1500) + _ms("own", 1000) + _ms("other", 3000) + _ms("pause", 1500)
+    with TestClient(proxy.build_app()) as client:
+        _send_run(client, audio)
+        _settle(client, proxy)
+        [row] = proxy.records
+        result = client.portal.call(proxy.evaluate_trimming)
+        later = client.portal.call(lambda: proxy.evaluate_trimming(since="2999-01-01"))
+    assert row["trim_audio"] is True
+    stored = tmp_path / "wake_runs" / "trim" / row["clip"]
+    # The wake word, the command, and 0.3 s after where it ended.
+    with wave.open(str(stored), "rb") as w:
+        assert w.getnframes() == (row["vad_end_ms"] + 300) * 16
+    [run] = result["runs"]
+    assert run["references"] == ["wake", "wake_voiced", "prints:Jonas",
+                                 "profile:Jonas", "mic:Jonas", "profile:Sarah"]
+    assert run["endpoint_again"] == row["endpoint"] == "silence"
+    # The very windows, at the very distances, the run itself measured.
+    assert [w[:3] for w in run["windows"]] == [w[:3] for w in row["voice_windows"]]
+    first, last = run["windows"][0], run["windows"][-1]
+    assert first[2:] == pytest.approx([0.0, 0.0, 0.0, 0.0, 0.0, 1.0], abs=1e-4)
+    assert last[2:] == pytest.approx([1.0, 1.0, 1.0, 1.0, 1.0, 1.0], abs=1e-4)
+    assert later["runs"] == []
+
+
+def test_measuring_again_needs_a_speaker_model(tmp_path):
+    proxy = _proxy(tmp_path, en=_App("accepted"))
+    with pytest.raises(ValueError, match="speaker model"):
+        asyncio.run(proxy.evaluate_trimming())
 
 
 # --- the recognition log ---------------------------------------------------------------
