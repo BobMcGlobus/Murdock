@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
 from murdock.core.context import AppContext
+from murdock.core.trimming import HOP_SECONDS, WINDOW_SECONDS
 
 from .deps import get_context
 
@@ -66,8 +67,8 @@ class TrimEvaluateIn(BaseModel):
     since: Optional[str] = None
     until: Optional[str] = None
     limit: int = Field(default=10, ge=1, le=50)
-    window: float = Field(default=1.0, ge=0.5, le=3.0)
-    hop: float = Field(default=0.5, ge=0.25, le=2.0)
+    window: float = Field(default=WINDOW_SECONDS, ge=0.5, le=3.0)
+    hop: float = Field(default=HOP_SECONDS, ge=0.25, le=2.0)
 
 
 @router.get("/status")

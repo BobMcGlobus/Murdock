@@ -4,11 +4,15 @@ A television, or someone else in the room, talking before, between and
 after the user's words keeps a command open until its longest allowed
 length, and ends up in the transcript. Trimming follows who speaks:
 
+* Whoever said the wake word is recognised by it (the wake word
+  voiceprints); their speaker profile is what the command is held against.
+  Nobody recognised, nothing is followed.
 * The command is judged in windows of ``WINDOW_SECONDS``, one every
   ``HOP_SECONDS``, as it streams. A window that is mostly speech gets a
-  CAM++ embedding and its cosine distance to the wake word's.
-* Far from the wake word (``OTHER_DISTANCE`` and beyond) is another voice.
-  Close (``OWN_DISTANCE`` and nearer) is the speaker's own. Between the two
+  CAM++ embedding and its cosine distance to the profile: the nearer of the
+  person's centroid and their centroid for this microphone.
+* Far from it (``OTHER_DISTANCE`` and beyond) is another voice. Close
+  (``OWN_DISTANCE`` and nearer) is the speaker's own. Between the two
   nothing is decided, and the audio is kept: losing the user's words is
   worse than keeping a stranger's.
 * The command ends when the speaker stops, whatever the other voice goes
@@ -19,38 +23,36 @@ length, and ends up in the transcript. Trimming follows who speaks:
 The idea follows Kiosk Satellite Ground Control's "Trimming" as its
 documentation describes it; none of its code or models are used.
 
-The distances were measured on the user's own recordings (2026-12-03,
-1 s windows against a 1.2 s Satori clip): their speech from another
-session 0.59 median, 0.74 at the 95th percentile, 0.82 at the 99th;
-German television 0.93 median, 0.79 at the 5th percentile. Within one
-session the user's own distances run about 0.2 lower.
-
-Live on a Voice PE (2026-12-05) a television in the room measured 0.44 to
-0.81, mostly "own": these numbers do not hold there and are being measured
-again on stored runs (``WakeProxy.evaluate_trimming``).
+The numbers come from labelled runs on a Voice PE with a television in the
+room (2026-12-05, replayed with ``WakeProxy.evaluate_trimming``). Against
+the user's profile, in 1.5 s windows, none of their 48 windows was above
+0.50 and none of the television's 63 at or below 0.45; 60 of those were at
+0.55 or more. The end of the wake word, the reference before, told them
+apart in only three windows of four: one word is too little voice.
 """
 
 from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, field
-from typing import Callable, Mapping, Optional
+from typing import Callable, Mapping, Optional, Sequence, Union
 
 import numpy as np
 
 RATE = 16000
 BYTES_PER_SECOND = RATE * 2
 
-WINDOW_SECONDS = 1.0
+WINDOW_SECONDS = 1.5
 HOP_SECONDS = 0.5
 MIN_SPEECH_SHARE = 0.6
 """A window with less speech than this is not judged."""
 
-OTHER_DISTANCE = 0.80
-OWN_DISTANCE = 0.65
+OTHER_DISTANCE = 0.55
+OWN_DISTANCE = 0.45
 
 REFERENCE_SECONDS = 1.2
-"""How much audio before the command holds the wake word."""
+"""How much audio before the command holds the wake word (``from_wake``,
+for measuring only)."""
 
 MIN_CUT_SECONDS = 0.5
 """Less of another voice than this is not worth a second transcription."""
@@ -98,6 +100,9 @@ def label_for(distance: float) -> str:
     return UNSURE
 
 
+Voice = Union[np.ndarray, Sequence[np.ndarray]]
+
+
 class VoiceTrack:
     """Who speaks in a command, window by window, as it streams.
 
@@ -108,14 +113,19 @@ class VoiceTrack:
     """
 
     def __init__(
-        self, reference: np.ndarray, embed: Embed, frame_bytes: int, *,
+        self, voice: Voice, embed: Embed, frame_bytes: int, *,
         others: Optional[Mapping[str, np.ndarray]] = None,
         window_seconds: float = WINDOW_SECONDS, hop_seconds: float = HOP_SECONDS,
     ) -> None:
-        """``others``: more voices to measure each window against, by name
-        (another reading of the speaker, for calibration). Only
-        ``reference`` decides a window's label."""
-        self.reference = np.asarray(reference, dtype=np.float32)
+        """``voice``: the speaker, as one embedding or several (their
+        centroid, their centroid for this microphone); a window's distance
+        is to the nearest. ``others``: more voices to measure each window
+        against, by name, for calibration; they never decide a label."""
+        vectors = [voice] if isinstance(voice, np.ndarray) and voice.ndim == 1 else list(voice)
+        units = [u for u in (_unit(v) for v in vectors) if u is not None]
+        if not units or any(u.shape != units[0].shape for u in units):
+            raise ValueError("no usable voice to follow")
+        self.voice = units
         self._embed = embed
         self.frame_bytes = frame_bytes
         self.frame_seconds = frame_bytes / BYTES_PER_SECOND
@@ -124,7 +134,7 @@ class VoiceTrack:
         self._others: dict[str, np.ndarray] = {}
         for name, vector in (others or {}).items():
             unit = _unit(vector)
-            if unit is not None and unit.shape == self.reference.ravel().shape:
+            if unit is not None and unit.shape == units[0].shape:
                 self._others[name] = unit
         self._audio = bytearray()
         self._speech: list[bool] = []
@@ -142,10 +152,19 @@ class VoiceTrack:
         if len(clip) < int(0.5 * RATE) * 2:
             return None
         try:
-            reference = embed(clip)
+            return cls(embed(clip), embed, frame_bytes, **options)
         except Exception:
             return None
-        return cls(reference, embed, frame_bytes, **options)
+
+    @classmethod
+    def for_speaker(cls, voiceprints: Sequence[np.ndarray], embed: Embed, frame_bytes: int,
+                    **options) -> Optional["VoiceTrack"]:
+        """A track judged against a person's profile; None without a usable
+        one."""
+        try:
+            return cls([v for v in voiceprints if v is not None], embed, frame_bytes, **options)
+        except ValueError:
+            return None
 
     @property
     def other_names(self) -> list[str]:
@@ -171,13 +190,13 @@ class VoiceTrack:
         except Exception:
             self.errors += 1
             return None
-        distance = float(1.0 - np.dot(embedding, self.reference))
-        others = {}
-        if self._others:
-            unit = _unit(embedding)
-            for name, vector in self._others.items():
-                others[name] = round(float(1.0 - np.dot(unit, vector)), 4) \
-                    if unit is not None and unit.shape == vector.shape else None
+        unit = _unit(embedding)
+        if unit is None or unit.shape != self.voice[0].shape:
+            self.errors += 1
+            return None
+        distance = float(1.0 - max(float(np.dot(unit, v)) for v in self.voice))
+        others = {name: round(float(1.0 - np.dot(unit, vector)), 4)
+                  for name, vector in self._others.items()}
         window = VoiceWindow(
             start=round(first * self.frame_seconds, 3), end=round(n * self.frame_seconds, 3),
             distance=round(distance, 4), label=label_for(distance), others=others,
@@ -357,6 +376,7 @@ __all__ = [
     "OTHER", "OWN", "UNSURE",
     "OTHER_DISTANCE", "OWN_DISTANCE",
     "TRIM_MODES", "TRIM_OBSERVE", "TRIM_OFF", "TRIM_ON",
-    "TrimResult", "VoiceTrack", "VoiceWindow",
+    "HOP_SECONDS", "WINDOW_SECONDS",
+    "TrimResult", "Voice", "VoiceTrack", "VoiceWindow",
     "label_for", "other_frames", "trim",
 ]

@@ -39,8 +39,11 @@ FRAME = 1024                  # 32 ms, as Silero hears it
 FRAME_SECONDS = 0.032
 LEVELS = {"own": 1000, "other": 3000, "third": 5000, "pause": 0}
 # The speaker's own voice, the television's, and a voice in between
-# (distance 0.7: neither close enough nor far enough to decide).
-_VOICES = {1000: (1.0, 0.0, 0.0), 3000: (0.0, 1.0, 0.0), 5000: (0.3, 0.954, 0.0)}
+# (distance 0.5: neither close enough nor far enough to decide).
+_VOICES = {1000: (1.0, 0.0, 0.0), 3000: (0.0, 1.0, 0.0), 5000: (0.5, 0.866, 0.0)}
+OWN_VOICE = np.asarray((1.0, 0.0, 0.0), dtype=np.float32)
+# The tests of the track count in 1 s windows; the default is 1.5 s.
+ONE_SECOND = {"window_seconds": 1.0}
 
 
 def _embed(pcm: bytes) -> np.ndarray:
@@ -58,7 +61,7 @@ def _frames(kind: str, n: int = 1) -> bytes:
 
 def _track(*segments):
     """A track fed as the endpointer feeds it, and the audio it heard."""
-    track = VoiceTrack.from_wake(_frames("own", 40), _embed, FRAME)
+    track = VoiceTrack(OWN_VOICE, _embed, FRAME, **ONE_SECOND)
     pcm = bytearray()
     for kind, n in segments:
         for _ in range(n):
@@ -77,9 +80,9 @@ def _count(pcm: bytes, kind: str) -> int:
 
 
 def test_distances_are_labelled_with_a_band_left_undecided():
-    assert label_for(0.40) == OWN and label_for(0.65) == OWN
-    assert label_for(0.70) == UNSURE
-    assert label_for(0.80) == OTHER and label_for(0.95) == OTHER
+    assert label_for(0.30) == OWN and label_for(0.45) == OWN
+    assert label_for(0.50) == UNSURE
+    assert label_for(0.55) == OTHER and label_for(0.95) == OTHER
 
 
 def test_a_wake_word_too_short_or_unembeddable_gives_no_track():
@@ -89,6 +92,25 @@ def test_a_wake_word_too_short_or_unembeddable_gives_no_track():
         raise ValueError("too short")
 
     assert VoiceTrack.from_wake(_frames("own", 40), broken, FRAME) is None
+
+
+def test_a_profile_is_followed_by_the_nearer_of_its_voiceprints():
+    mic = np.asarray((0.0, 1.0, 0.0))
+    track = VoiceTrack.for_speaker([OWN_VOICE, mic], _embed, FRAME, **ONE_SECOND)
+    for _ in range(31):
+        track.push(_frames("other"), True)
+    # The television sounds exactly like this microphone's centroid.
+    assert track.windows[0].distance == pytest.approx(0.0, abs=1e-4)
+    assert VoiceTrack.for_speaker([], _embed, FRAME) is None
+    assert VoiceTrack.for_speaker([np.zeros(3)], _embed, FRAME) is None
+
+
+def test_by_default_windows_are_one_and_a_half_seconds_every_half_second():
+    track = VoiceTrack(OWN_VOICE, _embed, FRAME)
+    for _ in range(80):
+        track.push(_frames("own"), True)
+    # 1.5 s (47 frames) every 0.5 s (16 frames): at 47, 63, 79.
+    assert [w.end for w in track.windows] == [1.504, 2.016, 2.528]
 
 
 def test_a_window_is_judged_every_half_second_when_mostly_speech():
@@ -111,7 +133,7 @@ def test_another_voice_is_heard_now_after_two_windows_of_it():
 
 def test_other_references_are_measured_but_never_judge():
     others = {"tv": np.asarray((0.0, 1.0, 0.0)), "silent": np.zeros(3), "foreign": np.ones(5)}
-    track = VoiceTrack.from_wake(_frames("own", 40), _embed, FRAME, others=others)
+    track = VoiceTrack.from_wake(_frames("own", 40), _embed, FRAME, others=others, **ONE_SECOND)
     assert track.other_names == ["tv"]          # nothing to measure against, or not comparable
     for _ in range(31):
         track.push(_frames("other"), True)
@@ -138,7 +160,7 @@ def test_a_failing_model_is_counted_not_raised():
             raise RuntimeError("onnx")
         return _embed(pcm)
 
-    track = VoiceTrack.from_wake(_frames("own", 40), flaky, FRAME)
+    track = VoiceTrack.from_wake(_frames("own", 40), flaky, FRAME, **ONE_SECOND)
     for _ in range(47):
         assert track.push(_frames("own"), True) is None
     assert track.errors == 2 and track.windows == []
@@ -195,7 +217,7 @@ def test_audio_that_starts_later_or_earlier_than_the_track_is_cut_in_the_same_pl
 
 
 def test_an_empty_track_cuts_nothing():
-    track = VoiceTrack.from_wake(_frames("own", 40), _embed, FRAME)
+    track = VoiceTrack(OWN_VOICE, _embed, FRAME)
     result = trim(b"\x01\x00" * 16000, track)
     assert not result.applied and result.reason == "no track"
 
@@ -208,7 +230,7 @@ def _loudness(chunk: bytes) -> float:
 
 
 def _endpoint(*segments, end_on_other_voice: bool) -> Endpointer:
-    track = VoiceTrack.from_wake(_frames("own", 40), _embed, FRAME)
+    track = VoiceTrack(OWN_VOICE, _embed, FRAME, **ONE_SECOND)
     endpointer = Endpointer(_loudness, FRAME, EndOfSpeech(), voice=track,
                             end_on_other_voice=end_on_other_voice)
     endpointer.process(b"".join(_frames(kind, n) for kind, n in segments))
@@ -254,10 +276,22 @@ class _VoiceTools(_Tools):
 
 class _ProfileTools(_VoiceTools):
     def voiceprints(self, satellite_id):
-        own = np.asarray((1.0, 0.0, 0.0), dtype=np.float32)
         here = satellite_id == "assist_satellite.wohnzimmer"
-        return [{"name": "Jonas", "centroid": own, "satellite": own if here else None},
-                {"name": "Sarah", "centroid": np.asarray((0.0, 0.0, 1.0)), "satellite": None}]
+        return [{"id": 1, "name": "Jonas", "centroid": OWN_VOICE,
+                 "satellite": OWN_VOICE if here else None},
+                {"id": 2, "name": "Sarah", "centroid": np.asarray((0.0, 0.0, 1.0)),
+                 "satellite": None}]
+
+
+def _jonas_proxy(tmp_path, mode, *, wake_vec=(1.0, 0.0, 0.0)):
+    """A proxy whose wake words sound like Jonas (his voiceprint at the
+    speaker's own voice), trimming in ``mode``."""
+    tools = _ProfileTools(wake_vec=wake_vec)
+    proxy = _proxy(tmp_path, en=_App("accepted"), tools=tools)
+    proxy.trimming_mode = lambda: mode
+    for _ in range(5):
+        proxy.prints.add(1, "Jonas", OWN_VOICE, source="enroll")
+    return proxy
 
 
 def _ms(kind: str, ms: int) -> list[bytes]:
@@ -281,25 +315,14 @@ def _send_run(client, audio) -> list[dict]:
 
 @pytest.mark.parametrize("mode", [TRIM_ON, TRIM_OBSERVE])
 def test_a_wake_run_follows_the_speaker_through_the_command(tmp_path, mode):
-    proxy = _proxy(tmp_path, en=_App("accepted"), tools=_VoiceTools())
-    proxy.trimming_mode = lambda: mode
+    proxy = _jonas_proxy(tmp_path, mode)
     audio = _ms("own", 1500) + _ms("own", 1000) + _ms("other", 6000) + _ms("pause", 1500)
     with TestClient(proxy.build_app()) as client:
-        events = []
-        with client.websocket_connect("/run") as ws:
-            ws.send_text(json.dumps({
-                "type": "run-start", "satellite_id": "assist_satellite.wohnzimmer",
-                "silence_seconds": 0.7, "wake_word_phrase": "Okay Nabu",
-                "wake_word_audio_ms": 1500}))
-            for chunk in audio:
-                ws.send_bytes(chunk)
-            events.append(json.loads(ws.receive_text()))
-            ws.send_text(json.dumps({"type": "audio-end"}))
-            while events[-1]["type"] != "stt-vad-end":
-                events.append(json.loads(ws.receive_text()))
+        events = _send_run(client, audio)
         _settle(client, proxy)
     assert _types(events) == ["wake-word-end", "stt-vad-start", "stt-vad-end"]
     [row] = proxy.records
+    assert row["trim_speaker"] == "Jonas" and row["trim_note"] is None
     assert row["voice"][OWN] >= 1 and row["voice"][OTHER] >= 2
     assert row["voice_windows"][0][3] == OWN
     if mode == TRIM_ON:
@@ -334,10 +357,45 @@ def test_without_trimming_the_run_follows_nobody(tmp_path):
     assert not (tmp_path / "wake_runs" / "trim").exists()
 
 
+@pytest.mark.parametrize("wake_vec, note", [
+    ((0.0, 0.0, 1.0), "wake word like nobody (nearest Jonas, 1.00)"),
+    ((0.8, 0.0, 0.6), None),                    # 0.2 from Jonas: him
+])
+def test_the_wake_word_decides_whose_command_is_followed(tmp_path, wake_vec, note):
+    proxy = _jonas_proxy(tmp_path, TRIM_ON, wake_vec=wake_vec)
+    audio = _ms("own", 1500) + _ms("own", 1000) + _ms("other", 6000) + _ms("pause", 1500)
+    with TestClient(proxy.build_app()) as client:
+        events = _send_run(client, audio)
+        _settle(client, proxy)
+    [row] = proxy.records
+    assert row["trim_note"] == note and row["trim_audio"] is True
+    if note:
+        # Nobody followed: the command ends as it always did.
+        assert row["trim_speaker"] is None and row["voice"] is None
+        assert row["endpoint"] == "silence" and events[-1]["timestamp"] > 8500
+    else:
+        assert row["trim_speaker"] == "Jonas" and row["endpoint"] == "other_voice"
+
+
+def test_whose_command_is_followed_is_picked_from_the_voiceprints_and_profiles():
+    from wyoming_murdock.wake_proxy import SpeakerView, pick_trim_speaker
+
+    profiles = _ProfileTools().voiceprints("assist_satellite.wohnzimmer")
+    jonas = SpeakerView(nearest="Jonas", nearest_id=1, distance=0.5, margin=None)
+    name, voice, why = pick_trim_speaker(jonas, profiles, 0.05)
+    assert name == "Jonas" and len(voice) == 2 and why is None     # centroid and this mic's
+    assert pick_trim_speaker(SpeakerView(nearest="Jonas", nearest_id=1, distance=0.5,
+                                         margin=0.01), profiles, 0.05)[2] \
+        == "wake word between Jonas and someone else"
+    assert pick_trim_speaker(SpeakerView(nearest="Ben", nearest_id=9, distance=0.3),
+                             profiles, 0.05)[2] == "Ben has no speaker profile"
+    assert pick_trim_speaker(SpeakerView(error="no wake voiceprints yet"), profiles, 0.05)[2] \
+        == "no wake voiceprints yet"
+    assert pick_trim_speaker(None, profiles, 0.05)[2] == "wake word not recognised in time"
+
+
 def test_an_observed_run_is_kept_whole_and_measured_again_against_every_reference(tmp_path):
-    proxy = _proxy(tmp_path, en=_App("accepted"), tools=_ProfileTools())
-    proxy.trimming_mode = lambda: TRIM_OBSERVE
-    proxy.prints.add(1, "Jonas", np.asarray((1.0, 0.0, 0.0)), source="enroll")
+    proxy = _jonas_proxy(tmp_path, TRIM_OBSERVE)
     audio = _ms("own", 1500) + _ms("own", 1000) + _ms("other", 3000) + _ms("pause", 1500)
     with TestClient(proxy.build_app()) as client:
         _send_run(client, audio)
@@ -351,15 +409,32 @@ def test_an_observed_run_is_kept_whole_and_measured_again_against_every_referenc
     with wave.open(str(stored), "rb") as w:
         assert w.getnframes() == (row["vad_end_ms"] + 300) * 16
     [run] = result["runs"]
-    assert run["references"] == ["wake", "wake_voiced", "prints:Jonas",
+    assert run["speaker"] == "Jonas" and run["speaker_note"] is None
+    assert run["references"] == ["speaker:Jonas", "wake", "wake_voiced", "prints:Jonas",
                                  "profile:Jonas", "mic:Jonas", "profile:Sarah"]
     assert run["endpoint_again"] == row["endpoint"] == "silence"
     # The very windows, at the very distances, the run itself measured.
     assert [w[:3] for w in run["windows"]] == [w[:3] for w in row["voice_windows"]]
     first, last = run["windows"][0], run["windows"][-1]
-    assert first[2:] == pytest.approx([0.0, 0.0, 0.0, 0.0, 0.0, 1.0], abs=1e-4)
-    assert last[2:] == pytest.approx([1.0, 1.0, 1.0, 1.0, 1.0, 1.0], abs=1e-4)
+    # The first 1.5 s: one second of Jonas, half a second of television.
+    assert first[2] < 0.45
+    assert first[2:8] == pytest.approx([first[2]] * 6, abs=1e-4)     # all of them Jonas
+    assert first[8] == pytest.approx(1.0, abs=1e-4)                 # Sarah
+    assert last[2:] == pytest.approx([1.0] * 7, abs=1e-4)
     assert later["runs"] == []
+
+
+def test_a_run_whose_speaker_is_unknown_is_measured_against_the_wake_word(tmp_path):
+    proxy = _jonas_proxy(tmp_path, TRIM_OBSERVE, wake_vec=(0.0, 0.0, 1.0))
+    audio = _ms("own", 1500) + _ms("own", 2000) + _ms("pause", 1500)
+    with TestClient(proxy.build_app()) as client:
+        _send_run(client, audio)
+        _settle(client, proxy)
+        result = client.portal.call(proxy.evaluate_trimming)
+    [run] = result["runs"]
+    assert run["speaker"] is None and run["references"][0] == "wake"
+    assert run["speaker_note"].startswith("wake word like nobody")
+    assert run["windows"]
 
 
 def test_measuring_again_needs_a_speaker_model(tmp_path):

@@ -57,12 +57,15 @@ send no wake word audio for it.
 A television talking before, between or after a command used to keep the
 command open until its longest allowed length, and its words ended up in
 the transcript. Where Murdock is the Voice Support app, a run now follows
-who speaks through the command. Every half second it compares the last
-second, if that second is mostly speech, with the wake word's voice
-(CAM++, the model speaker recognition already loads). Close to the wake
-word is the speaker; far from it is another voice; in between nothing is
-decided and the audio is kept. The thresholds come from the user's own
-recordings: their voice 0.59 median, television 0.93 median.
+the person who said the wake word through the command. Murdock recognises
+them by the wake word: their wake word voiceprint has to be within 0.65.
+Every half second it compares the last 1.5 s, if mostly speech, with that
+person's speaker profile: the nearer of their centroid and their centroid
+for this microphone (CAM++, the model speaker recognition already loads).
+Up to 0.45 is the speaker; 0.55 and beyond is another voice; in between
+nothing is decided and the audio is kept. When the wake word sounds like
+nobody with a voiceprint and a profile, nobody is followed and nothing is
+cut. The run list says whom a run followed, or why it followed nobody.
 
 Settings → Trimming, for the wake word proxy only:
 
@@ -86,18 +89,23 @@ second of speech, about 13 ms each on a desktop CPU. The idea follows
 Kiosk Satellite Ground Control's "Trimming"; none of its code or models
 are used.
 
-The first live test missed. A television in the room came out at 0.44 to
-0.81 from the wake word, mostly as "own", so nothing was cut. The
-thresholds above came from recordings that never went through a Voice PE.
-Two things help to calibrate again on real runs:
+The numbers come from labelled runs on a Voice PE with a television in
+the room: the user alone, the television alone, and both. Against the
+user's profile none of their 48 windows of 1.5 s was above 0.50, and none
+of the television's 63 at or below 0.45; 60 of those were at 0.55 or more.
+The first build compared with the last 1.2 s of the wake word instead,
+and in 1 s windows. That told them apart in only three windows of four,
+and a television came out mostly as "own": one word is too little voice.
+
+Two things help to calibrate on real runs:
 
 - While trimming is on or observed, each whole run is kept: the wake word,
   the command, and 0.3 s after where it ended. These go to
   `wake_runs/trim` in the add-on's data, the newest 100.
 - `POST /api/wake/trim-evaluate` follows stored runs through their
-  commands again, exactly as the run did, and measures every window
-  against more readings of the speaker: all of the wake word's speech,
-  and each enrolled person's wake word voiceprint, profile and
+  commands again, exactly as trimming does now, and measures every window
+  against more readings of the speaker: the end of the wake word, all of
+  its speech, and each enrolled person's wake word voiceprint, profile and
   same-microphone profile. Its body takes `since`, `until` (ISO, as in
   the run list), `limit`, and `window` and `hop` in seconds. It changes
   nothing.
