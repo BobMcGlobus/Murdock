@@ -1,14 +1,14 @@
 # Changelog
 
-## 0.15.0 (beta)
+## 0.15.0
 
 ### A wake word check of its own (experimental)
 
 Home Assistant 2026.12's Labs feature "Next-generation voice" sends every
 voice run to a Voice Support app, with the audio of the wake word itself.
-Murdock can now be that app, with no other one running: turn on
-`wake_proxy` (on by default in the beta) and point Home Assistant's Voice
-support integration at Murdock on port 10900.
+Murdock can now be that app, with no other one running: turn on the
+add-on option `wake_proxy` (off by default) and point Home Assistant's
+Voice support integration at Murdock on port 10900.
 
 Per wake word Murdock runs a cascade of stages: models uploaded in the
 Web UI (Experimental → Wake word check), the Voice Support apps where they
@@ -69,7 +69,7 @@ cut. The run list says whom a run followed, or why it followed nobody.
 
 Settings → Trimming, for the wake word proxy only:
 
-- **Observe** (the default in the beta) changes nothing. The log notes
+- **Observe** (the default) changes nothing. The log notes
   how much of another voice and of pauses would have come out, and where
   the speaker stopped. The recognition log keeps the trimmed recording
   and the main service's transcript of it, next to the real answer.

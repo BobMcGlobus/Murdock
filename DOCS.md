@@ -51,6 +51,8 @@ are instant.
 | `upstream_uri` | Wyoming URI of the STT server Murdock forwards audio to. `host:port` is auto-prefixed with `tcp://`. | `tcp://core-whisper:10300` |
 | `log_level` | `debug` / `info` / `warning` / `error`. | `info` |
 | `advertised_languages` | Comma-separated language codes for the Wyoming Info event (e.g. `de,en`). Empty = auto-detect from upstream. | `de,en` |
+| `wake_proxy` | Experimental: Murdock is Home Assistant's Voice Support app on port 10900 (see below). | `false` |
+| `wake_proxy_upstream`, `wake_proxy_upstream_de` | Optional Voice Support apps Murdock asks as extra wake word stages, e.g. `http://core-voice-support:10900`. Empty = none. | empty |
 
 **Everything else** — verify threshold, speaker enrollment, HA entity
 mapping, auto-enroll, per-satellite thresholds, sample quality weights,
@@ -85,6 +87,26 @@ automation:
         data:
           message: "Good morning, {{ states('input_text.current_speaker') }}"
 ```
+
+## Voice Support app (experimental)
+
+Home Assistant 2026.12 with the Labs feature "Next-generation voice"
+sends every voice run to a Voice Support app, with the wake word audio.
+With `wake_proxy` on, Murdock is that app:
+
+- it checks the wake word with a cascade you set up in the Web UI
+  (Experimental → Wake word check), with uploaded openWakeWord or
+  vsWakeWord models;
+- it finds where the command ends (Silero);
+- it uses the wake word audio for speaker recognition, and can follow the
+  speaker through the command and cut out another voice such as a
+  television (Settings → Trimming).
+
+To use it, turn on `wake_proxy`, restart the add-on, and point Home
+Assistant's Voice support integration at this add-on's hostname on port
+10900 instead of the official app. Home Assistant reads the wake word
+list every 5 minutes; reload the Voice support entry to apply a change
+sooner.
 
 ## Ingress
 
