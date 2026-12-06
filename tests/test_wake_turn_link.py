@@ -90,3 +90,15 @@ def test_without_the_voice_support_side_nothing_changes(tmp_path):
     handler = _stream(_ctx(tmp_path, active="assist_satellite.kueche", area="Küche"))
     assert handler._satellite_id == "assist_satellite.kueche"
     assert handler._satellite_area == "Küche"
+
+
+def test_the_trim_offset_follows_where_speech_to_text_audio_starts():
+    from dataclasses import replace
+
+    # Found by its first bytes: exactly there.
+    assert replace(_TURN, stt_start_ms=1600).voice_offset_seconds == 0.1
+    # Linked by time: Home Assistant streams the command from the boundary
+    # it was told, which a Voice Support app may have moved.
+    assert replace(_TURN, link="time").voice_offset_seconds == 0.04
+    assert replace(_TURN, link="time", boundary_ms=None).voice_offset_seconds == 0.0
+    assert replace(_TURN, wake_word_audio_ms=None).voice_offset_seconds == 0.0

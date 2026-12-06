@@ -1654,9 +1654,12 @@ class MurdockHandler(AsyncEventHandler):
         """
         try:
             area = self.context.mqtt.get_active_satellite_area()
+        except Exception:
+            area = None
+        try:
             active = self.context.mqtt.get_active_satellite()
         except Exception:
-            area = active = None
+            active = None
         turn = self._wake_turn
         if not self._satellite_id and turn is not None and turn.satellite_id:
             self._satellite_id = turn.satellite_id

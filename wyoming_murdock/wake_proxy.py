@@ -115,6 +115,9 @@ _MAX_RUN_MS = 30_000
 _CLIP_TAIL_MS = 1500
 #: Clips older than the newest this many are deleted.
 _KEEP_RUNS = 300
+#: Rows of the run log (runs.jsonl) kept: about two months of everyday use,
+#: and a bound on what reading it costs.
+_KEEP_HISTORY = 5000
 #: Whole runs (wake word and command) kept while trimming is on or observed,
 #: to measure it again on: the newest this many, in ``wake_runs/trim``.
 _KEEP_TRIM_RUNS = 100
@@ -424,10 +427,16 @@ class WakeTurn:
     @property
     def voice_offset_seconds(self) -> float:
         """Where the speech-to-text audio starts, in seconds from the start
-        of the command as the run judged it: 0 when not known."""
-        if self.stt_start_ms is None or not self.wake_word_audio_ms:
+        of the command as the run judged it (the end of the wake word audio).
+        Found by its first bytes where it could be; otherwise where Home
+        Assistant was told the wake word ended, since it streams the command
+        to speech-to-text from there; 0 when neither is known."""
+        if not self.wake_word_audio_ms:
             return 0.0
-        return (self.stt_start_ms - self.wake_word_audio_ms) / 1000.0
+        start = self.stt_start_ms if self.stt_start_ms is not None else self.boundary_ms
+        if start is None:
+            return 0.0
+        return (start - self.wake_word_audio_ms) / 1000.0
 
 
 @dataclass
@@ -841,6 +850,9 @@ class WakeProxy:
         self.models = models if models is not None else ModelStore(
             Path(data_dir) / "wake_models" if data_dir else None)
         self.records: list[dict] = []          # newest last, since start
+        #: runs.jsonl as last read, and the file's (mtime, size) then.
+        self._history_rows: list[dict] = []
+        self._history_key: Optional[tuple[int, int]] = None
         self._background: set[asyncio.Task] = set()
         self._active = 0
         #: Wake word ids each verifier says it can verify, and what they say.
@@ -1664,8 +1676,10 @@ class WakeProxy:
             record.label = self._window_label()
             if self.prints.window_speaker() is not None and record.label is None:
                 record.label = LABEL_WAKE   # an enrolment is meant wake words
-        clip_name = self._store_clip(record)
-        trim_audio = self._store_trim_audio(record, clip_name)
+        # Off the loop: writing the files and pruning the old ones is disk
+        # work, and another run may be streaming meanwhile.
+        clip_name = await asyncio.to_thread(self._store_clip, record)
+        trim_audio = await asyncio.to_thread(self._store_trim_audio, record, clip_name)
 
         if record.has_wake_word and self.tools is not None:
             if run is not None and run.wake_task is not None:
@@ -1832,28 +1846,54 @@ class WakeProxy:
         if path is None:
             return
         try:
+            cached = self._history_key is not None and self._history_key == _file_key(path)
             path.parent.mkdir(parents=True, exist_ok=True)
             with open(path, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            if cached:
+                # Read already: the new row goes onto what was read.
+                self._history_rows.append(_upgrade_row(dict(row)))
+                self._history_key = _file_key(path)
+            if len(self._history_rows) > _KEEP_HISTORY or self._history_key is None:
+                self._prune_history()
         except OSError as exc:
             _LOGGER.debug("Could not append wake run: %s", exc)
 
+    def _prune_history(self) -> None:
+        """Only the newest ``_KEEP_HISTORY`` rows stay in the file."""
+        rows = self.history()
+        if len(rows) <= _KEEP_HISTORY:
+            return
+        self._write_history(rows[-_KEEP_HISTORY:])
+
+    def _write_history(self, rows: list[dict]) -> None:
+        path = self._jsonl
+        if path is None:
+            return
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+                       encoding="utf-8")
+        tmp.replace(path)
+        self._history_rows = [dict(r) for r in rows]
+        self._history_key = _file_key(path)
+
     def history(self) -> list[dict]:
-        """Every recorded run, oldest first (memory holds only since start)."""
+        """Every recorded run, oldest first (memory holds only since start).
+
+        The file is read again only when it changed; callers get copies."""
         path = self._jsonl
         if path is None or not path.exists():
             return list(self.records)
-        rows = []
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            # Rows from before the second verifier had one verdict: the app's.
-            if "en" not in row and "verdict" in row:
-                row["en"], row["en_reason"] = row.get("verdict"), row.get("reason")
-            rows.append(row)
-        return rows
+        key = _file_key(path)
+        if key != self._history_key:
+            rows = []
+            for line in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    rows.append(_upgrade_row(json.loads(line)))
+                except ValueError:
+                    continue
+            self._history_rows, self._history_key = rows, key
+        return [dict(r) for r in self._history_rows]
 
     def _relabel(self, label: Optional[str], match: Callable[[dict], bool]) -> list[dict]:
         """Set the label of every recorded wake word run `match` picks, on
@@ -1865,13 +1905,9 @@ class WakeProxy:
             if label == LABEL_FALSE:
                 # A voiceprint must not keep what a false alarm taught it.
                 self.prints.remove_clip(row.get("clip"))
-        path = self._jsonl
-        if path is not None and changed:
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
-                           encoding="utf-8")
-            tmp.replace(path)
-        keys = {(r.get("at"), r.get("clip")) for r in changed}
+        if changed:
+            self._write_history(rows)
+        keys ={(r.get("at"), r.get("clip")) for r in changed}
         for row in self.records:
             if (row.get("at"), row.get("clip")) in keys:
                 row["label"] = label
@@ -2279,6 +2315,21 @@ class WakeProxy:
             "comparison": self.comparison(),
             "recent": self.records[-recent:] if recent else [],
         }
+
+
+def _file_key(path: Path) -> Optional[tuple[int, int]]:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
+
+
+def _upgrade_row(row: dict) -> dict:
+    # Rows from before the second verifier had one verdict: the app's.
+    if "en" not in row and "verdict" in row:
+        row["en"], row["en_reason"] = row.get("verdict"), row.get("reason")
+    return row
 
 
 def _task_result(task: asyncio.Task, stage: dict) -> StageResult:

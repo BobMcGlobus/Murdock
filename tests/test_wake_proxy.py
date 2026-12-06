@@ -1064,3 +1064,21 @@ def test_the_api_is_absent_without_the_proxy():
     app.include_router(wake_router)
     with TestClient(app) as client:
         assert client.get("/api/wake/status").status_code == 404
+
+
+def test_the_run_log_is_read_again_only_when_it_changed_and_stays_bounded(tmp_path, monkeypatch):
+    import wyoming_murdock.wake_proxy as wp
+
+    monkeypatch.setattr(wp, "_KEEP_HISTORY", 5)
+    proxy = wp.WakeProxy(data_dir=tmp_path)
+    for i in range(8):
+        proxy._append_jsonl({"at": f"2026-12-06T10:00:0{i}", "wake_word": "satori",
+                             "verdict": "accepted"})
+    rows = proxy.history()
+    assert [r["at"][-1] for r in rows] == ["3", "4", "5", "6", "7"]
+    # Old rows get the first verifier's verdict filled in, as before.
+    assert rows[0]["en"] == "accepted"
+    # Callers get copies: changing one does not change the next reading.
+    rows[0]["label"] = "false"
+    assert proxy.history()[0].get("label") is None
+    assert len((tmp_path / "wake_runs" / "runs.jsonl").read_text().splitlines()) <= 6

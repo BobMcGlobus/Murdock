@@ -280,11 +280,26 @@ def endpointer_for(
     None) it follows who speaks; without one it does not."""
     detector, chunk_bytes = make_detector()
     voice = track(chunk_bytes) if track is not None else None
+    # Wake word audio that is no recording (a satellite sending its buffer
+    # as zeros) says nothing about the level: it would raise every command
+    # to the most gain there is, and warm Silero on nothing.
+    if not _recorded(wake):
+        wake = b""
+    gains = [vad_gain(pcm) for pcm in (wake, command_head) if pcm]
     return Endpointer(
         detector, chunk_bytes, for_silence_seconds(silence_seconds),
-        gain=max(vad_gain(wake), vad_gain(command_head)), warm=wake,
+        gain=max(gains, default=1.0), warm=wake,
         voice=voice, end_on_other_voice=end_on_other_voice,
     )
+
+
+#: Below this peak, audio is not a recording of anything.
+SILENT_PEAK = 64
+
+
+def _recorded(pcm: bytes) -> bool:
+    samples = np.frombuffer(pcm[: len(pcm) - len(pcm) % 2], dtype="<i2")
+    return bool(len(samples)) and int(np.max(np.abs(samples.astype(np.int32)))) >= SILENT_PEAK
 
 
 __all__ = [

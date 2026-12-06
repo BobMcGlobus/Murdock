@@ -119,7 +119,16 @@ def test_the_detector_hears_the_command_at_the_wake_words_level():
     assert np.sqrt(np.mean((heard / 32768) ** 2)) == pytest.approx(10 ** (-30 / 20), rel=0.05)
 
 
-_MODEL = Path(__file__).resolve().parent.parent / "models" / "silero_vad.onnx"
+def test_wake_word_audio_of_zeros_neither_sets_the_gain_nor_warms():
+    script = _Script([])
+    endpointer = endpointer_for(lambda: (script, _CHUNK), 0.7, b"\x00\x00" * 19200,
+                                _tone(0.5, -10))
+    # A satellite sending its buffer as zeros: the command's own level decides.
+    assert endpointer.gain == 1.0
+    assert script.heard == []
+
+
+_MODEL =Path(__file__).resolve().parent.parent / "models" / "silero_vad.onnx"
 
 
 @pytest.mark.skipif(not _MODEL.exists(), reason="Silero VAD model not downloaded")
