@@ -283,6 +283,21 @@ class HomeAssistantClient:
             _LOGGER.debug("Could not read TV state: %s", exc)
             return False
 
+    async def call_service(self, domain: str, service: str, data: dict,
+                           timeout: float = 30.0) -> None:
+        """Call a Home Assistant service and wait for it; raises when Home
+        Assistant is not configured or refuses. ``timeout``: some services
+        (``assist_satellite.start_conversation``) last as long as what they
+        say."""
+        if not self.configured:
+            raise RuntimeError("Home Assistant is not configured")
+        client = self._get_client()
+        response = await client.post(f"/api/services/{domain}/{service}", json=data,
+                                     timeout=timeout)
+        if response.status_code >= 400:
+            raise RuntimeError(f"{domain}.{service} failed ({response.status_code}): "
+                               f"{response.text[:200]}")
+
     def publish_async(self, coro) -> None:
         """Schedule a fire-and-forget coroutine on the running loop."""
         try:

@@ -28,8 +28,17 @@ Which runs are checked:
   it — goes through the cascade;
 * a listed wake word without usable wake word audio is accepted at once
   (Home Assistant is waiting for an answer);
+* a wake word configured to be collected ("collect") is listed even when
+  nothing can check it: accepted unchecked, its audio kept. One unlisted
+  wake word on a satellite is enough for it to send no wake word audio
+  for any of its words, so a second word being trained (Arcadia beside
+  Satori) must be listed for the first to be checked at all;
 * everything else — a button press, a wake word nobody checks — is only
   endpointed.
+
+A **training** (``wake_training``) makes a satellite's runs for a while
+recordings on purpose: wake words, near misses or background, labelled,
+kept whole, and never transcribed.
 
 A wake word without a cascade of its own gets one made up from the
 reachable verifiers that know it: the ``authority`` (setting ``en``|``de``)
@@ -102,6 +111,20 @@ from .wake_cascade import (
     decide_early,
     normalize_wake_word,
     stage_id,
+)
+from .wake_training import (
+    KINDS as TRAINING_KINDS,
+    MAX_COUNT as TRAINING_MAX_COUNT,
+    ROLE_DETECTED,
+    ROLE_OPEN,
+    STATE_ERROR as TRAINING_ERROR,
+    STATE_LISTENING as TRAINING_LISTENING,
+    STATE_STARTING as TRAINING_STARTING,
+    TRAINING_END,
+    TrainingStore,
+    default_seconds,
+    label_for,
+    prompt_for,
 )
 
 _LOGGER = logging.getLogger("murdock.wake_proxy")
@@ -178,8 +201,10 @@ TARGETS = (TARGET_LATEST, TARGET_FINISHED, TARGET_REJECTED)
 #: How far back "the last one" may reach.
 _LABEL_MAX_AGE_SECONDS = 600
 #: What a run was: checked by its cascade, accepted unchecked (listed, but
-#: no usable wake word audio), or only endpointed.
+#: no usable wake word audio), collected (listed to be kept, not checked),
+#: or only endpointed.
 MODE_CASCADE, MODE_UNVERIFIED, MODE_NONE = "cascade", "unverified", "none"
+MODE_COLLECT = "collect"
 
 DEFAULT_SETTINGS = {
     # Which verifier decides for a wake word without a cascade of its own.
@@ -314,6 +339,12 @@ class RunRecord:
     trim_mode: Optional[str] = None
     trim_speaker: Optional[str] = None
     trim_note: Optional[str] = None
+    #: The training session this run belongs to, and how: the run its
+    #: prompt opened, or a wake word detected meanwhile (``wake_training``).
+    training: Optional[str] = None
+    training_role: Optional[str] = None
+    #: Where the endpointer heard speech, ``[start, end]`` in ms of the run.
+    segments: list[list[int]] = field(default_factory=list)
 
     def on_ha_text(self, text: str) -> Optional[dict]:
         try:
@@ -423,6 +454,12 @@ class WakeTurn:
     def voice(self) -> Optional[VoiceTrack]:
         """Who spoke in the command, as the run's endpointer followed it."""
         return self.run.voice if self.run is not None else None
+
+    @property
+    def training(self) -> Optional[str]:
+        """The training session the run belongs to: then nothing is
+        transcribed."""
+        return self.run.training if self.run is not None else None
 
     @property
     def voice_offset_seconds(self) -> float:
@@ -826,13 +863,17 @@ class WakeProxy:
         models: Optional[ModelStore] = None,
         detector_factory: Optional[Callable[[], tuple[Detector, int]]] = None,
         trimming: Optional[Callable[[], str]] = None,
+        start_conversation: Optional[Callable[[str, str], Awaitable[None]]] = None,
     ) -> None:
         """``upstream_url`` / ``secondary_url``: the Voice Support apps to
         ask as verifiers, English and German — both optional.
         ``detector_factory``: a fresh speech detector per run, and the chunk
         size it takes; without one, Home Assistant endpoints itself.
         ``trimming``: the trimming mode ("off", "observe", "on"), asked at
-        every run."""
+        every run. ``start_conversation(satellite_id, message)``: has Home
+        Assistant say the message on a satellite and listen, for trainings;
+        without it there are none."""
+        self._start_conversation = start_conversation
         self.trimming_mode: Callable[[], str] = trimming or (lambda: TRIM_OFF)
         #: The verifiers configured, by source. Configured is not reachable.
         self.urls: dict[str, str] = {}
@@ -847,6 +888,7 @@ class WakeProxy:
         self._fetch_info = fetch_info or self._fetch_info_http
         self.prints = WakePrints(self.runs_dir / "prints.json" if self.runs_dir else None)
         self.cascade = CascadeConfig(self.runs_dir / "cascade.json" if self.runs_dir else None)
+        self.training = TrainingStore(self.runs_dir / "training" if self.runs_dir else None)
         self.models = models if models is not None else ModelStore(
             Path(data_dir) / "wake_models" if data_dir else None)
         self.records: list[dict] = []          # newest last, since start
@@ -1047,6 +1089,17 @@ class WakeProxy:
         return bool(config and config.get("enabled", True) and any(
             self._stage_usable(s, config["id"]) for s in config.get("stages", [])))
 
+    @staticmethod
+    def collects(config: Optional[dict]) -> bool:
+        """Listed although nothing may check it: its wake words are kept.
+        Satellites detect a listed word at their lower threshold, expecting
+        it to be checked, so a collected word that nothing checks fires
+        more often, and every one of those is kept for labelling."""
+        return bool(config and config.get("enabled", True) and config.get("collect"))
+
+    def listed(self, config: Optional[dict]) -> bool:
+        return self.usable(config) or self.collects(config)
+
     def known_words(self) -> list[str]:
         words = set(self.cascade.words)
         for source in SOURCES:
@@ -1056,12 +1109,13 @@ class WakeProxy:
 
     def listed_wake_words(self) -> list[dict]:
         """The wake words Home Assistant may ask about: those with a usable
-        cascade. Home Assistant asks satellites for wake word audio only for
-        these, and waits for a verdict only on these."""
+        cascade, and those collected. Home Assistant asks satellites for
+        wake word audio only for these, and waits for a verdict only on
+        these."""
         out = []
         for word in self.known_words():
             config = self.config_for(word)
-            if self.usable(config):
+            if self.listed(config):
                 out.append({"id": word, "phrase": config.get("phrase") or word})
         return out
 
@@ -1081,7 +1135,7 @@ class WakeProxy:
                       for s in config.get("stages", [])]
             words.append({**config, "stages": stages,
                           "source": "auto" if config.get("auto") else "configured",
-                          "listed": self.usable(config)})
+                          "listed": self.listed(config), "checked": self.usable(config)})
         return {
             "words": words,
             "models": self.models.list(),
@@ -1127,17 +1181,39 @@ class WakeProxy:
 
     def _plan(self, run: _Run) -> None:
         record = run.record
+        self._mark_training(record)
         config = self.config_for(record.wake_word_phrase) if record.wake_word_phrase else None
-        if not self.usable(config):
+        checked = self.usable(config)
+        if not checked and not self.collects(config):
             record.mode = MODE_NONE
             return
-        run.config = config
-        record.stage_order = [s["id"] for s in config["stages"] if s["role"] != ROLE_OFF]
+        if checked:
+            run.config = config
+            record.stage_order = [s["id"] for s in config["stages"] if s["role"] != ROLE_OFF]
         if record.has_wake_word and record.wake_word_audio_ms >= _MIN_WAKE_AUDIO_MS:
-            record.mode = MODE_CASCADE
+            record.mode = MODE_CASCADE if checked else MODE_COLLECT
+            if not checked:
+                record.reason = "collected, not checked"
         else:
             record.mode = MODE_UNVERIFIED
             record.reason = "no wake word audio"
+
+    def _mark_training(self, record: RunRecord) -> None:
+        """A run on a satellite in training belongs to it: the run the
+        prompt opened (no wake word audio), or a wake word the satellite
+        detected meanwhile, labelled by what was being trained."""
+        session = self.training.active_for(record.satellite_id)
+        if session is None:
+            return
+        record.training = session.id
+        if record.has_wake_word:
+            record.training_role = ROLE_DETECTED
+            if record.label is None:
+                record.label = label_for(session.kind, session.word, record.wake_word_phrase)
+        else:
+            record.training_role = ROLE_OPEN
+        if session.state == TRAINING_STARTING:
+            session.state = TRAINING_LISTENING
 
     async def _relay(self, websocket: WebSocket) -> None:
         await websocket.accept()
@@ -1186,8 +1262,8 @@ class WakeProxy:
         decider: Optional[asyncio.Task] = None
         if record.mode == MODE_CASCADE:
             decider = asyncio.create_task(self._decide(run, websocket))
-        elif record.mode == MODE_UNVERIFIED:
-            record.final_verdict, record.authority = ACCEPTED, "unverified"
+        elif record.mode in (MODE_UNVERIFIED, MODE_COLLECT):
+            record.final_verdict, record.authority = ACCEPTED, record.mode
             record.boundary_ms = record.wake_word_audio_ms
             await self._send_verdict(run, websocket, ACCEPTED)
         tasks += [endpointing, rejected]
@@ -1300,10 +1376,11 @@ class WakeProxy:
         command = bytes(record.audio[split:split + head])
         # Trimming follows the person who said the wake word, against their
         # profile: only where there is a wake word, a speaker model, and
-        # someone it sounds like.
+        # someone it sounds like. Never in a training, which keeps it all.
+        training = record.training is not None
         mode = self.trimming_mode()
         track = None
-        if mode != TRIM_OFF and record.has_wake_word:
+        if mode != TRIM_OFF and record.has_wake_word and not training:
             record.trim_mode = mode
             track = await self._trim_track(run)
         try:
@@ -1311,14 +1388,24 @@ class WakeProxy:
             # warmed on the wake word, and what piled up meanwhile judged.
             endpointer = await asyncio.to_thread(
                 endpointer_for, self.detector_factory, float(record.silence_seconds),
-                wake, command, track=track, end_on_other_voice=mode == TRIM_ON)
+                wake, command, track=track, end_on_other_voice=mode == TRIM_ON,
+                settings=TRAINING_END if training else None)
         except Exception as exc:
             _LOGGER.warning("[wake] no endpointing for this run: %s", exc)
             record.endpoint = f"error: {exc}"
             return
         record.voice = endpointer.voice
+        try:
+            await self._follow(run, websocket, endpointer, split_ms)
+        finally:
+            record.segments = [[split_ms + round(start * 1000), split_ms + round(end * 1000)]
+                               for start, end in endpointer.segments]
 
-        offset, spoke = split, False
+    async def _follow(self, run: _Run, websocket: WebSocket, endpointer, split_ms: int) -> None:
+        """Feed the run's command to its endpointer until it ends, and tell
+        Home Assistant where speech began and where the command ended."""
+        record = run.record
+        offset, spoke = split_ms * _BYTES_PER_MS, False
         while True:
             chunk = await run.feed.wait_beyond(offset)
             if not chunk:
@@ -1680,6 +1767,8 @@ class WakeProxy:
         # work, and another run may be streaming meanwhile.
         clip_name = await asyncio.to_thread(self._store_clip, record)
         trim_audio = await asyncio.to_thread(self._store_trim_audio, record, clip_name)
+        training_audio = await asyncio.to_thread(self._store_training_audio, record) \
+            if record.training else None
 
         if record.has_wake_word and self.tools is not None:
             if run is not None and run.wake_task is not None:
@@ -1696,7 +1785,9 @@ class WakeProxy:
                         wake_view = self.prints.match(embedding)
                     except Exception as exc:
                         wake_view = SpeakerView(error=str(exc) or type(exc).__name__)
-            if embedding is not None:
+            # A voiceprint is of one wake word: a collected word, which
+            # nothing checks, could be another (or none) and teaches nothing.
+            if embedding is not None and record.mode != MODE_COLLECT:
                 learnt, command_view = await self._learn(record, embedding, clip_name)
 
         en, de = record.verdicts.get(EN, Verdict()), record.verdicts.get(DE, Verdict())
@@ -1745,25 +1836,39 @@ class WakeProxy:
             "learnt": learnt,
             "clip": clip_name,
             "trim_audio": trim_audio,
+            "segments": record.segments,
+            "training": record.training,
+            "training_role": record.training_role,
+            "training_audio": training_audio,
         }
         self.records.append(row)
         del self.records[:-_KEEP_RUNS]
         self._append_jsonl(row)
+        if record.training and self.training.add_run(record.training, {
+                "at": record.started_at, "role": record.training_role,
+                "wake_word": record.wake_word_phrase, "mode": record.mode,
+                "verdict": record.verdict, "label": record.label,
+                "audio": training_audio, "clip": clip_name, "audio_ms": row["audio_ms"],
+                "endpoint": record.endpoint, "segments": record.segments}):
+            await asyncio.to_thread(self.training.write, self.training.snapshot())
+        training = (f" · training {record.training} ({record.training_role})"
+                    if record.training else "")
         if record.has_wake_word:
             _LOGGER.info(
-                "[wake] %s: %s — %s → %s (%s) · voice %s · end %s%s%s%s",
+                "[wake] %s: %s — %s → %s (%s) · voice %s · end %s%s%s%s%s",
                 record.satellite_id or "?", record.wake_word_phrase,
                 " · ".join(_describe_stage(s) for s in stages) or record.mode,
                 record.verdict or "no verdict", record.authority,
                 _describe_view(wake_view), _describe_end(record),
                 f" · stt by {record.stt_link}" if record.stt_link else "",
                 f" · label {record.label}" if record.label else "",
-                f" · learnt for {learnt}" if learnt else "",
+                f" · learnt for {learnt}" if learnt else "", training,
             )
         else:
-            _LOGGER.debug("[wake] %s: run without a wake word, %d ms, end %s%s",
-                          record.satellite_id or "?", row["audio_ms"], _describe_end(record),
-                          f" · stt by {record.stt_link}" if record.stt_link else "")
+            _LOGGER.log(logging.INFO if record.training else logging.DEBUG,
+                        "[wake] %s: run without a wake word, %d ms, end %s%s%s",
+                        record.satellite_id or "?", row["audio_ms"], _describe_end(record),
+                        f" · stt by {record.stt_link}" if record.stt_link else "", training)
 
     async def _learn(self, record: RunRecord, embedding: np.ndarray,
                      clip_name: Optional[str]) -> tuple[Optional[str], Optional[SpeakerView]]:
@@ -1836,6 +1941,15 @@ class WakeProxy:
         except OSError as exc:
             _LOGGER.debug("Could not store the run for trimming: %s", exc)
             return False
+
+    def _store_training_audio(self, record: RunRecord) -> Optional[str]:
+        """A training run whole, wake word and all, up to a little after
+        where speech ended: in its session's folder, kept until deleted."""
+        end = len(record.audio)
+        if record.vad_end_ms:
+            end = min(end, (record.vad_end_ms + _TRIM_TAIL_MS) * _BYTES_PER_MS)
+        return self.training.store_audio(record.training, record.training_role or "run",
+                                         bytes(record.audio[: end - end % 2]))
 
     @property
     def _jsonl(self) -> Optional[Path]:
@@ -2002,6 +2116,78 @@ class WakeProxy:
 
     def close_label_window(self) -> None:
         self.labelling = None
+
+    # -- training --------------------------------------------------------------
+    @property
+    def can_train(self) -> bool:
+        """Whether Murdock can have Home Assistant open a satellite."""
+        return self._start_conversation is not None
+
+    async def start_training(self, satellite_id: str, *, kind: str,
+                             word: Optional[str] = None, count: int = 5,
+                             seconds: Optional[float] = None, message: Optional[str] = None,
+                             speaker: Optional[str] = None, language: str = "de") -> dict:
+        """Make the satellite's runs training for a while, and have Home
+        Assistant say the prompt on it and listen. The call to Home
+        Assistant runs on its own: it lasts as long as the prompt."""
+        if self._start_conversation is None:
+            raise RuntimeError("trainings need the connection to Home Assistant")
+        if not satellite_id:
+            raise ValueError("name the satellite")
+        if kind not in TRAINING_KINDS:
+            raise ValueError(f"kind must be one of {', '.join(TRAINING_KINDS)}")
+        word = (word or "").strip() or None
+        count = max(1, min(TRAINING_MAX_COUNT, int(count)))
+        text = (message or "").strip() or prompt_for(kind, word, count, language)
+        session = self.training.start(
+            satellite_id, kind=kind, word=word, count=count, message=text,
+            seconds=seconds if seconds else default_seconds(kind, count), speaker=speaker)
+        _LOGGER.info("[wake] training %s on %s: %s%s, %d s", session.id, satellite_id, kind,
+                     f" {word}" if word else "", round(session.until - session.started))
+        task = asyncio.create_task(self._announce_training(session.id, satellite_id, text))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+        return session.to_dict()
+
+    async def _announce_training(self, session_id: str, satellite_id: str,
+                                 message: str) -> None:
+        try:
+            await self._start_conversation(satellite_id, message)
+            return
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+        session = self.training.get(session_id)
+        _LOGGER.warning("[wake] training %s: Home Assistant did not open %s: %s",
+                        session_id, satellite_id, error)
+        if session is None:
+            return
+        session.error = error
+        # Runs that came meanwhile show the satellite did listen (the call
+        # may only have outlasted its timeout): then the training goes on.
+        if session.state == TRAINING_STARTING:
+            session.state = TRAINING_ERROR
+            session.until = time.time()
+        await asyncio.to_thread(self.training.write, self.training.snapshot())
+
+    def stop_training(self, satellite_id: Optional[str] = None) -> list[dict]:
+        """End the trainings going on (on one satellite, or all). Runs
+        already under way stay training runs."""
+        return [s.to_dict() for s in self.training.stop(satellite_id)]
+
+    def training_satellites(self) -> list[str]:
+        """The satellites that have run through here, to train on."""
+        rows = [*self.history()[-1000:], *self.records]
+        return sorted({r["satellite_id"] for r in rows if r.get("satellite_id")})
+
+    def training_status(self, limit: int = 30) -> dict:
+        return {
+            "available": self.can_train,
+            "kinds": list(TRAINING_KINDS),
+            "max_count": TRAINING_MAX_COUNT,
+            "satellites": self.training_satellites(),
+            "words": [w["phrase"] for w in self.listed_wake_words()],
+            "sessions": self.training.listing(limit),
+        }
 
     # -- calibration -----------------------------------------------------------
     def comparison(self) -> dict:
@@ -2313,6 +2499,7 @@ class WakeProxy:
                 self.labelling[1] - time.time())} if label else None,
             "voiceprints": self.prints.stats(),
             "comparison": self.comparison(),
+            "training": [s.to_dict() for s in self.training.sessions if s.active],
             "recent": self.records[-recent:] if recent else [],
         }
 

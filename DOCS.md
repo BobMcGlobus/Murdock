@@ -108,6 +108,17 @@ Assistant's Voice support integration at this add-on's hostname on port
 list every 5 minutes; reload the Voice support entry to apply a change
 sooner.
 
+A satellite sends wake word audio only if every wake word it has active
+is on that list. For a second wake word that nothing can check yet, tick
+"Collect without checking": it is listed, accepted unchecked, and its
+audio kept.
+
+The training section in the same card has a satellite prompt for a wake
+word (several times), for words that only sound like it, or for
+background, and records what it hears: whole, labelled, and never
+answered. Murdock calls `assist_satellite.start_conversation` for it,
+through the add-on's own access to Home Assistant.
+
 ## Ingress
 
 The Web UI is exposed through HA's ingress, so you don't need to open

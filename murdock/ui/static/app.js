@@ -3124,11 +3124,12 @@ function wakeDraftFor(word) {
         const cfg = ((wakeStatus && wakeStatus.words) || []).find((w) => w.id === word);
         wakeDrafts[word] = cfg
             ? { id: cfg.id, phrase: cfg.phrase, enabled: cfg.enabled !== false, tail_ms: cfg.tail_ms ?? 300,
-                source: cfg.source, listed: cfg.listed,
+                collect: !!cfg.collect, source: cfg.source, listed: cfg.listed,
+                checked: cfg.checked !== undefined ? cfg.checked : cfg.listed,
                 stages: cfg.stages.map(({ kind, role, model, source, threshold, frames, usable }) =>
                     ({ kind, role, model, source, threshold, frames, usable })) }
             : { id: word, phrase: word.replace(/_/g, " "), enabled: true, tail_ms: 300,
-                source: "new", listed: false, stages: [] };
+                collect: false, source: "new", listed: false, checked: false, stages: [] };
     }
     return wakeDrafts[word];
 }
@@ -3165,9 +3166,11 @@ function renderWakeWord(draft) {
                `<td><button type="button" class="secondary small" data-wake-up title="↑">↑</button> ` +
                `<button type="button" class="danger small" data-wake-del title="×">×</button></td></tr>`;
     }).join("");
-    const listed = draft.listed
+    const listed = draft.checked
         ? `<span class="badge ok">${escapeHtml(t("wake.listed"))}</span>`
-        : `<span class="badge warn">${escapeHtml(t("wake.not_listed"))}</span>`;
+        : draft.listed
+            ? `<span class="badge">${escapeHtml(t("wake.collected"))}</span>`
+            : `<span class="badge warn">${escapeHtml(t("wake.not_listed"))}</span>`;
     const source = `<span class="badge">${escapeHtml(t("wake.source_" + draft.source))}</span>`;
     const options = wakeAddOptions(draft).map(([v, l]) => `<option value="${escapeHtml(v)}">${escapeHtml(l)}</option>`).join("");
     return `<div class="list-item" data-wake-word="${escapeHtml(draft.id)}">
@@ -3176,6 +3179,7 @@ function renderWakeWord(draft) {
             <label><span>${escapeHtml(t("wake.phrase"))}</span> <input type="text" data-wake-phrase value="${escapeHtml(draft.phrase || "")}" maxlength="60"></label>
             <label><span>${escapeHtml(t("wake.tail"))}</span> <input type="number" min="0" max="1000" step="50" data-wake-tail value="${draft.tail_ms}" style="width:6em"></label>
             <label class="switch"><input type="checkbox" data-wake-enabled${draft.enabled ? " checked" : ""}><span>${escapeHtml(t("wake.enabled"))}</span></label>
+            <label class="switch" title="${escapeHtml(t("wake.collect_hint"))}"><input type="checkbox" data-wake-collect${draft.collect ? " checked" : ""}><span>${escapeHtml(t("wake.collect"))}</span></label>
         </div>
         <table class="distances"><thead><tr><th>${escapeHtml(t("wake.col_stage"))}</th><th>${escapeHtml(t("wake.col_role"))}</th>` +
         `<th>${escapeHtml(t("wake.col_threshold"))}</th><th>${escapeHtml(t("wake.col_frames"))}</th><th></th></tr></thead>
@@ -3197,6 +3201,7 @@ function wakeSyncDraft(item) {
     draft.phrase = item.querySelector("[data-wake-phrase]").value.trim();
     draft.tail_ms = parseInt(item.querySelector("[data-wake-tail]").value, 10) || 0;
     draft.enabled = item.querySelector("[data-wake-enabled]").checked;
+    draft.collect = item.querySelector("[data-wake-collect]").checked;
     item.querySelectorAll("tr[data-idx]").forEach((tr) => {
         const s = draft.stages[parseInt(tr.dataset.idx, 10)];
         s.role = tr.querySelector("[data-wake-role]").value;
@@ -3276,6 +3281,114 @@ async function loadWake() {
     body.hidden = false;
     Object.keys(wakeDrafts).forEach((k) => delete wakeDrafts[k]);
     renderWake();
+    loadWakeTraining();
+}
+
+// --- Wake word training -----------------------------------------------------
+//
+// A satellite says a prompt and listens; its runs meanwhile are recordings
+// (GET/POST/DELETE /api/wake/training). Polled while one is going on.
+
+let wakeTraining = null;
+let wakeTrainingTimer = null;
+
+function wakeSatelliteName(id) {
+    return String(id || "").replace(/^assist_satellite\./, "").replace(/_assist_satellite$/, "");
+}
+
+function wakeIsoTime(iso) {
+    return iso ? String(iso).replace("T", " ") : "";
+}
+
+function renderWakeTrainingForm() {
+    const form = $("#wake-training-form");
+    if (!form || !wakeTraining) return;
+    $("#wake-training-unavailable").hidden = !!wakeTraining.available;
+    form.querySelector("button[type=submit]").disabled = !wakeTraining.available;
+    const sel = form.querySelector("[name=satellite_id]");
+    const current = sel.value;
+    const sats = wakeTraining.satellites || [];
+    sel.innerHTML = sats.map((s) => `<option value="${escapeHtml(s)}"${s === current ? " selected" : ""}>${escapeHtml(wakeSatelliteName(s))}</option>`).join("")
+        || `<option value="">${escapeHtml(t("wake.training_no_satellites"))}</option>`;
+    $("#wake-training-words").innerHTML = (wakeTraining.words || [])
+        .map((w) => `<option value="${escapeHtml(w)}"></option>`).join("");
+    const word = form.querySelector("[name=word]");
+    if (!word.value && (wakeTraining.words || []).length) word.value = wakeTraining.words[0];
+}
+
+function renderWakeTrainingRun(session, run) {
+    const role = run.role === "detected"
+        ? t("wake.training_run_detected", { word: run.wake_word || "?" })
+        : t("wake.training_run_open");
+    const label = run.label
+        ? ` <span class="badge ${run.label === "wake" ? "ok" : "warn"}">${escapeHtml(t("wake.label_" + run.label))}</span>` : "";
+    const verdict = run.verdict ? ` · ${escapeHtml(run.verdict)}` : "";
+    const speech = (run.segments || []).length
+        ? ` · ${escapeHtml(t("wake.training_speech", { n: run.segments.length }))}` : "";
+    const audio = run.audio
+        ? `<audio controls preload="none" src="${apiUrl(`/api/wake/training/${encodeURIComponent(session.id)}/audio/${encodeURIComponent(run.audio)}`)}"></audio>` : "";
+    return `<div class="row"><span class="meta">${escapeHtml(wakeIsoTime(run.at).slice(11))} · ${escapeHtml(role)}${label}${verdict} · ${formatMs(run.audio_ms)}${speech}</span> ${audio}</div>`;
+}
+
+let wakeTrainingShown = null;
+
+function renderWakeTraining() {
+    const list = $("#wake-training");
+    if (!list || !wakeTraining) return;
+    const sessions = wakeTraining.sessions || [];
+    // Polled every 2 s: drawn again only when something changed, so a
+    // recording being listened to keeps playing.
+    const shown = JSON.stringify(sessions.map((s) => [s.id, s.state, (s.runs || []).length, s.error]));
+    if (shown === wakeTrainingShown) {
+        sessions.forEach((s) => {
+            const el = list.querySelector(`[data-wake-training="${CSS.escape(s.id)}"] [data-wake-left]`);
+            if (el) el.textContent = t("wake.training_left", { s: s.seconds_left });
+        });
+        return;
+    }
+    wakeTrainingShown = shown;
+    list.innerHTML = sessions.map((s) => {
+        const cls = s.state === "error" ? "err" : s.active ? "ok" : "";
+        const state = `<span class="badge ${cls}">${escapeHtml(t("wake.training_state_" + s.state))}</span>`;
+        const left = s.active ? ` <span class="meta" data-wake-left>${escapeHtml(t("wake.training_left", { s: s.seconds_left }))}</span>` : "";
+        const what = s.kind === "wake" ? `${s.word || ""} ×${s.count}` : `${t("wake.training_kind_" + s.kind)}${s.word ? " · " + s.word : ""}`;
+        const runs = (s.runs || []).slice().reverse().map((r) => renderWakeTrainingRun(s, r)).join("");
+        return `<div class="list-item" data-wake-training="${escapeHtml(s.id)}" data-satellite="${escapeHtml(s.satellite_id)}">
+            <div class="row"><h3>${escapeHtml(what)}</h3>${state}${left}</div>
+            <div class="meta">${escapeHtml(wakeIsoTime(s.started_at))} · ${escapeHtml(wakeSatelliteName(s.satellite_id))} · ${escapeHtml(t("wake.training_runs", { n: (s.runs || []).length }))}${s.error ? " · " + escapeHtml(s.error) : ""}</div>
+            ${runs}
+            <div class="row">
+                ${s.active
+                    ? `<button type="button" class="secondary" data-wake-training-stop>${escapeHtml(t("wake.training_stop"))}</button>`
+                    : `<button type="button" class="danger" data-wake-training-del>${escapeHtml(t("wake.delete"))}</button>`}
+            </div>
+        </div>`;
+    }).join("") || `<p class="meta">${escapeHtml(t("wake.training_none"))}</p>`;
+}
+
+async function loadWakeTraining({ form = true } = {}) {
+    if (!$("#wake-training")) return;
+    try {
+        wakeTraining = await api("/api/wake/training");
+    } catch (err) {
+        return;
+    }
+    if (form) {
+        renderWakeTrainingForm();
+        wakeTrainingShown = null;
+    }
+    renderWakeTraining();
+    const active = (wakeTraining.sessions || []).some((s) => s.active);
+    if (active && !wakeTrainingTimer) {
+        wakeTrainingTimer = setInterval(() => {
+            const tab = $("#tab-experimental");
+            if (tab && !tab.classList.contains("active")) return;
+            loadWakeTraining({ form: false });
+        }, 2000);
+    } else if (!active && wakeTrainingTimer) {
+        clearInterval(wakeTrainingTimer);
+        wakeTrainingTimer = null;
+    }
 }
 
 function wakeFeedback(el, kind, text) {
@@ -3313,7 +3426,8 @@ if ($("#wake-card")) {
         } else if (ev.target.matches("[data-wake-save]")) {
             const draft = wakeSyncDraft(item);
             const body = {
-                phrase: draft.phrase || null, enabled: draft.enabled, tail_ms: draft.tail_ms,
+                phrase: draft.phrase || null, enabled: draft.enabled, collect: draft.collect,
+                tail_ms: draft.tail_ms,
                 stages: draft.stages.map(({ kind, role, model, source, threshold, frames }) => {
                     const s = { kind, role };
                     if (model) s.model = model;
@@ -3391,6 +3505,51 @@ if ($("#wake-card")) {
             } catch (err) {
                 wakeFeedback(fb, "err", t("generic.error", { err: err.message }));
             }
+        }
+    });
+
+    $("#wake-training-form").addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const form = ev.target;
+        const fb = $("#wake-training-feedback");
+        const value = (name) => form.querySelector(`[name=${name}]`).value.trim();
+        const body = {
+            satellite_id: value("satellite_id"),
+            kind: value("kind"),
+            word: value("word") || null,
+            count: parseInt(value("count"), 10) || 5,
+            language: I18N.locale() === "de" ? "de" : "en",
+        };
+        const seconds = parseFloat(value("seconds"));
+        if (!Number.isNaN(seconds)) body.seconds = seconds;
+        try {
+            await api("/api/wake/training", {
+                method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+            });
+            wakeFeedback(fb, "ok", t("wake.training_started"));
+            await loadWakeTraining({ form: false });
+        } catch (err) {
+            wakeFeedback(fb, "err", t("generic.error", { err: err.message }));
+        }
+    });
+
+    $("#wake-training").addEventListener("click", async (ev) => {
+        const item = ev.target.closest("[data-wake-training]");
+        if (!item) return;
+        const id = item.dataset.wakeTraining;
+        const fb = $("#wake-training-feedback");
+        try {
+            if (ev.target.matches("[data-wake-training-stop]")) {
+                await api(`/api/wake/training?satellite_id=${encodeURIComponent(item.dataset.satellite)}`, { method: "DELETE" });
+            } else if (ev.target.matches("[data-wake-training-del]")) {
+                if (!confirm(t("wake.training_confirm_delete", { id }))) return;
+                await api(`/api/wake/training/${encodeURIComponent(id)}`, { method: "DELETE" });
+            } else {
+                return;
+            }
+            await loadWakeTraining({ form: false });
+        } catch (err) {
+            wakeFeedback(fb, "err", t("generic.error", { err: err.message }));
         }
     });
 

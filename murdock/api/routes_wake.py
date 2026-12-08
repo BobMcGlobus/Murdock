@@ -6,9 +6,11 @@ Behind the web API's authentication like every other route.
 
 from __future__ import annotations
 
+import asyncio
 from typing import List, Literal, Optional, Union
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from murdock.core.context import AppContext
@@ -182,6 +184,74 @@ async def forget(speaker_id: int, ctx: AppContext = Depends(get_context)):
     return {"removed": speaker_id}
 
 
+# --- training -----------------------------------------------------------------
+
+
+class TrainingIn(BaseModel):
+    """Have a satellite prompt for wake words (``wake``), words that only
+    sound like one (``similar``) or nothing at all (``background``), and
+    record what comes for ``seconds`` (by default enough for ``count``)."""
+
+    satellite_id: str = Field(min_length=3, max_length=120)
+    kind: Literal["wake", "similar", "background"] = "wake"
+    word: Optional[str] = Field(default=None, max_length=60)
+    count: int = Field(default=5, ge=1, le=20)
+    seconds: Optional[float] = Field(default=None, ge=15, le=300)
+    message: Optional[str] = Field(default=None, max_length=300)
+    speaker: Optional[str] = Field(default=None, max_length=60)
+    language: Literal["de", "en"] = "de"
+
+
+@router.get("/training")
+async def training_status(limit: int = 30, ctx: AppContext = Depends(get_context)):
+    """The trainings, newest first, and what a new one can be."""
+    return _proxy(ctx).training_status(max(1, min(limit, 200)))
+
+
+@router.post("/training")
+async def start_training(body: TrainingIn, ctx: AppContext = Depends(get_context)):
+    proxy = _proxy(ctx)
+    try:
+        return await proxy.start_training(
+            body.satellite_id, kind=body.kind, word=body.word, count=body.count,
+            seconds=body.seconds, message=body.message, speaker=body.speaker,
+            language=body.language)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.delete("/training")
+async def stop_training(satellite_id: Optional[str] = None,
+                        ctx: AppContext = Depends(get_context)):
+    """End the trainings going on (on one satellite, or all)."""
+    return {"stopped": _proxy(ctx).stop_training(satellite_id)}
+
+
+@router.delete("/training/{session_id}")
+async def delete_training(session_id: str, ctx: AppContext = Depends(get_context)):
+    """Forget a training and its recordings."""
+    proxy = _proxy(ctx)
+    session = proxy.training.get(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="no such training")
+    if session.active:
+        raise HTTPException(status_code=409, detail="the training is still going on")
+    proxy.training.forget(session_id)
+    await asyncio.to_thread(proxy.training.remove_audio, session_id)
+    return {"deleted": session_id}
+
+
+@router.get("/training/{session_id}/audio/{name}")
+async def training_audio(session_id: str, name: str, ctx: AppContext = Depends(get_context)):
+    path = _proxy(ctx).training.audio_path(session_id, name)
+    if path is None:
+        raise HTTPException(status_code=404, detail="no such recording")
+    return FileResponse(path, media_type="audio/wav", filename=f"{session_id}-{name}",
+                        content_disposition_type="inline")
+
+
 # --- cascades and models ------------------------------------------------------
 
 
@@ -197,6 +267,8 @@ class StageIn(BaseModel):
 class CascadeIn(BaseModel):
     phrase: Optional[str] = Field(default=None, max_length=60)
     enabled: bool = True
+    #: Listed even when no stage can check it: accepted unchecked, kept.
+    collect: bool = False
     tail_ms: int = Field(default=300, ge=0, le=1000)
     stages: List[StageIn] = Field(default_factory=list, max_length=8)
 

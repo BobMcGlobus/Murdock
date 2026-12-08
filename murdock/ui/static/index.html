@@ -332,6 +332,51 @@
                         <input type="text" id="wake-new-id" data-i18n-ph="wake.new_word_ph" placeholder="e.g. satori">
                         <button type="button" class="secondary" id="wake-new-btn" data-i18n="wake.new_word">Add wake word</button>
                     </div>
+                    <h3 data-i18n="wake.training">Training</h3>
+                    <p class="meta" data-i18n="wake.training_hint">
+                        The satellite says a prompt and then listens: for the
+                        wake word said several times, words that only sound like
+                        it, or background with nobody speaking. Everything it
+                        hears meanwhile is kept whole and labelled; nothing is
+                        transcribed or answered.
+                    </p>
+                    <p id="wake-training-unavailable" class="meta warn" hidden data-i18n="wake.training_unavailable">Trainings need the connection to Home Assistant.</p>
+                    <form id="wake-training-form">
+                        <div class="row">
+                            <label>
+                                <span data-i18n="wake.training_satellite">Satellite</span>
+                                <select name="satellite_id" required></select>
+                            </label>
+                            <label>
+                                <span data-i18n="wake.training_kind">What</span>
+                                <select name="kind">
+                                    <option value="wake" data-i18n="wake.training_kind_wake">the wake word, several times</option>
+                                    <option value="similar" data-i18n="wake.training_kind_similar">words that only sound like it</option>
+                                    <option value="background" data-i18n="wake.training_kind_background">background, nobody speaks</option>
+                                </select>
+                            </label>
+                        </div>
+                        <div class="row">
+                            <label>
+                                <span data-i18n="wake.training_word">Wake word</span>
+                                <input type="text" name="word" list="wake-training-words" maxlength="60">
+                                <datalist id="wake-training-words"></datalist>
+                            </label>
+                            <label>
+                                <span data-i18n="wake.training_count">How often</span>
+                                <input type="number" name="count" min="1" max="20" value="5" style="width:5em">
+                            </label>
+                            <label>
+                                <span data-i18n="wake.training_seconds">Seconds (empty: automatic)</span>
+                                <input type="number" name="seconds" min="15" max="300" style="width:6em">
+                            </label>
+                        </div>
+                        <div class="row">
+                            <button type="submit" data-i18n="wake.training_start">Start training</button>
+                        </div>
+                    </form>
+                    <div id="wake-training-feedback" class="feedback"></div>
+                    <div id="wake-training" class="list"></div>
                     <h3 data-i18n="wake.models">Uploaded models</h3>
                     <div id="wake-frontend" class="meta warn" hidden></div>
                     <div id="wake-models" class="list"></div>

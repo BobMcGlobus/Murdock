@@ -135,6 +135,14 @@ async def main() -> None:
                 stream = vad.stream()
                 return stream, stream.chunk_bytes
 
+        async def start_conversation(satellite_id: str, message: str) -> None:
+            # Says the message on the satellite, then opens its microphone
+            # (no wake word): how a wake word training starts.
+            await context.ha.call_service("assist_satellite", "start_conversation", {
+                "entity_id": satellite_id, "start_message": message,
+                "preannounce": True,
+            })
+
         context.wake_proxy = WakeProxy(
             settings.wake_proxy_upstream,
             secondary_url=settings.wake_proxy_upstream_de,
@@ -142,6 +150,7 @@ async def main() -> None:
             tools=speaker_tools_for(context),
             detector_factory=detector_factory,
             trimming=context.get_trimming_mode,
+            start_conversation=start_conversation,
         )
         # Not in the set awaited below: a proxy that cannot bind (port
         # taken) is logged and leaves the rest of Murdock running.

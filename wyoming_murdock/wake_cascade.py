@@ -891,6 +891,9 @@ def clean_word_config(word: str, data: dict, *, sources: tuple[str, ...]) -> dic
         "phrase": str(data.get("phrase") or word.replace("_", " ")).strip()[:60],
         "enabled": bool(data.get("enabled", True)),
         "tail_ms": max(0, min(MAX_TAIL_MS, tail)),
+        # Listed even when no stage can check it: accepted unchecked, its
+        # audio kept (see ``WakeProxy.collects``).
+        "collect": bool(data.get("collect", False)),
         "stages": stages,
     }
 

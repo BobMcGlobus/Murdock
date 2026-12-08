@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased
+
+### Collect a wake word without checking it
+
+A satellite sends the wake word audio only when Murdock lists every wake
+word it has active. A second word (one being trained, with no model yet)
+therefore cost the first one its check. A wake word can now be marked
+"Collect without checking" (Experimental → Wake word check): it is listed
+even when no stage can check it, its wake words are accepted unchecked,
+and their audio is kept for labelling. No voiceprint learns from them.
+Satellites detect a listed word more readily, so expect more false alarms
+from a collected one.
+
+### Wake word training (experimental)
+
+The wake word card has a training section. Murdock asks Home Assistant
+(`assist_satellite.start_conversation`) to have a satellite say a prompt
+such as "say Satori five times" and then listen. For the next minute or
+so, that satellite's runs are recordings:
+
+- the run the prompt opened ends only after 2 s of silence, so the pauses
+  between repetitions do not end it;
+- every wake word the satellite detects meanwhile is labelled: meant when
+  it is the word being trained, a false alarm when the training is for
+  words that only sound like it, for background, or when another wake word
+  was heard;
+- every run is kept whole, with where speech was, in
+  `wake_runs/training/<session>/` until the training is deleted;
+- speech-to-text returns nothing, so the conversation agent stays silent.
+  These show up in the recognition log as "Wake word training".
+
+API: `GET/POST/DELETE /api/wake/training`, `DELETE
+/api/wake/training/{id}`, `GET /api/wake/training/{id}/audio/{name}`.
+
 ## 0.15.0
 
 ### A wake word check of its own (experimental)

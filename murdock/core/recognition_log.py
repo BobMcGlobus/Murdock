@@ -43,6 +43,8 @@ OUTCOME_EMPTY = "empty"
 OUTCOME_CANCELLED = "cancelled"
 # The wake word fired and nobody said anything.
 OUTCOME_NO_SPEECH = "no-speech"
+# A wake word training's recording: nothing transcribed, nothing answered.
+OUTCOME_TRAINING = "training"
 
 
 @dataclass

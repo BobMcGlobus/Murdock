@@ -46,6 +46,12 @@ def _run(probabilities, settings=None, **kwargs) -> Endpointer:
     return endpointer
 
 
+def test_where_speech_was_is_kept():
+    endpointer = _run([0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 0])
+    assert endpointer.segments == [
+        pytest.approx([2 * _SECONDS, 5 * _SECONDS]), pytest.approx([8 * _SECONDS, 10 * _SECONDS])]
+
+
 def test_home_assistants_silence_is_given_silero_s_lag_and_kept_in_bounds():
     assert for_silence_seconds(0.7).silence_seconds == pytest.approx(1.0)
     assert for_silence_seconds(0).silence_seconds == 0.3

@@ -63,6 +63,7 @@ from murdock.core.recognition_log import (
     OUTCOME_MATCH,
     OUTCOME_PASSTHROUGH_NO_SPEAKERS,
     OUTCOME_PASSTHROUGH_SHORT,
+    OUTCOME_TRAINING,
     OUTCOME_UNCERTAIN_FORWARDED,
     OUTCOME_UNKNOWN_FORWARDED,
 )
@@ -435,6 +436,10 @@ class MurdockHandler(AsyncEventHandler):
         if not self._main_slot_held:
             _SHADOW_GATE.acquire_main()
             self._main_slot_held = True
+        if self._training_run():
+            # A wake word training's recording: the wake run keeps it, and
+            # nothing is transcribed, probed or answered.
+            return True
 
         # Lazily open upstream on the first chunk so we know the format.
         # When using Voxtral cloud backend, skip the upstream connection
@@ -1640,6 +1645,11 @@ class MurdockHandler(AsyncEventHandler):
                 len(turn.wake_audio) // 32,
             )
 
+    def _training_run(self) -> Optional[str]:
+        """The wake word training this command's run belongs to, if any."""
+        turn = self._wake_turn
+        return turn.training if turn is not None else None
+
     def _resolve_satellite_id(self) -> None:
         """Fill in the satellite id when HA didn't send one.
 
@@ -1854,6 +1864,18 @@ class MurdockHandler(AsyncEventHandler):
         self._session_audio = audio_16k
         duration = len(audio_16k) / (16000 * 2) if audio_16k else 0.0
         _LOGGER.debug("[%s] Audio stop: %.2fs (%d bytes)", sid, duration, len(audio_16k))
+
+        # A wake word training records; the conversation agent must not
+        # answer what was said for it, so it gets nothing to answer.
+        training = self._training_run()
+        if training:
+            _LOGGER.info("[%s] TRAINING %s — nothing transcribed", sid, training)
+            await self._send_transcript_to_satellite("", label="training")
+            self._responded = True
+            await self._close_upstream(send_stop=False)
+            self._record_event(outcome=OUTCOME_TRAINING, duration_sec=duration, transcript="")
+            self._log_total_latency("training")
+            return
 
         # Early reject already decided this session: STT was cut off
         # mid-stream, so the empty transcript is ready instantly.

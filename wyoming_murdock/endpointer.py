@@ -170,6 +170,10 @@ class Endpointer:
         self.reason: Optional[str] = None
         """Why it ended: "silence", "no_speech", "max_seconds" or
         "other_voice"."""
+        self.segments: list[list[float]] = []
+        """Where the detector heard speech, ``[start, end]`` in seconds from
+        the split; while speech goes on, the last one ends at the newest
+        chunk."""
         if warm:
             self._warm(warm)
 
@@ -209,8 +213,13 @@ class Endpointer:
                     self.voice.push(chunk, False)
                 continue
 
+            was_speaking = self.speaking
             self.speaking = probability >= (
                 settings.silence_threshold if self.speaking else settings.speech_threshold)
+            if self.speaking and not was_speaking:
+                self.segments.append([self.elapsed - seconds, self.elapsed])
+            elif self.speaking:
+                self.segments[-1][1] = self.elapsed
             if self.voice is not None:
                 # The microphone's audio, not the louder copy Silero hears.
                 self.voice.push(chunk, self.speaking)
@@ -270,6 +279,7 @@ def endpointer_for(
     *,
     track: Optional[Callable[[int], Optional[VoiceTrack]]] = None,
     end_on_other_voice: bool = False,
+    settings: Optional[EndOfSpeech] = None,
 ) -> Endpointer:
     """An endpointer for one run: warmed on the wake word, hearing the
     command at the louder of the wake word's and the command's own level —
@@ -277,7 +287,9 @@ def endpointer_for(
     room left the command 23 dB down, too quiet to be called speech.
 
     With ``track`` (a ``VoiceTrack`` made for the detector's frame size, or
-    None) it follows who speaks; without one it does not."""
+    None) it follows who speaks; without one it does not. ``settings``
+    replaces the ones made from ``silence_seconds`` (a training run waits
+    longer than a command)."""
     detector, chunk_bytes = make_detector()
     voice = track(chunk_bytes) if track is not None else None
     # Wake word audio that is no recording (a satellite sending its buffer
@@ -287,7 +299,7 @@ def endpointer_for(
         wake = b""
     gains = [vad_gain(pcm) for pcm in (wake, command_head) if pcm]
     return Endpointer(
-        detector, chunk_bytes, for_silence_seconds(silence_seconds),
+        detector, chunk_bytes, settings or for_silence_seconds(silence_seconds),
         gain=max(gains, default=1.0), warm=wake,
         voice=voice, end_on_other_voice=end_on_other_voice,
     )
