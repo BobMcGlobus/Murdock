@@ -49,6 +49,15 @@ def _seconds_of(value: int, pcm: bytes) -> float:
     return float(np.sum(_samples(pcm) == value)) / _RATE
 
 
+def _heard(pcm: bytes, window: float = 1.0) -> bytes:
+    """``pcm`` as the transcription engines hear it: the chime in the
+    chime window silenced, everything else as recorded."""
+    s = _samples(pcm).copy()
+    head = s[: int(window * _RATE)]
+    head[head == CHIME] = 0
+    return s.astype("<i2").tobytes()
+
+
 class _RunVAD:
     """Speech segments are runs of one voice; the chime is not speech."""
 
@@ -198,12 +207,16 @@ def _known(published) -> list:
     return [p["speaker"] for p in published if p.get("is_known")]
 
 
-def test_engine_gets_untrimmed_audio(tmp_path):
+def test_engine_gets_the_whole_command_without_the_chime(tmp_path):
     s = _setup(tmp_path, extraction=False)
     pcm = _pcm(_tone(CHIME, 0.3), _gap(0.2), _tone(JONAS, 2.5))
     _run(s.handler, pcm)
     assert s.sent == ["Licht an"]
-    assert s.engine.audio == [pcm]
+    [heard] = s.engine.audio
+    assert len(heard) == len(pcm)
+    assert _seconds_of(CHIME, heard) == 0
+    # Jonas starts inside the window and runs past it: all of him is kept.
+    assert _seconds_of(JONAS, heard) == 2.5
 
 
 def test_embedder_gets_speech_without_the_chime(tmp_path):
@@ -222,7 +235,7 @@ def test_short_regions_dropped_by_extraction_are_transcribed(tmp_path):
     pcm = _pcm(_tone(CHIME, 1.0), _tone(JONAS, 2.0), _gap(0.1), _tone(JONAS, 0.4))
     _run(s.handler, pcm)
     assert s.sent == ["Licht an"]
-    assert s.engine.audio == [pcm]
+    assert s.engine.audio == [_heard(pcm)]
 
 
 def test_minority_speaker_blocked_by_require_match(tmp_path):
@@ -239,7 +252,7 @@ def test_minority_speaker_not_published_as_known(tmp_path):
     pcm = _pcm(_tone(CHIME, 1.0), _tone(JONAS, 0.7), _gap(0.1), _tone(STRANGER, 2.3))
     _run(s.handler, pcm)
     assert s.sent == ["Licht an"]
-    assert s.engine.audio == [pcm]
+    assert s.engine.audio == [_heard(pcm)]
     assert s.published and _known(s.published) == []
 
 
@@ -248,7 +261,7 @@ def test_majority_speaker_is_extracted_and_recognised(tmp_path):
     pcm = _pcm(_tone(CHIME, 1.0), _tone(JONAS, 2.5), _gap(0.1), _tone(STRANGER, 0.8))
     _run(s.handler, pcm)
     assert s.sent == ["Licht an"]
-    assert s.engine.audio == [pcm]
+    assert s.engine.audio == [_heard(pcm)]
     assert _known(s.published)[-1] == "Jonas"
 
 
@@ -308,13 +321,22 @@ def test_an_early_match_overruled_by_the_full_check_is_corrected(tmp_path):
     assert _known(s.published) == ["Jonas"]
 
 
-def test_fallback_and_shadows_get_the_full_audio(tmp_path):
+def test_fallback_and_shadows_get_the_whole_command_without_the_chime(tmp_path):
     s = _setup(tmp_path, main_fails=True)
+    # The real shadow spawner, with the queue itself replaced.
+    del s.handler._spawn_shadow
+    s.handler.context.get_shadow_services = lambda: [SimpleNamespace(id=9)]
+    shadows: list[bytes] = []
+
+    async def _shadows(event_id, audio_16k, *_a, **_kw):
+        shadows.append(audio_16k)
+
+    s.handler._run_shadows = _shadows
     pcm = _pcm(_tone(CHIME, 1.0), _tone(JONAS, 2.0), _gap(0.1), _tone(JONAS, 0.4))
     _run(s.handler, pcm)
     assert s.sent == ["Licht an"]
-    assert s.fallback.audio == [pcm]
-    assert s.shadow_audio == [pcm]
+    assert s.fallback.audio == [_heard(pcm)]
+    assert shadows == [_heard(pcm)]
 
 
 def test_no_auto_enroll_when_extraction_declined(tmp_path):

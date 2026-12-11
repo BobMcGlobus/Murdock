@@ -44,6 +44,13 @@ from wyoming.info import Describe
 from wyoming.server import AsyncEventHandler
 
 from murdock.core import loop_monitor
+from murdock.core.chime import (
+    find_chime,
+    silence,
+    silenced_seconds,
+    speech_in_window,
+    window_bytes,
+)
 
 from murdock.core.context import AppContext
 from murdock.core.extraction import extract_target_speaker
@@ -272,6 +279,11 @@ class MurdockHandler(AsyncEventHandler):
         self._abort_after_sec: float = 0.0
         self._early_reject_on: bool = False
         self._skip_bytes: int = 0
+        # The start of the stream, held back from the upstream STT until
+        # the chime window is complete (see _forward_upstream), and what
+        # in that window is silenced for the transcription engines.
+        self._chime_hold: Optional[bytearray] = None
+        self._chime_spans: Optional[list] = None
 
         # Streaming-Verify (early cutoff) state.
         self._early_probe_task: Optional[asyncio.Task] = None
@@ -448,21 +460,8 @@ class MurdockHandler(AsyncEventHandler):
             if self._upstream_client is None and not self._upstream_failed:
                 await self._open_upstream(chunk.rate, chunk.width, chunk.channels)
 
-            # Forward the chunk as-is to the upstream STT.
             if self._upstream_open:
-                try:
-                    await self._upstream_client.write_event(  # type: ignore[union-attr]
-                        AudioChunk(
-                            audio=chunk.audio,
-                            rate=chunk.rate,
-                            width=chunk.width,
-                            channels=chunk.channels,
-                        ).event()
-                    )
-                except Exception:
-                    _LOGGER.exception("[%s] Upstream write failed", sid)
-                    self._upstream_failed = True
-                    self._upstream_open = False
+                await self._forward_upstream(chunk)
 
         # --- Streaming-Verify: early probe ---
         # After ~1.5 s of 16 kHz/16-bit audio (48000 bytes) we have
@@ -534,7 +533,15 @@ class MurdockHandler(AsyncEventHandler):
         self._buffered_mode = self.context.get_stt_backend() in ("voxtral", "openai", "ha")
         self._abort_after_sec = self.context.get_silence_abort_sec()
         self._early_reject_on = bool(self.context.get_enable_early_reject())
-        self._skip_bytes = int(self.context.get_skip_leading_seconds() * 16000 * 2)
+        self._skip_bytes = window_bytes(self.context.get_skip_leading_seconds())
+        self._chime_spans = None
+        self._chime_hold = (
+            bytearray()
+            if self._skip_bytes > 0
+            and self.context.vad is not None
+            and not self._buffered_mode
+            else None
+        )
         self._audio_buffer = bytearray()
         self._responded = False
         self._stream_start = time.monotonic()
@@ -632,6 +639,140 @@ class MurdockHandler(AsyncEventHandler):
                 and not self._upstream_transcript.done()
             ):
                 self._upstream_transcript.set_result("")
+
+    async def _forward_upstream(self, chunk: AudioChunk) -> None:
+        """Pass a chunk on to the upstream STT, the chime window first.
+
+        The first ``skip_leading_seconds`` wait in a hold until the window
+        is complete, then go up with the chime silenced. A streaming engine
+        starts that much later; a one-shot engine decodes after AudioStop
+        anyway, so for it the hold costs nothing.
+        """
+        hold = self._chime_hold
+        if hold is None:
+            await self._write_upstream(chunk.audio)
+            return
+        if (chunk.rate, chunk.width, chunk.channels) != (16000, 2, 1):
+            # The window is measured in 16 kHz mono samples; any other
+            # stream goes up as it is.
+            self._chime_hold = None
+            self._chime_spans = []
+            await self._write_upstream(bytes(hold) + chunk.audio)
+            return
+        hold.extend(chunk.audio)
+        if len(hold) >= self._skip_bytes:
+            await self._release_chime_hold()
+
+    async def _release_chime_hold(self) -> None:
+        """Send the held start of the stream upstream, chime silenced."""
+        hold = self._chime_hold
+        if hold is None:
+            return
+        self._chime_hold = None
+        head = bytes(hold)
+        window = head[:self._skip_bytes]
+        spans = await self._find_chime(window)
+        await self._write_upstream(silence(window, spans) + head[len(window):])
+
+    async def _write_upstream(self, audio: bytes) -> None:
+        if not audio or not self._upstream_open or self._upstream_client is None:
+            return
+        try:
+            await self._upstream_client.write_event(
+                AudioChunk(
+                    audio=audio,
+                    rate=self._audio_rate,
+                    width=self._audio_width,
+                    channels=self._audio_channels,
+                ).event()
+            )
+        except Exception:
+            _LOGGER.exception("[%s] Upstream write failed", self._session_id)
+            self._upstream_failed = True
+            self._upstream_open = False
+
+    async def _find_chime(self, window: bytes) -> list:
+        """What to silence in the chime window, decided once per session."""
+        if self._chime_spans is not None:
+            return self._chime_spans
+        if not window:
+            # Nothing went up the stream (it never opened, or the run was
+            # a training); the recording decides later.
+            return []
+        spans: list = []
+        vad = self.context.vad
+        if vad is not None:
+            try:
+                spans = await asyncio.to_thread(find_chime, window, vad)
+            except Exception:
+                _LOGGER.debug(
+                    "[%s] VAD on the chime window failed", self._session_id,
+                    exc_info=True,
+                )
+        self._chime_spans = spans
+        if spans:
+            _LOGGER.info(
+                "[%s] Chime window: %.2fs of %.2fs silenced for speech-to-text",
+                self._session_id, silenced_seconds(spans), len(window) / 32000,
+            )
+        return spans
+
+    def _silence_chime(self, audio_16k: bytes) -> bytes:
+        """``audio_16k`` as the transcription engines hear it.
+
+        Only the command as recorded lines up with the chime window; a
+        trimmed command has lost everything but the speaker's words.
+        """
+        if not self._chime_spans or not audio_16k or self._trimmed:
+            return audio_16k
+        return silence(audio_16k, self._chime_spans)
+
+    async def _stt_copy(self, audio_16k: bytes) -> bytes:
+        """The chime-free copy for the transcription engines.
+
+        On the streaming path the window was judged as it went upstream; a
+        buffered engine gets the same treatment here, from the recording.
+        """
+        if audio_16k and not self._trimmed and self._skip_bytes > 0:
+            await self._find_chime(audio_16k[:self._skip_bytes])
+        return self._silence_chime(audio_16k)
+
+    async def _nothing_said(self, audio_16k: bytes) -> bool:
+        """Whether a run that ended before the silence probe held no speech.
+
+        The probe looks once, after ``silence_abort_sec``, and a run that
+        held only the chime is over in a second. The same rule and floor
+        apply here, to the run with its chime silenced. A whisper, which
+        Silero barely hears, is never taken for silence.
+        """
+        vad = self.context.vad
+        if (
+            not audio_16k
+            or vad is None
+            or self._silence_probed
+            or self._abort_after_sec <= 0
+        ):
+            return False
+        heard = await self._stt_copy(audio_16k)
+        try:
+            result = await asyncio.to_thread(vad.analyze_pcm, heard)
+        except Exception:
+            _LOGGER.debug("[%s] Speech check failed", self._session_id, exc_info=True)
+            return False
+        floor = self.context.get_silence_abort_floor()
+        if result.speech_seconds > floor:
+            return False
+        try:
+            features = await asyncio.to_thread(self.context.detect_whisper, audio_16k)
+        except Exception:
+            features = None
+        if features is not None and getattr(features, "is_whisper", False):
+            return False
+        _LOGGER.info(
+            "[%s] NO SPEECH in the whole %.1fs run (%.2fs detected, floor %.2fs)",
+            self._session_id, len(audio_16k) / 32000, result.speech_seconds, floor,
+        )
+        return True
 
     async def _read_upstream_transcript(self) -> None:
         """Resolve the transcript from upstream, ignoring interim results.
@@ -1060,13 +1201,15 @@ class MurdockHandler(AsyncEventHandler):
         speech = b""
         if self.context.vad is not None:
             try:
-                result = await asyncio.to_thread(self.context.vad.analyze_pcm, head)
+                segments = await asyncio.to_thread(
+                    speech_in_window, head, self.context.vad
+                )
             except Exception:
                 _LOGGER.debug("[%s] VAD on the chime window failed", self._session_id, exc_info=True)
                 return audio_16k
             speech = b"".join(
                 head[int(start * 16000) * 2:int(end * 16000) * 2]
-                for start, end in result.segments
+                for start, end in segments
             )
         verify_audio = speech + audio_16k[skip_bytes:]
         if len(verify_audio) < int(self.context.settings.min_verify_seconds * 16000) * 2:
@@ -1511,6 +1654,7 @@ class MurdockHandler(AsyncEventHandler):
         canonicalization maps whatever is left onto real entity names.
         User-written rules therefore always win over a fuzzy match.
         """
+        audio_16k = await self._stt_copy(audio_16k)
         transcript = await self._transcribe_and_correct(audio_16k)
         corrected, replacements = await asyncio.to_thread(
             self.context.canonicalize_transcript, transcript
@@ -1829,6 +1973,8 @@ class MurdockHandler(AsyncEventHandler):
 
         # Tell upstream that the audio stream is complete (Wyoming path only).
         if not self._is_voxtral:
+            # A run shorter than the chime window is still in the hold.
+            await self._release_chime_hold()
             try:
                 if self._upstream_open and self._upstream_client is not None:
                     self._audio_stop_sent = True
@@ -1894,9 +2040,15 @@ class MurdockHandler(AsyncEventHandler):
             self._log_total_latency("blocked-early-reject")
             return
 
-        # The user called it off. Nothing downstream should run: no
-        # embedding, no gates, no transcript. An empty result is what
-        # tells Home Assistant to drop the turn.
+        # Nobody spoke, or nothing but the chime was heard. Nothing
+        # downstream should run: no embedding, no gates, no transcript. An
+        # empty result is what tells Home Assistant to drop the turn.
+        if (
+            not self._no_speech
+            and not self._cancelled
+            and await self._nothing_said(audio_16k)
+        ):
+            self._no_speech = True
         if self._no_speech and not self._cancelled:
             _LOGGER.info("[%s] NO SPEECH — dropping the turn", sid)
             await self._send_transcript_to_satellite("", label="no-speech")
@@ -2552,6 +2704,7 @@ class MurdockHandler(AsyncEventHandler):
             asyncio.create_task(self._log_late_main(event_id, self._late_main))
             self._late_main = None
         self._spawn_trim_comparison(event_id)
+        audio_16k = self._silence_chime(audio_16k)
         if not audio_16k:
             return
         shadows = self.context.get_shadow_services()
@@ -2666,7 +2819,9 @@ class MurdockHandler(AsyncEventHandler):
             return
         if keep <= 0:
             return
-        upload = self._prepared_audio
+        # What the engines heard: conditioned for a cloud service, and
+        # with the chime silenced for every one of them.
+        upload = self._prepared_audio or self._silence_chime(mic)
         trim_result = getattr(self, "_trim", None)
         trimmed = trim_result.audio if trim_result is not None and trim_result.applied else None
         log = self.context.recognition

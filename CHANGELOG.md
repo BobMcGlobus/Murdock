@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### The chime no longer reaches speech-to-text
+
+A satellite's microphone hears its own wake chime. On a Voice PE that is a
+tone burst of 0.25–0.4 s around 2 kHz, peaking at up to 92 % of full
+scale, louder than the voice after it. The speaker check has always left
+it out, but the transcription engines got it whole. A run that held
+nothing but the chime came back from Parakeet as "Yeah." or "Hold it.",
+and the conversation agent answered that.
+
+- Inside the chime window (Settings → "Chime window"), everything that is
+  not speech is now silenced for every transcription engine: main,
+  fallbacks and shadows. On the streaming Wyoming path Murdock holds the
+  window back until it is complete, then sends it on with the chime
+  silenced. A one-shot engine such as Parakeet decodes after the audio
+  ends anyway, so this adds no wait. A streaming engine starts that much
+  later. The recognition log keeps this copy as "upload" next to the
+  microphone's own, so the two can be compared.
+- Silero calls the loudest 64 ms of the Voice PE's chime speech. In the
+  chime window a speech segment now counts only if it lasts at least
+  0.15 s or runs on past the window. The speaker check uses the same rule,
+  so that blip no longer reaches the voiceprint either.
+- A run that ends before "Give up after silence" has looked is checked
+  when it ends: with the chime silenced, if it holds no more speech than
+  that setting's floor, the turn is dropped as "No speech" instead of
+  being transcribed. A whisper is never taken for silence. With "Give up
+  after silence" at 0 nothing changes.
+
 ### Collect a wake word without checking it
 
 A satellite sends the wake word audio only when Murdock lists every wake

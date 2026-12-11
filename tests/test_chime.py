@@ -1,0 +1,337 @@
+"""The satellite's chime, kept away from the transcription engines.
+
+On 2026-12-10 a run that held only the Voice PE's chime went to Parakeet,
+which answered "Yeah."; the conversation agent then replied to that.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+
+import numpy as np
+from wyoming.audio import AudioChunk, AudioStart
+
+from murdock.config import Settings
+from murdock.core.chime import (
+    MIN_SPEECH_SECONDS,
+    find_chime,
+    quiet_spans,
+    silence,
+    speech_in_window,
+)
+from murdock.core.context import AppContext
+from murdock.core.db import open_db
+from murdock.core.recognition_log import OUTCOME_NO_SPEECH, RecognitionLog
+from test_transcript_audio import (
+    CHIME,
+    JONAS,
+    _gap,
+    _heard,
+    _pcm,
+    _run,
+    _samples,
+    _seconds_of,
+    _setup,
+    _tone,
+)
+from wyoming_murdock.handler import MurdockHandler
+
+_RATE = 16000
+
+
+class _Segments:
+    """A VAD that reports the segments it was given."""
+
+    def __init__(self, *segments):
+        self.segments = list(segments)
+
+    def analyze_pcm(self, pcm):
+        return SimpleNamespace(
+            segments=self.segments,
+            speech_seconds=sum(e - s for s, e in self.segments),
+        )
+
+
+class _SileroLike:
+    """What Silero makes of a Voice PE chime: its loudest 64 ms are speech.
+
+    Jonas is speech wherever he is; the rest of the chime is not.
+    """
+
+    def analyze_pcm(self, pcm):
+        s = _samples(pcm)
+        segments = []
+        chime = np.flatnonzero(s == CHIME)
+        if chime.size:
+            start = chime[0] / _RATE + 0.032
+            segments.append((start, start + 0.064))
+        run = None
+        for i in range(len(s) + 1):
+            jonas = i < len(s) and s[i] == JONAS
+            if jonas and run is None:
+                run = i
+            elif not jonas and run is not None:
+                segments.append((run / _RATE, i / _RATE))
+                run = None
+        return SimpleNamespace(
+            segments=sorted(segments),
+            speech_seconds=sum(e - st for st, e in segments),
+        )
+
+
+# --- what counts as speech in the window ---------------------------------
+
+
+def test_the_blip_silero_hears_in_a_chime_is_not_speech():
+    # Measured on the Voice PE's chime: 0.032–0.096 s at 0.89 and 0.53.
+    window = b"\x00" * int(0.3 * _RATE) * 2
+    assert speech_in_window(window, _Segments((0.032, 0.096))) == []
+    assert find_chime(window, _Segments((0.032, 0.096))) == [(0, len(window))]
+
+
+def test_a_word_cut_off_by_the_windows_edge_is_speech():
+    window = b"\x00" * int(0.3 * _RATE) * 2
+    # 32 ms windows: the last one ends at 0.288 s, short of 0.3 s.
+    assert speech_in_window(window, _Segments((0.256, 0.288))) == [(0.256, 0.288)]
+
+
+def test_a_word_inside_the_window_is_speech():
+    window = b"\x00" * int(0.5 * _RATE) * 2
+    word = (0.1, 0.1 + MIN_SPEECH_SECONDS)
+    assert speech_in_window(window, _Segments(word)) == [word]
+    assert find_chime(window, _Segments(word)) == [(0, 3200), (8000, len(window))]
+
+
+def test_everything_around_the_speech_is_quiet():
+    assert quiet_spans(1000, []) == [(0, 1000)]
+    assert quiet_spans(16000, [(0.0, 0.5)]) == []
+    assert quiet_spans(16000, [(0.1, 0.2), (0.15, 0.3)]) == [(0, 3200), (9600, 16000)]
+
+
+def test_silencing_keeps_the_length_and_the_rest():
+    audio = bytes(range(1, 101))
+    out = silence(audio, [(10, 20), (90, 200)])
+    assert len(out) == len(audio)
+    assert out[10:20] == bytes(10) and out[90:] == bytes(10)
+    assert out[:10] == audio[:10] and out[20:90] == audio[20:90]
+    assert silence(audio, []) is audio
+
+
+# --- the stream to a Wyoming engine ---------------------------------------
+
+
+class _Upstream:
+    def __init__(self, handler):
+        self.handler = handler
+        self.writes: list[tuple[int, bytes]] = []
+
+    async def write_event(self, event):
+        chunk = AudioChunk.from_event(event)
+        self.writes.append((self.handler._chunk_count, chunk.audio))
+
+
+def _streaming(tmp_path, *, window=0.3):
+    ctx = AppContext(
+        settings=Settings(), db=open_db(tmp_path / "m.db"), embedder=None,
+        vad=_SileroLike(), speakers=SimpleNamespace(list_speakers=lambda: []),
+        unknown=None, ha=None, mqtt=None, recognition=None,
+    )
+    ctx.stt_services.create("Parakeet", "wyoming", {"uri": "tcp://parakeet:10300"})
+    ctx.set_skip_leading_seconds(window)
+    handler = MurdockHandler(
+        SimpleNamespace(upstream_uri="tcp://unused:1"), ctx,
+        SimpleNamespace(), SimpleNamespace(),
+    )
+    upstream = _Upstream(handler)
+
+    async def _open(rate, width, channels):
+        handler._upstream_client = upstream
+        handler._upstream_open = True
+
+    handler._open_upstream = _open
+    return handler, upstream
+
+
+def _stream(handler, pcm: bytes, *, rate=16000, channels=1, chunk=320):
+    async def go():
+        await handler.handle_event(
+            AudioStart(rate=rate, width=2, channels=channels).event()
+        )
+        for i in range(0, len(pcm), chunk):
+            await handler.handle_event(
+                AudioChunk(rate=rate, width=2, channels=channels,
+                           audio=pcm[i:i + chunk]).event()
+            )
+    asyncio.run(go())
+
+
+def test_the_engine_hears_the_window_once_it_is_complete(tmp_path):
+    handler, upstream = _streaming(tmp_path)
+    pcm = _pcm(_tone(CHIME, 0.25), _gap(0.05), _tone(JONAS, 1.0))
+    _stream(handler, pcm)
+
+    (when, head), *rest = upstream.writes
+    # Nothing went up before the 30th 10 ms chunk completed the window,
+    # and then all of it at once, chime silenced.
+    assert when == 30
+    assert head == bytes(int(0.3 * _RATE) * 2)
+    # After the window the stream is live, chunk for chunk, untouched.
+    assert [n for n, _ in rest] == list(range(31, 31 + len(rest)))
+    assert head + b"".join(a for _, a in rest) == _heard(pcm, 0.3)
+    assert b"".join(a for _, a in rest) == pcm[int(0.3 * _RATE) * 2:]
+
+
+def test_speech_in_the_window_reaches_the_engine(tmp_path):
+    handler, upstream = _streaming(tmp_path)
+    pcm = _pcm(_tone(CHIME, 0.15), _gap(0.05), _tone(JONAS, 1.0))
+    _stream(handler, pcm)
+    sent = b"".join(a for _, a in upstream.writes)
+    assert _seconds_of(JONAS, sent) == 1.0
+    assert _seconds_of(CHIME, sent) == 0
+
+
+def test_a_stream_in_another_format_goes_up_as_it_is(tmp_path):
+    handler, upstream = _streaming(tmp_path)
+    pcm = _pcm(_tone(CHIME, 0.3), _tone(JONAS, 0.3))
+    _stream(handler, pcm, rate=48000)
+    assert b"".join(a for _, a in upstream.writes) == pcm
+    assert upstream.writes[0][0] == 1
+
+
+def test_no_window_no_hold(tmp_path):
+    handler, upstream = _streaming(tmp_path, window=0.0)
+    pcm = _pcm(_tone(CHIME, 0.3), _tone(JONAS, 0.3))
+    _stream(handler, pcm)
+    assert upstream.writes[0] == (1, pcm[:320])
+    assert b"".join(a for _, a in upstream.writes) == pcm
+
+
+def test_a_run_shorter_than_the_window_goes_up_at_its_end(tmp_path):
+    handler, upstream = _streaming(tmp_path, window=0.5)
+    pcm = _pcm(_tone(CHIME, 0.2), _tone(JONAS, 0.2))
+    _stream(handler, pcm)
+    assert upstream.writes == []
+
+    async def stop():
+        await handler._release_chime_hold()
+    asyncio.run(stop())
+    [(_, sent)] = upstream.writes
+    assert sent == _pcm(_gap(0.2), _tone(JONAS, 0.2))
+
+
+def test_without_a_stream_the_recording_decides(tmp_path):
+    """The main never connected: the fallback still must not hear the chime."""
+    handler, upstream = _streaming(tmp_path)
+
+    async def _fail(rate, width, channels):
+        handler._upstream_failed = True
+
+    handler._open_upstream = _fail
+    pcm = _pcm(_tone(CHIME, 0.25), _gap(0.05), _tone(JONAS, 1.0))
+    _stream(handler, pcm)
+
+    async def finish():
+        await handler._release_chime_hold()
+        return await handler._stt_copy(pcm)
+
+    assert asyncio.run(finish()) == _heard(pcm, 0.3)
+    assert upstream.writes == []
+
+
+def test_the_log_keeps_what_the_engine_heard(tmp_path):
+    db = open_db(tmp_path / "h.db")
+    log = RecognitionLog(db)
+    ctx = AppContext(
+        settings=Settings(), db=db, embedder=None, vad=None,
+        speakers=None, unknown=None, ha=None, mqtt=None, recognition=log,
+    )
+    ctx.stt_services.create("Parakeet", "wyoming", {"uri": "tcp://p:1"})
+    handler = MurdockHandler(
+        SimpleNamespace(upstream_uri="tcp://unused:1"), ctx,
+        SimpleNamespace(), SimpleNamespace(),
+    )
+    event_id = log.record(session_id="s", satellite_id="wz", duration_sec=1.0,
+                          outcome="match")
+    mic = _pcm(_tone(CHIME, 0.3), _tone(JONAS, 0.7))
+    handler._session_audio = mic
+    handler._chime_spans = [(0, 9600)]
+
+    async def scenario():
+        handler._store_event_audio(event_id)
+        await asyncio.sleep(0.05)
+
+    asyncio.run(scenario())
+    assert log.get_audio(event_id, "mic")[0] == mic
+    assert log.get_audio(event_id, "upload")[0] == _heard(mic, 0.3)
+
+
+# --- a run with nothing but the chime ---------------------------------------
+
+
+def test_a_run_of_only_the_chime_is_no_speech(tmp_path):
+    s = _setup(tmp_path)
+    _run(s.handler, _pcm(_tone(CHIME, 0.3), _gap(0.7)))
+    assert s.sent == [""]
+    assert s.engine.audio == [] and s.fallback.audio == []
+    [event] = s.handler.context.recognition.list_events(limit=1)
+    assert event.outcome == OUTCOME_NO_SPEECH
+
+
+def test_the_blip_alone_is_not_enough_to_answer(tmp_path):
+    s = _setup(tmp_path)
+    s.handler.context.vad = _SileroLike()
+    s.handler.context.set_skip_leading_seconds(0.3)
+    _run(s.handler, _pcm(_tone(CHIME, 0.3), _gap(0.7)))
+    assert s.sent == [""]
+    assert s.engine.audio == []
+
+
+def test_a_short_word_after_the_chime_is_answered(tmp_path):
+    s = _setup(tmp_path, extraction=False)
+    pcm = _pcm(_tone(CHIME, 0.3), _gap(0.2), _tone(JONAS, 0.3), _gap(0.4))
+    _run(s.handler, pcm)
+    assert s.sent == ["Licht an"]
+    assert s.engine.audio == [_heard(pcm)]
+
+
+def test_a_whisper_is_never_taken_for_silence(tmp_path):
+    s = _setup(tmp_path, extraction=False)
+    s.handler.context.detect_whisper = lambda audio: SimpleNamespace(
+        score=0.9, rms=0.01, is_whisper=True, voiced_ratio=0.2,
+    )
+    s.handler.context.classify_voice_style = lambda *a, **kw: "whispered"
+    _run(s.handler, _pcm(_tone(CHIME, 0.3), _gap(1.2)))
+    assert s.sent == ["Licht an"]
+
+
+def test_with_silence_abort_off_every_run_is_transcribed(tmp_path):
+    s = _setup(tmp_path, extraction=False)
+    s.handler.context.set_silence_abort_sec(0)
+    _run(s.handler, _pcm(_tone(CHIME, 0.3), _gap(1.2)))
+    assert s.sent == ["Licht an"]
+
+
+def test_a_run_the_probe_already_judged_is_not_judged_again(tmp_path):
+    s = _setup(tmp_path, extraction=False)
+    s.handler._silence_probed = True
+    _run(s.handler, _pcm(_tone(CHIME, 0.3), _gap(1.2)))
+    assert s.sent == ["Licht an"]
+
+
+# --- the speaker check ------------------------------------------------------
+
+
+def test_the_speaker_check_drops_the_blip_too():
+    head = _pcm(_tone(CHIME, 0.3))
+    rest = _pcm(_tone(JONAS, 1.5))
+    fake = SimpleNamespace(
+        _session_id="s",
+        context=SimpleNamespace(
+            vad=_SileroLike(),
+            get_skip_leading_seconds=lambda: 0.3,
+            settings=SimpleNamespace(min_verify_seconds=1.0),
+        ),
+    )
+    verify = asyncio.run(MurdockHandler._drop_chime(fake, head + rest))
+    assert verify == rest
