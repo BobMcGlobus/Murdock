@@ -238,14 +238,12 @@ the threshold when any player in the active satellite's room is playing.
 ### Enrolling speakers
 
 **Train over your voice satellite (no microphone needed):** just talk to
-your satellite. Every utterance is captured to the **Unknown voices**
-tab, where you can assign it to a speaker — existing or new (the speaker
-is created on assign). Blocked entries in the **Recognition log** also
-get an **Add to speaker** button that does the same in one click. This is
-the path to use in the Home Assistant add-on, where the browser
-microphone isn't available (see note below). You can also pre-create an
-empty speaker under **Speakers → Create speaker (no samples)** and fill
-it from the pipeline later.
+your satellite. Every command shows up in the **History**. Open one with
+an unknown voice and say whose it is, somebody you know already or a new
+person: the recording becomes a voice sample of theirs. This is the path
+to use in the Home Assistant add-on, where the browser microphone isn't
+available (see note below). You can also add a person without samples
+under **People** and teach their voice from the history later.
 
 **Web UI recording / upload:** record 3–5 samples of 5 s each per
 speaker in your browser, or upload audio files (WAV, MP3, M4A, OGG,
@@ -335,7 +333,7 @@ What it adds over MQTT alone:
    Ingress alone is not enough — it only serves the browser.
 3. Restart Home Assistant, then *Settings → Devices & Services → Add
    integration → Murdock*. Enter `http://<ha-host>:8099` and the API
-   token from Murdock's Web UI (Settings → Home Assistant → API
+   token from Murdock's Web UI (More → Home Assistant → API
    access); the flow tests the connection and offers the satellite IDs
    Murdock has already seen.
 4. Map each satellite ID to its `assist_satellite` entity. This mapping
@@ -385,7 +383,7 @@ request is accepted if it comes from:
 
 The token is generated on first start into `<data_dir>/api_token`
 (`./data/api_token` with docker compose) or set with `API_TOKEN`. The Web
-UI shows it under Settings → Home Assistant → API access and can
+UI shows it under More → Home Assistant → API access and can
 regenerate it. No CORS headers are sent. Only the Web UI page, its static
 files, `/api/health`, `/api/auth/login` and `/api/auth/status` are
 public.

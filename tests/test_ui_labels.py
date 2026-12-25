@@ -46,6 +46,19 @@ def test_both_locales_define_the_same_keys():
     assert not (de - en), f"only in DE: {sorted(de - en)[:10]}"
 
 
+def test_every_text_the_page_asks_for_exists():
+    """A key nobody defined shows up on the page as itself."""
+    i18n = (_UI / "i18n.js").read_text(encoding="utf-8")
+    defined = set(re.findall(r'\n\s+"([^"]+)":', i18n))
+    html = (_UI / "index.html").read_text(encoding="utf-8")
+    asked = set(re.findall(r'data-i18n(?:-\w+)?="([^"]+)"', html))
+    # Keys put together at run time end in a dot or an underscore.
+    script = (_UI / "app.js").read_text(encoding="utf-8")
+    asked |= set(re.findall(r'\bt\(\s*"([\w.-]*\w)"\s*[,)]', script))
+    assert len(asked) > 300, "the pattern no longer finds the keys"
+    assert not (asked - defined), f"not defined: {sorted(asked - defined)}"
+
+
 def _tag_stream(html: str):
     """Positions of every form/details boundary, in document order."""
     import re

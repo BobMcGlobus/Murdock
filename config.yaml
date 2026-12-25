@@ -80,7 +80,7 @@ options:
 schema:
   # The STT options below only seed the first speech-to-text service on
   # the first start of 0.11 or later (or a fresh install). From then on,
-  # services are managed in the web UI under Settings → Transcription,
+  # services are managed in the web UI under More → Speech to text,
   # and changing these options has no effect.
   #
   # STT backend: "upstream" proxies to a Wyoming STT container, "voxtral"
@@ -118,7 +118,7 @@ schema:
   # Experimental, Home Assistant 2026.12+ with Labs "Next-generation
   # voice": Murdock is the Voice Support app. It answers Home Assistant's
   # voice runs on port 10900, checks the wake word with the cascade set up
-  # in the Web UI (Experimental → Wake word check), finds where the command
+  # in the Web UI (More → Wake words), finds where the command
   # ends with Silero, and keeps the wake word audio for speaker
   # recognition. No Voice Support app needs to run. Point the Voice support
   # integration at this add-on to use it.

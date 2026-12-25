@@ -229,11 +229,13 @@ class RecognitionLog:
         outcome: Optional[str] = None,
         speaker: Optional[str] = None,
     ) -> List[RecognitionEvent]:
+        """The newest events. ``outcome`` may name several, comma-separated."""
         clauses: List[str] = []
         params: List = []
         if outcome:
-            clauses.append("outcome = ?")
-            params.append(outcome)
+            wanted = outcome.split(",")
+            clauses.append(f"outcome IN ({', '.join('?' * len(wanted))})")
+            params.extend(wanted)
         if speaker:
             clauses.append("matched_speaker = ?")
             params.append(speaker)

@@ -124,7 +124,7 @@ class ApiAuth:
         _write_private(self._token_path, token + "\n")
         _LOGGER.info(
             "Generated an API token in %s (shown in the Web UI under "
-            "Settings → Home Assistant → API access)", self._token_path,
+            "More → Home Assistant → API access)", self._token_path,
         )
         return token
 

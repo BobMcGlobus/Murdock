@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Connect to Murdock",
-        "description": "Address of the Murdock proxy. The add-on serves it on port 8099 — publish that port under the add-on's Network options first. The API token is shown in Murdock's Web UI under Settings → Home Assistant → API access.",
+        "description": "Address of the Murdock proxy. The add-on serves it on port 8099 — publish that port under the add-on's Network options first. The API token is shown in Murdock's Web UI under More → Home Assistant → API access.",
         "data": {
           "base_url": "Base URL",
           "token": "API token"
@@ -29,7 +29,7 @@
       },
       "reauth_confirm": {
         "title": "Re-enter the API token",
-        "description": "Murdock at {url} refused the stored token. Enter the token from Murdock's Web UI (Settings → Home Assistant → API access).",
+        "description": "Murdock at {url} refused the stored token. Enter the token from Murdock's Web UI (More → Home Assistant → API access).",
         "data": {
           "token": "API token"
         }

@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from murdock.core.context import AppContext
 from murdock.core.trimming import HOP_SECONDS, WINDOW_SECONDS
+from murdock.core.wake_review import open_runs
 
 from .deps import get_context
 
@@ -148,6 +149,15 @@ async def label_last(body: LabelLastIn, ctx: AppContext = Depends(get_context)):
     if labelled is None:
         raise HTTPException(status_code=404, detail="no recent wake word to label")
     return labelled
+
+
+@router.get("/review")
+async def review(ctx: AppContext = Depends(get_context)):
+    """How many recorded wake words Murdock was unsure of still wait for
+    somebody to say whether they were meant."""
+    proxy = _proxy(ctx)
+    clips = {path.name for path in proxy.runs_dir.glob("*.wav")} if proxy.runs_dir else set()
+    return {"open": len(open_runs(proxy.history(), clips))}
 
 
 @router.get("/report")

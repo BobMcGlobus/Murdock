@@ -61,6 +61,36 @@ so, that satellite's runs are recordings:
 API: `GET/POST/DELETE /api/wake/training`, `DELETE
 /api/wake/training/{id}`, `GET /api/wake/training/{id}/audio/{name}`.
 
+### A web interface for the phone
+
+The Web UI is rebuilt for a phone held in one hand. On a 375 px screen the
+old one was 685 px wide, two of its tabs were out of reach, and 64
+commands filled 25 screens. Now nothing sticks out from 360 px up, buttons
+are at least 44 px high, and the same 64 commands fit on about 5 screens.
+
+- Five places instead of tabs: Home, History, Review, People and More. A
+  bar at the bottom on a phone, a side bar on a computer. Every page has
+  an address of its own (`#history`, `#more/wake`), so the browser's back
+  button works.
+- **Home** is made of things to tap: the last command, wake words to
+  review, what was recognised in the last 24 hours, the people, and the
+  state of the services. Setup steps are listed only while they are open.
+- **History** (before: Recognition log) shows one line per command: what
+  was said, by whom, where and when. Tapping it tells in plain words why
+  it ended that way and shows the recordings, how each service understood
+  it, and the technical details. Whose voice an unknown command was is
+  answered right there.
+- **More** holds what used to be spread over Settings and Experimental:
+  Wake words (before: Experimental → Wake word check), Speech to text,
+  Voice recognition, Home Assistant, History and recordings (how many
+  recordings to keep, statistics, clear), System and Experimental.
+- Nothing is lost: every setting and function is still there.
+
+API: `GET /api/recognition` takes several outcomes, comma-separated
+(`outcome=blocked-tv-noise,blocked-no-match`). `GET /api/wake/review`
+counts the recorded wake words Murdock was unsure of and nobody has
+labelled yet; judging them in the Web UI comes next.
+
 ## 0.15.0
 
 ### A wake word check of its own (experimental)

@@ -66,7 +66,7 @@ class ClearedOut(BaseModel):
 @router.get("", response_model=RecognitionListOut)
 async def list_events(
     limit: int = Query(default=100, ge=1, le=1000),
-    outcome: Optional[str] = Query(default=None),
+    outcome: Optional[str] = Query(default=None, description="One or several, comma-separated"),
     speaker: Optional[str] = Query(default=None),
     ctx: AppContext = Depends(get_context),
 ) -> RecognitionListOut:

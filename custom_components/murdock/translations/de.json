@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Mit Murdock verbinden",
-        "description": "Adresse des Murdock-Proxys. Das Add-on stellt ihn auf Port 8099 bereit — gib den Port zuvor in den Netzwerk-Optionen des Add-ons frei. Das API-Token steht in Murdocks Weboberfläche unter Einstellungen → Home Assistant → API-Zugang.",
+        "description": "Adresse des Murdock-Proxys. Das Add-on stellt ihn auf Port 8099 bereit — gib den Port zuvor in den Netzwerk-Optionen des Add-ons frei. Das API-Token steht in Murdocks Weboberfläche unter Mehr → Home Assistant → API-Zugang.",
         "data": {
           "base_url": "Basis-URL",
           "token": "API-Token"
@@ -29,7 +29,7 @@
       },
       "reauth_confirm": {
         "title": "API-Token erneut eingeben",
-        "description": "Murdock unter {url} hat das gespeicherte Token abgelehnt. Gib das Token aus Murdocks Weboberfläche ein (Einstellungen → Home Assistant → API-Zugang).",
+        "description": "Murdock unter {url} hat das gespeicherte Token abgelehnt. Gib das Token aus Murdocks Weboberfläche ein (Mehr → Home Assistant → API-Zugang).",
         "data": {
           "token": "API-Token"
         }

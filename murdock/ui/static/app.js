@@ -3,10 +3,17 @@
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => [...document.querySelectorAll(sel)];
 
-const statusEl = $("#status");
+// A short message above the navigation. Errors stay longer.
+let toastTimer = null;
 function setStatus(msg, kind = "") {
-    statusEl.textContent = msg;
-    statusEl.className = "status " + kind;
+    // Signed out, the sign-in card says all there is to say.
+    if (document.body.classList.contains("auth-required")) return;
+    const toast = $("#toast");
+    toast.textContent = msg;
+    toast.className = "toast " + kind;
+    toast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toast.hidden = true; }, kind === "err" ? 8000 : 4000);
 }
 
 // API base URL — normally empty (direct access). Home Assistant ingress
@@ -49,120 +56,333 @@ async function api(path, options = {}) {
     return res;
 }
 
-// --- i18n setup --------------------------------------------------------------
+// --- Language ---------------------------------------------------------------
 
-// Language selector: wire the <select> in the header.
 const langSelector = $("#lang-selector");
-if (langSelector) {
-    langSelector.value = I18N.preference();
-    langSelector.addEventListener("change", () => {
-        I18N.setLocale(langSelector.value);
-        // Re-render dynamic content that's already on screen.
-        const activeTab = $(".tab-btn.active");
-        if (activeTab) {
-            const tab = activeTab.dataset.tab;
-            if (tab === "speakers") loadSpeakers();
-            if (tab === "settings") loadSettings();
-            if (tab === "recognition") loadRecognition();
-        }
-    });
-}
-// Translate static elements on first load.
+langSelector.value = I18N.preference();
+langSelector.addEventListener("change", () => {
+    I18N.setLocale(langSelector.value);
+    // What scripts have drawn is still in the old language.
+    rolesPromise = null;
+    loadRoles();
+    updateEnrollStyleHint();
+    initMicAvailability();
+    showPage();
+});
 I18N.translatePage();
 
-// --- Overview -------------------------------------------------------------
+// --- Small parts shared by the pages ----------------------------------------
 
-// Ordered by dependency, not importance: a transcription backend is
-// useless without a speaker to recognise, and a speaker is useless if
-// nothing reaches Home Assistant. Somebody following the list top to
-// bottom never hits a step that cannot succeed yet.
-const SETUP_ORDER = ["stt", "speakers", "samples", "delivery", "first_recognition"];
+function icon(name) {
+    return `<svg class="icon" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
+}
+
+// A row that leads somewhere: symbol, title, a line below it. `sub` is HTML,
+// `state` the dot on the symbol: "ok", "warn" or "off".
+function linkRow({ href, lead, title, sub = "", state = "", wraps = false }) {
+    return `<a class="entry${wraps ? " wraps" : ""}" href="${href}">
+        <span class="entry-lead">${icon(lead)}${state ? `<span class="state ${state}"></span>` : ""}</span>
+        <span class="entry-main">
+            <span class="entry-title">${escapeHtml(title)}</span>
+            <span class="entry-sub">${sub}</span>
+        </span>
+        <span class="entry-trail">${icon("next")}</span>
+    </a>`;
+}
+
+// One colour per person, in the log, the people list and the voice map. No
+// red among them: red means blocked.
+const PERSON_COLORS = [
+    "#3d70d8", "#2b8455", "#a0660f", "#8453d8", "#1d8093",
+    "#bf4387", "#6b7d1f", "#5f63d2", "#b5542a",
+];
+
+function personColor(id) {
+    return PERSON_COLORS[(id - 1) % PERSON_COLORS.length];
+}
+
+function personAvatar(name, cls = "") {
+    const person = CACHED_SPEAKERS.find((s) => s.name === name);
+    const color = person ? ` style="--person:${personColor(person.id)}"` : "";
+    return `<span class="avatar ${cls}"${color} aria-hidden="true">${escapeHtml(name.trim().charAt(0).toUpperCase())}</span>`;
+}
+
+// The room a satellite stands in: the name it announced, else its entity id
+// made readable. German installations end in "_assist_satellit".
+function roomName(id, name = "") {
+    if (name && name !== id) return name;
+    const room = String(id || "").replace(/^assist_satellite\./, "")
+        .replace(/_assist_satellite?$/, "").replace(/_/g, " ").trim();
+    return room.charAt(0).toUpperCase() + room.slice(1);
+}
+
+function samplesText(n) {
+    if (!n) return t("speakers.sample_none");
+    return n === 1 ? t("speakers.sample_one") : t("speakers.sample_count", { n });
+}
+
+function formatNumber(value, digits = 0) {
+    return value.toLocaleString(I18N.locale(), {
+        minimumFractionDigits: digits, maximumFractionDigits: digits,
+    });
+}
+
+function formatPercent(share) {
+    return share.toLocaleString(I18N.locale(), { style: "percent", maximumFractionDigits: 0 });
+}
+
+// Below a second in ms, longer in seconds.
+function formatMs(ms, digits = 2) {
+    if (ms === null || ms === undefined) return "";
+    return ms >= 1000 ? `${formatNumber(ms / 1000, digits)}\u00a0s` : `${Math.round(ms)}\u00a0ms`;
+}
+
+function formatClock(unixSec) {
+    return new Date(unixSec * 1000).toLocaleTimeString(I18N.locale(), {
+        hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+    });
+}
+
+function formatDateTime(unixSec) {
+    return new Date(unixSec * 1000).toLocaleString(I18N.locale(), {
+        dateStyle: "medium", timeStyle: "medium", hourCycle: "h23",
+    });
+}
+
+function formatDay(unixSec) {
+    const midnight = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const day = new Date(unixSec * 1000);
+    const ago = Math.round((midnight(new Date()) - midnight(day)) / 86400000);
+    if (ago === 0) return t("day.today");
+    if (ago === 1) return t("day.yesterday");
+    return day.toLocaleDateString(I18N.locale(), { weekday: "long", day: "numeric", month: "long" });
+}
+
+function formatAgo(unixSec) {
+    const minutes = Math.round((Date.now() / 1000 - unixSec) / 60);
+    if (minutes < 1) return t("day.just_now");
+    const words = new Intl.RelativeTimeFormat(I18N.locale(), { numeric: "auto", style: "short" });
+    if (minutes < 60) return words.format(-minutes, "minute");
+    if (minutes < 60 * 24) return words.format(-Math.round(minutes / 60), "hour");
+    return formatDay(unixSec);
+}
+
+// --- Pages ------------------------------------------------------------------
+//
+// #home, #history, #review, #people and #more. What follows the slash says
+// what the page should show: #history/unknown a filter, #history/63 an entry,
+// #more/system a settings page. Links do the navigating, so the back gesture
+// of a phone works too.
+
+const PAGES = {
+    home: loadHome,
+    history: loadHistory,
+    review: loadReview,
+    people: () => { loadSpeakers(); loadCoach(); },
+    more: loadMore,
+};
+const wideScreen = window.matchMedia("(min-width: 900px)");
+const scrolledTo = {};
+let route = { hash: "", page: "", parts: [] };
+let cameFrom = "";
+let followedLink = false;
+let lastSub = "wake";
+
+function showPage() {
+    const hash = location.hash.slice(1);
+    const [name, ...rest] = hash.split("/").map(decodeURIComponent);
+    const page = Object.keys(PAGES).includes(name) ? name : "home";
+    if (hash !== route.hash) cameFrom = route.hash;
+    route = { hash, page, parts: rest };
+    $$(".page").forEach((el) => el.classList.toggle("active", el.id === "page-" + page));
+    $$(".nav-item").forEach((el) => markCurrent(el, el.dataset.page === page));
+    PAGES[page](...rest);
+    window.scrollTo(0, followedLink ? 0 : scrolledTo[hash] || 0);
+    followedLink = false;
+}
+
+function markCurrent(el, current) {
+    if (current) el.setAttribute("aria-current", "page");
+    else el.removeAttribute("aria-current");
+}
+
+function loadMore(part = "") {
+    const subs = $$("#page-more .sub");
+    const chosen = subs.some((el) => el.dataset.sub === part);
+    if (chosen) lastSub = part;
+    $("#page-more").classList.toggle("has-sub", chosen);
+    subs.forEach((el) => el.classList.toggle("active", el.dataset.sub === lastSub));
+    $$("[data-menu]").forEach((el) => markCurrent(el, el.dataset.menu === lastSub));
+    // On a phone the menu is on its own; next to it, a page is always open.
+    if (!chosen && !wideScreen.matches) return;
+    loadSettings();
+    if (lastSub === "wake") loadWake();
+    if (lastSub === "log") loadRecStats();
+}
+
+document.addEventListener("click", (ev) => {
+    const link = ev.target.closest('a[href^="#"]');
+    if (!link) return;
+    if (link.classList.contains("back") && cameFrom === "more") {
+        // Back to the menu is a step back, not one more step forward.
+        ev.preventDefault();
+        history.back();
+        return;
+    }
+    followedLink = true;
+    // Tapped where you already are: load it again, from the top.
+    if (link.getAttribute("href") === (location.hash || "#home")) showPage();
+});
+
+history.scrollRestoration = "manual";
+window.addEventListener("hashchange", showPage);
+window.addEventListener("scroll", () => { scrolledTo[route.hash] = window.scrollY; }, { passive: true });
+// Turning a tablet must not throw away a half-filled form: only the menu, which
+// has a page next to it from now on, needs loading.
+wideScreen.addEventListener("change", () => {
+    if (route.page === "more" && !route.parts.length) showPage();
+});
+
+// Back in the app after a while: show what happened meanwhile, unless
+// somebody is in the middle of an entry.
+document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    if (route.page === "home") loadHome();
+    if (route.page === "history" && !$(".rec[open]")) loadRecognition();
+});
+
+// --- Home -------------------------------------------------------------------
+
+// In the order they depend on each other: whoever follows the list from the
+// top never meets a step that cannot succeed yet.
+const SETUP_STEPS = [
+    { key: "stt", href: "#more/transcription", lead: "text" },
+    { key: "speakers", href: "#people", lead: "people" },
+    { key: "samples", href: "#people", lead: "voice" },
+    { key: "delivery", href: "#more/homeassistant", lead: "house" },
+    { key: "first_recognition", href: "#history", lead: "wave" },
+];
 
 function renderSetup(status) {
-    const card = $("#setup-card");
-    const list = $("#setup-steps");
-    if (!card || !list) return;
-    // Once everything is done the checklist stops taking up the screen.
-    card.hidden = !!status.setup_complete;
-    if (status.setup_complete) return;
-
-    const byKey = {};
-    (status.setup || []).forEach((s) => { byKey[s.key] = s; });
-    list.innerHTML = SETUP_ORDER.map((key) => {
-        const step = byKey[key];
-        if (!step) return "";
-        const mark = step.done ? "✓" : "○";
-        const cls = step.done ? "done" : "todo";
-        const detail = step.detail
-            ? `<span class="meta">${escapeHtml(t("overview.step_" + key + "_detail", { detail: step.detail }))}</span>`
-            : "";
-        return `<li class="${cls}"><span class="setup-mark">${mark}</span>` +
-               `<span>${escapeHtml(t("overview.step_" + key))}</span> ${detail}</li>`;
+    const done = {};
+    (status.setup || []).forEach((s) => { done[s.key] = s; });
+    const steps = SETUP_STEPS.filter((s) => done[s.key]);
+    const open = steps.filter((s) => !done[s.key].done);
+    $("#setup-card").hidden = !open.length;
+    $("#setup-progress").textContent = t("home.setup_progress", {
+        done: steps.length - open.length, all: steps.length });
+    $("#setup-steps").innerHTML = open.map((s) => {
+        const thin = s.key === "samples" && done.samples.detail;
+        return linkRow({
+            href: s.href, lead: s.lead, wraps: true,
+            title: t("home.step_" + s.key),
+            sub: escapeHtml(thin
+                ? t("home.step_samples_thin", { names: thin })
+                : t(`home.step_${s.key}_hint`)),
+        });
     }).join("");
 }
 
-function renderStatusTiles(status) {
-    const box = $("#status-tiles");
-    if (!box) return;
-    const tiles = [
-        { label: t("overview.tile_speakers"),
-          value: status.speakers,
-          sub: t("overview.tile_samples", { n: status.samples }) },
-        { label: t("overview.tile_recognised"),
-          value: status.matches_24h,
-          sub: t("overview.tile_of_events", { n: status.events_24h }) },
-        { label: t("overview.tile_unknown"),
-          value: status.unknown_24h,
-          sub: t("overview.tile_last_24h") },
-        { label: t("overview.tile_delivery"),
-          value: status.delivery === "none"
-              ? t("overview.delivery_none")
-              : status.delivery.toUpperCase(),
-          sub: t("overview.tile_stt", { backend: status.stt_backend }) },
-    ];
-    box.innerHTML = tiles.map((x) =>
-        `<div class="status-tile"><div class="status-value">${escapeHtml(String(x.value))}</div>` +
-        `<div class="status-label">${escapeHtml(x.label)}</div>` +
-        `<div class="meta">${escapeHtml(x.sub)}</div></div>`
-    ).join("");
-
-    const note = $("#status-note");
-    if (note) {
-        note.textContent = status.last_event_at
-            ? t("overview.last_event", { when: formatTimestamp(status.last_event_at) })
-            : t("overview.no_events_yet");
-    }
+function renderLast(events) {
+    const card = $("#home-last");
+    const e = events.find((x) => x.transcript) || events[0];
+    card.href = e ? "#history/" + e.id : "#history";
+    card.innerHTML = e
+        ? `<span class="last-head"><span>${escapeHtml(t("home.last"))}</span><span>${escapeHtml(formatAgo(e.created_at))}</span></span>
+           <span class="last-text${e.transcript ? "" : " muted"}">${escapeHtml(e.transcript ? t("rec.quote", { text: e.transcript }) : recLabel(e))}</span>
+           <span class="last-foot">${recAvatar(e, "small")}<span>${recSubline(e)}</span></span>`
+        : `<span class="last-head">${escapeHtml(t("home.last"))}</span>
+           <span class="last-text muted">${escapeHtml(t("home.no_events"))}</span>`;
 }
 
-async function loadOverview() {
-    try {
-        const status = await api("/api/status");
-        renderSetup(status);
-        renderStatusTiles(status);
-    } catch (err) {
-        const note = $("#status-note");
-        if (note) note.textContent = t("generic.error", { err: err.message });
-    }
+function renderTiles(status, review) {
+    const tile = (href, value, label, sub, cls = "") => `<a class="tile ${cls}" href="${href}">
+        <span class="tile-value">${value}</span>
+        <span class="tile-label">${escapeHtml(label)}</span>
+        <span class="meta">${escapeHtml(sub)}</span></a>`;
+    const of = `<small> ${escapeHtml(t("home.of", { n: status.events_24h }))}</small>`;
+    $("#home-tiles").innerHTML = [
+        review && tile("#review", review.open, t("home.tile_review"), t("home.tile_review_sub"), review.open ? "todo" : ""),
+        tile("#history/match", status.matches_24h + of, t("outcome.match"), t("home.last_day")),
+        tile("#history/unknown", status.unknown_24h, t("rec.group_unknown"), t("home.last_day")),
+        tile("#people", status.speakers, t("nav.people"), samplesText(status.samples)),
+    ].filter(Boolean).join("");
 }
 
-// --- Tabs -----------------------------------------------------------------
-
-$$(".tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-        $$(".tab-btn").forEach((b) => b.classList.remove("active"));
-        $$(".tab").forEach((t) => t.classList.remove("active"));
-        btn.classList.add("active");
-        $("#tab-" + btn.dataset.tab).classList.add("active");
-        if (btn.dataset.tab === "overview") loadOverview();
-        if (btn.dataset.tab === "speakers") { loadSpeakers(); loadCoach(); }
-        if (btn.dataset.tab === "verify") loadRoles();
-        if (btn.dataset.tab === "settings") loadSettings();
-        if (btn.dataset.tab === "recognition") { loadRecognition(); loadSettings(); }
-        // The experimental tab hosts settings cards, so it needs the
-        // same population pass as the settings tab.
-        if (btn.dataset.tab === "experimental") { loadSettings(); loadWake(); }
+// What each service last said about itself. Grey where nobody can tell yet.
+function renderServices(status, stt, stats, wake) {
+    const rows = [];
+    const main = stt && stt.services.find((s) => s.id === stt.roles.main);
+    const seen = main && stats && stats[main.name];
+    const failed = seen && seen.n ? Math.round((100 * seen.errors) / seen.n) : 0;
+    rows.push({
+        href: "#more/transcription", lead: "text", title: t("more.transcription"),
+        ...(!main ? { state: "warn", sub: t("home.stt_missing") }
+            : failed >= 10 ? { state: "warn", sub: t("home.stt_failing", { name: main.name, pct: failed }) }
+            : seen && seen.p50_ms != null
+                ? { state: "ok", sub: t("home.stt_ok", { name: main.name, time: formatMs(seen.p50_ms, 1) }) }
+                : { state: "off", sub: t("home.stt_unmeasured", { name: main.name }) }),
     });
-});
+    rows.push({
+        href: "#more/homeassistant", lead: "house", title: "Home Assistant",
+        ...(status.delivery === "mqtt" ? { state: "ok", sub: t("home.ha_mqtt") }
+            : status.delivery === "rest" ? { state: "off", sub: t("home.ha_rest") }
+            : { state: "warn", sub: t("home.ha_none") }),
+    });
+    const names = (test) => wake.words.filter(test).map((w) => w.phrase || w.id).join(", ");
+    const unreachable = wake && Object.values(wake.remote || {}).some((r) => r.url && !r.reachable);
+    const checked = wake && names((w) => w.checked);
+    const collected = wake && names((w) => w.collect && !w.checked);
+    rows.push({
+        href: "#more/wake", lead: "wave", title: t("more.wake"),
+        ...(!wake ? { state: "off", sub: t("home.wake_off") }
+            : unreachable ? { state: "warn", sub: t("home.wake_unreachable") }
+            : checked ? { state: "ok", sub: t("home.wake_ok", { words: checked }) }
+            : collected ? { state: "off", sub: t("home.wake_collects", { words: collected }) }
+            : { state: "warn", sub: t("home.wake_none") }),
+    });
+    $("#home-services").innerHTML = rows
+        .map((r) => linkRow({ ...r, sub: escapeHtml(r.sub), wraps: r.state === "warn" })).join("");
+}
+
+async function loadHome() {
+    const optional = (path) => api(path).catch(() => null);
+    try {
+        const [log, status, review, stt, stats, wake] = await Promise.all([
+            api("/api/recognition?limit=20"), api("/api/status"), loadReviewCount(),
+            optional("/api/stt-services"), optional("/api/stt-services/stats?days=7"),
+            optional("/api/wake/cascade"),
+        ]);
+        renderLast(log.events);
+        renderTiles(status, review);
+        renderSetup(status);
+        renderServices(status, stt, stats, wake);
+    } catch (err) {
+        setStatus(t("generic.error", { err: err.message }), "err");
+    }
+}
+
+// --- Review -----------------------------------------------------------------
+
+// Null when Murdock does not check wake words at all.
+async function loadReviewCount() {
+    const review = await api("/api/wake/review").catch(() => null);
+    const count = $("#review-count");
+    count.hidden = !review || !review.open;
+    count.textContent = review && review.open > 99 ? "99+" : review ? review.open : "";
+    return review;
+}
+
+async function loadReview() {
+    const review = await loadReviewCount();
+    const box = $("#review-card");
+    if (!review) {
+        box.innerHTML = `<p>${escapeHtml(t("review.off"))}</p><p><a href="#more/wake">${escapeHtml(t("more.wake"))}</a></p>`;
+        return;
+    }
+    box.innerHTML = `<h2>${escapeHtml(review.open ? t("review.open", { n: review.open }) : t("review.none"))}</h2>
+        <p class="meta">${escapeHtml(t("review.soon"))}</p>`;
+}
 
 // --- Role / source vocab --------------------------------------------------
 
@@ -362,7 +582,7 @@ $("#enroll-form").addEventListener("submit", async (e) => {
 
     try {
         const res = await api("/api/speakers/enroll", { method: "POST", body });
-        let msg = t("speakers.enrolled_ok", { name: res.speaker_name, n: res.total_samples });
+        let msg = t("speakers.enrolled_ok", { name: res.speaker_name, samples: samplesText(res.total_samples) });
         if (res.vad_speech_ratio != null) {
             msg +=
                 ` (${t("speakers.speech_ratio", {
@@ -420,11 +640,6 @@ $("#create-speaker-form").addEventListener("submit", async (e) => {
 
 // --- Voice map (embedding space) -------------------------------------------
 
-const MAP_PALETTE = [
-    "#dc2626", "#2563eb", "#16a34a", "#d97706", "#9333ea",
-    "#0891b2", "#db2777", "#65a30d", "#7c3aed", "#ea580c",
-];
-
 function renderEmbeddingMap(data) {
     const out = $("#embedding-map-result");
     if (!data.points || data.points.length === 0) {
@@ -440,11 +655,9 @@ function renderEmbeddingMap(data) {
     const sx = (v) => PAD + ((v - xMin) / ((xMax - xMin) || 1)) * (W - 2 * PAD);
     const sy = (v) => PAD + ((v - yMin) / ((yMax - yMin) || 1)) * (H - 2 * PAD);
 
-    // Stable speaker → color mapping (sorted by id).
     const speakerIds = [...new Set(
         data.points.filter((p) => p.speaker_id != null).map((p) => p.speaker_id)
     )].sort((a, b) => a - b);
-    const colorOf = (sid) => MAP_PALETTE[speakerIds.indexOf(sid) % MAP_PALETTE.length];
 
     let shapes = "";
     // Draw unknowns first (background), then samples, then centroids on top.
@@ -469,7 +682,7 @@ function renderEmbeddingMap(data) {
             (p.quality != null ? ` · q=${p.quality.toFixed(2)}` : "") +
             (p.distance != null ? ` · d=${p.distance}` : "");
         shapes += `<circle class="map-clickable" cx="${x}" cy="${y}" r="4"
-            fill="${colorOf(p.speaker_id)}" fill-opacity="0.75"
+            fill="${personColor(p.speaker_id)}" fill-opacity="0.75"
             data-map-kind="sample" data-map-id="${p.sample_id}"
             data-map-speaker="${escapeHtml(p.speaker)}">
             <title>${escapeHtml(tip)}</title></circle>`;
@@ -477,7 +690,7 @@ function renderEmbeddingMap(data) {
     for (const p of byKind.centroid) {
         const x = sx(p.x), y = sy(p.y);
         shapes += `<circle cx="${x}" cy="${y}" r="9" fill="none"
-            stroke="${colorOf(p.speaker_id)}" stroke-width="2.5">
+            stroke="${personColor(p.speaker_id)}" stroke-width="2.5">
             <title>${escapeHtml(t("map.centroid", { name: p.speaker }))}</title></circle>`;
     }
 
@@ -485,7 +698,7 @@ function renderEmbeddingMap(data) {
         const name = (byKind.centroid.find((c) => c.speaker_id === sid) ||
                       byKind.sample.find((s) => s.speaker_id === sid) || {}).speaker || sid;
         return `<span class="map-legend-item">
-            <span class="map-dot" style="background:${colorOf(sid)}"></span>${escapeHtml(name)}</span>`;
+            <span class="map-dot" style="background:${personColor(sid)}"></span>${escapeHtml(name)}</span>`;
     }).join(" ");
     const unknownLegend = byKind.unknown.length
         ? `<span class="map-legend-item"><span class="map-cross">✕</span>${escapeHtml(t("map.unknown_legend", { n: byKind.unknown.length }))}</span>`
@@ -552,7 +765,7 @@ function showMapAction(d) {
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({ speaker_name: name.trim(), create_if_missing: true }),
                 });
-                setStatus(t("rec.assigned_ok", { name: res.speaker_name, n: res.total_samples }), "ok");
+                setStatus(t("rec.assigned_ok", { name: res.speaker_name, samples: samplesText(res.total_samples) }), "ok");
                 loadSpeakers();
                 loadEmbeddingMap();
             } catch (err) {
@@ -676,86 +889,48 @@ function qualityClass(score) {
 
 function qualityLabel(score) {
     if (score == null || isNaN(score)) return t("quality.unknown");
-    return `${Math.round(score * 100)}%`;
+    return formatPercent(score);
+}
+
+// Where a voice sample came from, in words.
+function sampleSource(source) {
+    const key = "speakers.source_" + source;
+    return t(key) === key ? source || "?" : t(key);
 }
 
 async function fetchSpeakerQuality(speakerId) {
-    const badge = document.querySelector(`[data-quality-for="${speakerId}"]`);
-    if (!badge) return;
+    const slot = document.querySelector(`[data-quality-for="${speakerId}"]`);
+    if (!slot) return;
     try {
         const q = await api("/api/speakers/" + speakerId + "/quality");
-        const label = qualityLabel(q.training_quality);
-        badge.textContent = t("quality.training", { pct: label });
-        badge.classList.remove("good", "medium", "poor", "unknown");
-        badge.classList.add(qualityClass(q.training_quality));
-        const avg = q.avg_sample_score != null
-            ? `${Math.round(q.avg_sample_score * 100)}%`
-            : "—";
-        badge.title = t("quality.training_tooltip", {
+        const level = qualityClass(q.training_quality);
+        slot.textContent = q.sample_count ? " · " + t("quality.level_" + level) : "";
+        slot.className = level;
+        slot.title = t("quality.training_tooltip", {
+            pct: qualityLabel(q.training_quality),
             scored: q.scored_count,
             total: q.sample_count,
-            avg: avg,
+            avg: qualityLabel(q.avg_sample_score),
         });
     } catch {
-        badge.textContent = "?";
+        // The person is listed either way.
     }
 }
 
 async function loadSpeakers() {
     await loadRoles();
     const list = $("#speaker-list");
-    list.innerHTML = t("generic.loading");
+    if (!list.children.length) list.innerHTML = `<p class="empty">${escapeHtml(t("generic.loading"))}</p>`;
     try {
         const speakers = await api("/api/speakers");
         CACHED_SPEAKERS = speakers;
         populateExistingSpeakerDropdown(speakers);
         if (speakers.length === 0) {
-            list.innerHTML = `<p class="meta">${escapeHtml(t("speakers.no_speakers"))}</p>`;
+            list.innerHTML = `<p class="empty">${escapeHtml(t("speakers.no_speakers"))}</p>`;
             return;
         }
-        list.innerHTML = "";
-        for (const s of speakers) {
-            const item = document.createElement("div");
-            item.className = "list-item";
-            item.dataset.speakerId = s.id;
-            item.innerHTML = `
-                <div class="row">
-                    <h3>${escapeHtml(s.name)}</h3>
-                    <span class="badge">${s.enrollment_count} ${escapeHtml(t("speakers.samples"))}</span>
-                    <span class="badge quality" data-quality-for="${s.id}" title="${escapeHtml(t("quality.training_label"))}">…</span>
-                    ${s.role ? `<span class="badge role">${escapeHtml(s.role)}</span>` : ""}
-                    ${s.whisper_samples ? `<span class="badge whisper" title="${escapeHtml(
-                        s.has_whisper_profile
-                            ? t("speakers.whisper_profile_tooltip")
-                            : t("speakers.whisper_partial_tooltip"))}">${escapeHtml(
-                        s.has_whisper_profile
-                            ? t("speakers.whisper_profile_badge")
-                            : t("speakers.whisper_partial_badge", { n: s.whisper_samples })
-                    )}</span>` : ""}
-                    ${s.ha_user_id ? `<span class="meta">HA: ${escapeHtml(s.ha_user_id)}</span>` : ""}
-                </div>
-                <div class="row">
-                    <button class="secondary" data-detail="${s.id}">${escapeHtml(t("speakers.details"))}</button>
-                    <button class="danger" data-del="${s.id}">${escapeHtml(t("speakers.delete_speaker"))}</button>
-                </div>
-                <!-- One place for everything about this person, instead of
-                     four panels competing for the same row. -->
-                <div class="detail-panel" hidden>
-                    <div class="row detail-tools">
-                        <button class="secondary small" data-view="${s.id}">${escapeHtml(t("speakers.view_samples"))}</button>
-                        <button class="secondary small" data-edit="${s.id}">${escapeHtml(t("speakers.edit"))}</button>
-                        <button class="secondary small" data-rescore="${s.id}">${escapeHtml(t("quality.rescore_one"))}</button>
-                        <button class="secondary small" data-health="${s.id}">${escapeHtml(t("health_panel.btn"))}</button>
-                    </div>
-                    <div class="edit-panel" hidden></div>
-                    <div class="samples" hidden></div>
-                    <div class="health-panel" hidden></div>
-                </div>
-            `;
-            list.appendChild(item);
-            // Fire-and-forget per-speaker quality fetch
-            fetchSpeakerQuality(s.id);
-        }
+        list.innerHTML = speakers.map(renderSpeaker).join("");
+        speakers.forEach((s) => fetchSpeakerQuality(s.id));
         list.querySelectorAll("button[data-del]").forEach((btn) =>
             btn.addEventListener("click", async () => {
                 if (!confirm(t("speakers.confirm_delete"))) return;
@@ -781,13 +956,8 @@ async function loadSpeakers() {
                     setStatus(t("quality.rescored", { n: res.rescored }), "ok");
                     fetchSpeakerQuality(btn.dataset.rescore);
                     // Refresh samples panel if open
-                    const item = btn.closest(".list-item");
-                    const panel = item.querySelector(".samples");
-                    if (panel && !panel.hidden) {
-                        const viewBtn = item.querySelector("button[data-view]");
-                        toggleSamples(viewBtn);
-                        toggleSamples(viewBtn);
-                    }
+                    const item = btn.closest(".person");
+                    if (!item.querySelector(".samples").hidden) loadSamples(item);
                 } catch (err) {
                     setStatus(err.message, "err");
                 } finally {
@@ -809,25 +979,57 @@ async function loadSpeakers() {
     }
 }
 
-// Opening the details goes straight to the samples: it is what people
-// come here for, and an empty panel with four buttons in it would just
-// move the decision one click later.
+// The row says who it is and how well Murdock knows the voice. Everything
+// that can be done with a person is behind it.
+function renderSpeaker(s) {
+    const role = s.role ? `<span class="badge role">${escapeHtml(s.role)}</span>` : "";
+    const whisper = s.whisper_samples
+        ? `<span class="badge" title="${escapeHtml(t(s.has_whisper_profile
+            ? "speakers.whisper_profile_tooltip" : "speakers.whisper_partial_tooltip"))}">${escapeHtml(s.has_whisper_profile
+            ? t("speakers.whisper_profile_badge")
+            : t("speakers.whisper_partial_badge", { n: s.whisper_samples }))}</span>` : "";
+    const haUser = s.ha_user_id ? `<span class="meta">HA: ${escapeHtml(s.ha_user_id)}</span>` : "";
+    return `<div class="person" data-speaker-id="${s.id}">
+        <button type="button" class="entry" data-detail="${s.id}" aria-expanded="false">
+            ${personAvatar(s.name)}
+            <span class="entry-main">
+                <span class="entry-title">${escapeHtml(s.name)}</span>
+                <span class="entry-sub"><span data-sample-count>${escapeHtml(samplesText(s.enrollment_count))}</span><span
+                    data-quality-for="${s.id}"></span></span>
+            </span>
+            <span class="entry-trail">${icon("down")}</span>
+        </button>
+        <div class="detail-panel" hidden>
+            ${role || whisper || haUser ? `<div class="row">${role}${whisper}${haUser}</div>` : ""}
+            <div class="row detail-tools">
+                <button type="button" class="secondary small" data-view="${s.id}">${escapeHtml(t("speakers.view_samples"))}</button>
+                <button type="button" class="secondary small" data-edit="${s.id}">${escapeHtml(t("speakers.edit"))}</button>
+                <button type="button" class="secondary small" data-rescore="${s.id}">${escapeHtml(t("quality.rescore_one"))}</button>
+                <button type="button" class="secondary small" data-health="${s.id}">${escapeHtml(t("health_panel.btn"))}</button>
+                <button type="button" class="danger small" data-del="${s.id}">${escapeHtml(t("speakers.delete_speaker"))}</button>
+            </div>
+            <div class="edit-panel" hidden></div>
+            <div class="health-panel" hidden></div>
+            <div class="samples" hidden></div>
+        </div>
+    </div>`;
+}
+
+// Opening a person goes straight to the samples: it is what people come here
+// for, and an empty panel with buttons would only move the decision one tap on.
 function toggleDetail(btn) {
-    const item = btn.closest(".list-item");
+    const item = btn.closest(".person");
     const panel = item.querySelector(".detail-panel");
-    if (!panel) return;
     panel.hidden = !panel.hidden;
-    btn.classList.toggle("active", !panel.hidden);
-    if (!panel.hidden) {
-        const samples = item.querySelector(".samples");
-        if (samples && samples.hidden) {
-            toggleSamples(item.querySelector("button[data-view]"));
-        }
+    item.classList.toggle("open", !panel.hidden);
+    btn.setAttribute("aria-expanded", String(!panel.hidden));
+    if (!panel.hidden && item.querySelector(".samples").hidden) {
+        toggleSamples(item.querySelector("button[data-view]"));
     }
 }
 
 async function toggleHealth(btn) {
-    const item = btn.closest(".list-item");
+    const item = btn.closest(".person");
     const panel = item.querySelector(".health-panel");
     if (!panel.hidden) {
         panel.hidden = true;
@@ -846,7 +1048,7 @@ async function toggleHealth(btn) {
             const up = h.quality_trend >= 0;
             trend = ` · <span class="${up ? "ok" : "warn"}">${escapeHtml(
                 t(up ? "health_panel.trend_up" : "health_panel.trend_down",
-                  { d: Math.abs(h.quality_trend).toFixed(2) })
+                  { d: formatNumber(Math.abs(h.quality_trend), 2) })
             )}</span>`;
         }
         // Flag samples sitting far outside the profile's typical spread.
@@ -857,18 +1059,20 @@ async function toggleHealth(btn) {
                 const flagged = s.centroid_distance >= flagAt && h.samples.length > 2;
                 return `<div class="row health-row${flagged ? " flagged" : ""}">
                     <code>#${s.id}</code>
-                    <span class="badge">${escapeHtml(s.source || "?")}</span>
-                    <span class="meta">${escapeHtml(t("health_panel.age", { d: s.age_days.toFixed(1) }))}</span>
-                    ${s.quality_score != null ? `<span class="meta">q=${s.quality_score.toFixed(2)}</span>` : ""}
-                    <span class="meta">d=${s.centroid_distance.toFixed(3)}</span>
+                    <span>${escapeHtml(sampleSource(s.source))}</span>
+                    <span class="meta">${escapeHtml([
+                        t("health_panel.age", { d: formatNumber(s.age_days) }),
+                        s.quality_score != null && t("quality.sample", { pct: qualityLabel(s.quality_score) }),
+                        t("health_panel.distance", { d: formatNumber(s.centroid_distance, 3) }),
+                    ].filter(Boolean).join(" · "))}</span>
                     ${flagged ? `<span class="badge warn">${escapeHtml(t("health_panel.drifted"))}</span>` : ""}
                 </div>`;
             }).join("");
         panel.innerHTML = `
             <p class="meta">${escapeHtml(t("health_panel.summary", {
                 n: h.embedded_count,
-                avg: h.spread_avg.toFixed(3),
-                max: h.spread_max.toFixed(3),
+                avg: formatNumber(h.spread_avg, 3),
+                max: formatNumber(h.spread_max, 3),
             }))}${trend}</p>
             ${rows}
             <p class="meta">${escapeHtml(t("health_panel.hint"))}</p>`;
@@ -878,7 +1082,7 @@ async function toggleHealth(btn) {
 }
 
 function toggleEdit(btn, speaker) {
-    const item = btn.closest(".list-item");
+    const item = btn.closest(".person");
     const panel = item.querySelector(".edit-panel");
     if (!panel.hidden) {
         panel.hidden = true;
@@ -898,15 +1102,15 @@ function toggleEdit(btn, speaker) {
     panel.innerHTML = `
         <form class="edit-form">
             <label>
-                ${escapeHtml(t("speakers.name"))}
+                <span>${escapeHtml(t("speakers.name"))}</span>
                 <input type="text" name="name" value="${escapeHtml(speaker.name)}" required>
             </label>
             <label>
-                HA user ID
+                <span>HA user ID</span>
                 <input type="text" name="ha_user_id" value="${escapeHtml(speaker.ha_user_id || "")}" placeholder="${escapeHtml(t("speakers.ha_clear_hint"))}">
             </label>
             <label>
-                ${escapeHtml(t("speakers.role").split(" (")[0])}
+                <span>${escapeHtml(t("speakers.role").split(" (")[0])}</span>
                 <select name="role">${roleOptions}</select>
             </label>
             <div class="row">
@@ -953,17 +1157,19 @@ function toggleEdit(btn, speaker) {
     });
 }
 
-async function toggleSamples(btn) {
-    const item = btn.closest(".list-item");
+function toggleSamples(btn) {
+    const item = btn.closest(".person");
     const panel = item.querySelector(".samples");
-    if (!panel.hidden) {
-        panel.hidden = true;
-        return;
-    }
-    panel.hidden = false;
-    panel.innerHTML = t("speakers.loading_samples");
+    panel.hidden = !panel.hidden;
+    if (!panel.hidden) loadSamples(item);
+}
+
+async function loadSamples(item) {
+    const panel = item.querySelector(".samples");
+    panel.innerHTML = `<p class="meta">${escapeHtml(t("speakers.loading_samples"))}</p>`;
     try {
-        const samples = await api("/api/speakers/" + btn.dataset.view + "/samples");
+        const samples = await api("/api/speakers/" + item.dataset.speakerId + "/samples");
+        item.querySelector("[data-sample-count]").textContent = samplesText(samples.length);
         if (samples.length === 0) {
             panel.innerHTML = `<p class="meta">${escapeHtml(t("speakers.no_samples"))}</p>`;
             return;
@@ -972,24 +1178,17 @@ async function toggleSamples(btn) {
         for (const s of samples) {
             const row = document.createElement("div");
             row.className = "sample-row";
-            const sourceBadge = s.source
-                ? `<span class="badge source-${escapeHtml(s.source)}">${escapeHtml(s.source)}</span>`
-                : "";
             const satelliteBadge = s.satellite_id
-                ? `<span class="badge satellite" title="${escapeHtml(t("speakers.satellite_tooltip"))}">📡 ${escapeHtml(s.satellite_id)}</span>`
+                ? `<span class="badge satellite" title="${escapeHtml(t("speakers.satellite_tooltip"))}">${escapeHtml(roomName(s.satellite_id))}</span>`
                 : "";
-            const filename = s.filename
-                ? `<span class="filename">${escapeHtml(s.filename)}</span>`
-                : `<span class="filename meta">${escapeHtml(t("speakers.no_filename"))}</span>`;
-            const qClass = qualityClass(s.quality_score);
-            const qLabel = qualityLabel(s.quality_score);
-            const qPct = s.quality_score != null ? Math.round(s.quality_score * 100) : 0;
-            const qualityHtml = `
-                <div class="quality-bar" title="${escapeHtml(t("quality.sample_tooltip"))}">
-                    <span class="badge quality ${qClass}">${escapeHtml(t("quality.sample", { pct: qLabel }))}</span>
-                    <div class="quality-bar-track"><div class="quality-bar-fill ${qClass}" style="width:${qPct}%"></div></div>
-                </div>
-            `;
+            const source = sampleSource(s.source);
+            // The file name says something where somebody chose the file.
+            const name = s.source === "unknown" ? source : s.filename || source;
+            const facts = [
+                name !== source && source,
+                `${formatNumber(s.duration_sec, 1)}\u00a0s`,
+                formatDateTime(s.created_at),
+            ].filter(Boolean).join(" · ");
             // Which voiceprint this sample feeds. Whispered ones train a
             // separate profile, so the list has to say which is which.
             const styleBadge = (s.style === "whisper")
@@ -997,29 +1196,27 @@ async function toggleSamples(btn) {
                 : "";
             row.innerHTML = `
                 <div class="row">
-                    ${filename}
-                    ${sourceBadge}
+                    <span class="filename">${escapeHtml(name)}</span>
+                    <span class="badge quality ${qualityClass(s.quality_score)}" title="${escapeHtml(t("quality.sample_tooltip"))}">${escapeHtml(t("quality.sample", { pct: qualityLabel(s.quality_score) }))}</span>
                     ${styleBadge}
                     ${satelliteBadge}
-                    <span class="meta">${s.duration_sec.toFixed(1)}s · ${new Date(
-                        s.created_at * 1000
-                    ).toLocaleString()}</span>
                 </div>
-                ${qualityHtml}
+                <p class="meta">${escapeHtml(facts)}</p>
                 <div class="row">
-                    <audio controls src="${apiUrl(`/api/speakers/samples/${s.id}/audio`)}"></audio>
-                    <button class="danger" data-del-sample="${s.id}">${escapeHtml(t("speakers.delete_sample"))}</button>
+                    <audio controls preload="none" src="${apiUrl(`/api/speakers/samples/${s.id}/audio`)}"></audio>
+                    <button type="button" class="icon-btn" data-del-sample="${s.id}" title="${escapeHtml(t("speakers.delete_sample"))}" aria-label="${escapeHtml(t("speakers.delete_sample"))}">${icon("trash")}</button>
                 </div>
             `;
             panel.appendChild(row);
         }
         panel.querySelectorAll("button[data-del-sample]").forEach((b) =>
             b.addEventListener("click", async () => {
+                if (!confirm(t("map.confirm_delete_sample"))) return;
                 await api("/api/speakers/samples/" + b.dataset.delSample, {
                     method: "DELETE",
                 });
-                toggleSamples(btn);
-                toggleSamples(btn);
+                await loadSamples(item);
+                fetchSpeakerQuality(item.dataset.speakerId);
             })
         );
     } catch (err) {
@@ -1261,15 +1458,15 @@ async function loadSatelliteThresholds() {
             const hasOverride = e.threshold != null;
             const thValue = hasOverride ? e.threshold.toFixed(3) : "";
             const lastSeen = e.last_seen
-                ? new Date(e.last_seen * 1000).toLocaleString()
+                ? formatDateTime(e.last_seen)
                 : "–";
             row.innerHTML = `
                 <div class="row">
-                    <span class="badge satellite" title="${escapeHtml(e.satellite_id)}">${escapeHtml(e.name || e.satellite_id)}</span>
+                    <span class="badge satellite" title="${escapeHtml(e.satellite_id)}">${escapeHtml(roomName(e.satellite_id, e.name))}</span>
                     <span class="meta">${escapeHtml(t("sat_threshold.events", { n: e.seen_events }))} · ${escapeHtml(t("sat_threshold.last_seen"))} ${escapeHtml(lastSeen)}</span>
                 </div>
                 <div class="row">
-                    <label style="flex-direction:row; align-items:center; gap:0.4rem">
+                    <label>
                         <span>${escapeHtml(t("sat_threshold.override"))}</span>
                         <input type="number" step="0.01" min="0" max="2"
                                data-sat-th="${escapeHtml(e.satellite_id)}"
@@ -1411,13 +1608,13 @@ async function loadMediaRestrictions() {
                 : "";
             row.innerHTML = `
                 <div class="row">
-                    <span class="badge satellite">${escapeHtml(r.satellite_id)}</span>
+                    <span class="badge satellite" title="${escapeHtml(r.satellite_id)}">${escapeHtml(roomName(r.satellite_id))}</span>
                     <span class="meta">←</span>
                     <code>${escapeHtml(r.media_entity)}</code>
                     ${playBadge}
                 </div>
                 <div class="row">
-                    <label style="flex-direction:row; align-items:center; gap:0.4rem">
+                    <label>
                         <span>${escapeHtml(t("media_restrict.delta"))}</span>
                         <input type="number" step="0.01" min="0" max="2"
                                data-mr-sat="${escapeHtml(r.satellite_id)}"
@@ -1759,7 +1956,7 @@ function openSvcForm(svc) {
     $("#svc-form-result").innerHTML = "";
     updateSvcFormKind();
     form.hidden = false;
-    form.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    form.scrollIntoView({ block: "start", behavior: "smooth" });
 }
 
 function svcFormPayload(form) {
@@ -2655,291 +2852,282 @@ $("#backup-restore-btn").addEventListener("click", async () => {
     }
 });
 
-// --- Recognition log ------------------------------------------------------
+// --- History ----------------------------------------------------------------
+//
+// One line per command: what was said, by whom, where and when. What is
+// behind it (recordings, other services, a correction, the figures) is only
+// drawn when somebody opens it.
 
-function getOutcomeLabels() {
-    return I18N.outcomeLabels();
+// What became of a command, as the filter offers it.
+const REC_GROUPS = {
+    match: ["match"],
+    unsure: ["uncertain-forwarded"],
+    unknown: ["unknown-forwarded"],
+    blocked: ["blocked-no-match", "blocked-uncertain", "blocked-tv-noise",
+        "blocked-early-reject", "blocked-no-speakers", "blocked-embed-failed"],
+    other: ["passthrough-short", "passthrough-no-speakers", "cancelled",
+        "no-speech", "training", "empty"],
+};
+const REC_PAGE = 100;
+const REC_MAX = 1000;
+
+let recEvents = new Map();
+let recLimit = REC_PAGE;
+let recAsked = 0;
+
+function recGroup(e) {
+    return Object.keys(REC_GROUPS).find((g) => REC_GROUPS[g].includes(e.outcome)) || "other";
 }
 
-function formatTimestamp(unixSec) {
-    const d = new Date(unixSec * 1000);
-    const pad = (n) => String(n).padStart(2, "0");
-    return (
-        `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
-        `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
-    );
+function recLabel(e) {
+    return (I18N.outcomeLabels()[e.outcome] || { label: e.outcome }).label;
 }
 
-// Sub-second values read better in ms, longer ones in seconds.
-function formatMs(ms) {
-    if (ms === null || ms === undefined) return "";
-    return ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${Math.round(ms)}ms`;
+function recAvatar(e, cls = "") {
+    const group = recGroup(e);
+    if (group === "match" && e.matched_speaker) return personAvatar(e.matched_speaker, cls);
+    if (group === "blocked") return `<span class="avatar blocked ${cls}" aria-hidden="true">${icon("block")}</span>`;
+    if (group === "unknown" || group === "unsure") return `<span class="avatar unknown ${cls}" aria-hidden="true">?</span>`;
+    const quiet = { cancelled: icon("close"), "no-speech": icon("wave"), training: icon("wave"), empty: icon("wave") };
+    return `<span class="avatar quiet ${cls}" aria-hidden="true">${quiet[e.outcome] || "?"}</span>`;
 }
 
-function renderRecognitionStats(stats) {
-    const container = $("#rec-stats");
-    if (!container) return;
-    const OUTCOME_LABELS = getOutcomeLabels();
-    const hours = (stats.window_seconds / 3600).toFixed(0);
-    const parts = [];
-    const totalOutcomes = Object.entries(stats.per_outcome || {});
-    if (totalOutcomes.length) {
-        const total = totalOutcomes.reduce((sum, [, n]) => sum + n, 0);
-        parts.push(`<strong>${t("rec.last_hours", { h: hours })}</strong> ${t("rec.events_count", { n: total })}`);
-        const breakdown = totalOutcomes
-            .sort((a, b) => b[1] - a[1])
-            .map(
-                ([o, n]) =>
-                    `${escapeHtml(
-                        (OUTCOME_LABELS[o] || { label: o }).label
-                    )}: ${n}`
-            )
-            .join(" · ");
-        parts.push(breakdown);
-    } else {
-        parts.push(`<strong>${t("rec.last_hours", { h: hours })}</strong> ${t("rec.no_events_window")}`);
+// Who and where. Without a transcript the title already says what happened.
+function recSubline(e) {
+    const group = recGroup(e);
+    const colour = { unknown: "warn", unsure: "warn", blocked: "err" }[group];
+    let who = "";
+    if (group === "match") who = escapeHtml(e.matched_speaker || t("outcome.match"));
+    else if (e.transcript) {
+        who = colour
+            ? `<span class="${colour}">${escapeHtml(t("rec.group_" + group))}</span>`
+            : escapeHtml(recLabel(e));
     }
-    const perSpeaker = Object.entries(stats.per_speaker || {});
-    if (perSpeaker.length) {
-        const speakers = perSpeaker
-            .map(([s, n]) => `${escapeHtml(s)} (${n})`)
-            .join(", ");
-        parts.push(`${t("rec.recognised")} ${speakers}`);
-    }
-    container.innerHTML = parts.join("<br>");
+    return [who, escapeHtml(roomName(e.satellite_id, e.satellite_name)),
+        e.whisper ? escapeHtml(t("rec.whisper")) : ""].filter(Boolean).join(" · ");
 }
 
-function renderRecognitionEvent(e) {
-    const OUTCOME_LABELS = getOutcomeLabels();
-    const meta = OUTCOME_LABELS[e.outcome] || { label: e.outcome, cls: "" };
-    const badgeCls = meta.cls ? `badge ${meta.cls}` : "badge";
-    const ts = formatTimestamp(e.created_at);
-    const isMatch = e.outcome === "match";
-    const who = isMatch && e.matched_speaker
-        ? escapeHtml(e.matched_speaker)
-        : (e.outcome && e.outcome.startsWith("passthrough"))
-            ? `<span class="muted">${escapeHtml(t("rec.passthrough"))}</span>`
-            : `<span class="muted">${escapeHtml(t("rec.unknown"))}</span>`;
-    const nearestHint = !isMatch && e.matched_speaker
-        ? escapeHtml(t("rec.nearest", { name: e.matched_speaker }))
-        : "";
-    const dist =
-        e.distance !== null && e.distance !== undefined
-            ? `d=${e.distance.toFixed(4)}`
-            : "";
-    const thr =
-        e.threshold !== null && e.threshold !== undefined
-            ? `th=${e.threshold.toFixed(3)}`
-            : "";
-    const vms =
-        e.verify_ms !== null && e.verify_ms !== undefined
-            ? `verify=${e.verify_ms.toFixed(0)}ms`
-            : "";
-    // Request breakdown for the primary cloud engine. TTFB carries the
-    // upload, the queue and the decode; the body is a few hundred bytes,
-    // so a body figure that isn't ~0 means the network, not the model.
-    const tt = e.transcript_timing || null;
-    const sttParts = [];
-    if (tt && tt.ttfb_ms !== undefined && tt.ttfb_ms !== null) {
-        sttParts.push(`ttfb=${formatMs(tt.ttfb_ms)}`);
-    }
-    if (tt && tt.body_ms !== undefined && tt.body_ms !== null) {
-        sttParts.push(`body=${formatMs(tt.body_ms)}`);
-    }
-    if (tt && tt.sent_bytes) {
-        sttParts.push(`${Math.round(tt.sent_bytes / 1024)}kB`);
-    }
-    if (tt && tt.trimmed_ms > 0) {
-        sttParts.push(`-${formatMs(tt.trimmed_ms)} ${t("rec.trimmed")}`);
-    }
-    // Trimming: how much of another voice and of pauses came out, and
-    // whether the service got the trimmed audio or only the log did.
-    if (tt && (tt.trim_other_ms > 0 || tt.trim_pause_ms > 0)) {
-        sttParts.push(t(tt.trim_applied ? "rec.trim_applied" : "rec.trim_observed", {
-            other: formatMs(tt.trim_other_ms || 0),
-            pause: formatMs(tt.trim_pause_ms || 0),
-        }));
-    }
-    if (tt && tt.answer_ms !== undefined && tt.answer_ms !== null) {
-        sttParts.push(`${t("rec.answer")}=${formatMs(tt.answer_ms)}`);
-    }
-    if (tt && tt.gate_ms !== undefined && tt.gate_ms !== null) {
-        sttParts.push(`${t("rec.gate")}=${formatMs(tt.gate_ms)}`);
-    }
-    if (tt && tt.rescued_by) {
-        sttParts.push(`${t("rec.rescued")} ${escapeHtml(tt.rescued_by)}`);
-    }
-    if (tt && tt.failed) {
-        sttParts.push(escapeHtml(tt.failed));
-    }
-    const sttText = sttParts.length ? `stt: ${sttParts.join(" · ")}` : "";
-    const scoreLine = [dist, thr, vms].filter(Boolean).join(" · ");
-    // Engine timing badge. In upstream mode the primary streams while the
-    // audio is still arriving, so its figure is the remaining wait — the
-    // shadow always runs on the finished buffer.
-    const msBadge = (ms, extraCls) =>
-        ms === null || ms === undefined
-            ? ""
-            : `<span class="badge timing${extraCls || ""}">${formatMs(ms)}</span>`;
-    const known = (ms) => ms !== null && ms !== undefined;
-    const shadows = e.shadows || [];
-    // The answer is marked slower when any shadow beat it.
-    const primarySlower = known(e.transcript_ms) && shadows.some(
-        (sh) => !sh.error && known(sh.ms) && sh.ms < e.transcript_ms);
-    const transcript = e.transcript
-        ? `<div class="transcript">${msBadge(e.transcript_ms, primarySlower ? " slower" : "")}&ldquo;${escapeHtml(e.transcript)}&rdquo;</div>`
-        : `<div class="transcript muted">${escapeHtml(t("rec.no_transcript"))}</div>`;
-    // Shadow services, filled in after the answer went out. A differing
-    // reading is highlighted — that is what the comparison is for.
-    const shadow = shadows.map((sh) => {
-        const label = `<span class="badge">${escapeHtml(t("rec.shadow"))} ${escapeHtml(sh.engine || "")}</span>`;
-        if (sh.error) {
-            return `<div class="transcript shadow differs">${label}
-                <span class="meta">✗ ${escapeHtml(sh.error)}</span></div>`;
-        }
-        const same = (e.transcript || "").trim().toLowerCase()
-            === (sh.transcript || "").trim().toLowerCase();
-        const both = known(e.transcript_ms) && known(sh.ms);
-        let delta = "";
-        if (both) {
-            const diff = sh.ms - e.transcript_ms;
-            const key = diff >= 0 ? "rec.slower_by" : "rec.faster_by";
-            delta = `<span class="meta"> ${escapeHtml(
-                t(key, { ms: formatMs(Math.abs(diff)) })
-            )}</span>`;
-        }
-        return `<div class="transcript shadow${same ? "" : " differs"}">
-            ${label}
-            ${msBadge(sh.ms, both && sh.ms > e.transcript_ms ? " slower" : "")}
-            &ldquo;${escapeHtml(sh.transcript || "")}&rdquo;
-            ${delta}
-            ${same ? "" : `<span class="meta"> ${escapeHtml(t("rec.shadow_differs"))}</span>`}
+function renderRecognitionRow(e) {
+    return `<details class="rec" data-rec="${e.id}">
+        <summary><span class="entry">
+            ${recAvatar(e)}
+            <span class="entry-title${e.transcript ? "" : " muted"}">${escapeHtml(e.transcript || recLabel(e))}</span>
+            <span class="entry-sub">${recSubline(e)}</span>
+            <span class="entry-time">${formatClock(e.created_at)}</span>
+        </span></summary>
+        <div class="rec-body"></div>
+    </details>`;
+}
+
+// One sentence on why it went this way. The figures below are the evidence.
+function recReason(e) {
+    const known = e.distance != null && e.threshold != null;
+    const reason = e.outcome === "match"
+        // Less than a sixth of the allowed distance left: it could have failed.
+        ? t(known && e.threshold - e.distance < e.threshold / 6 ? "rec.why_match_close" : "rec.why_match",
+            { name: e.matched_speaker || "?" })
+        : t("rec.why_" + e.outcome);
+    const nearest = e.outcome !== "match" && e.matched_speaker
+        ? t("rec.why_nearest", { name: e.matched_speaker }) : "";
+    const answer = e.transcript_timing && e.transcript_timing.answer_ms != null
+        ? t("rec.why_answer", { time: formatMs(e.transcript_timing.answer_ms, 1) }) : "";
+    return [reason.startsWith("rec.why_") ? recLabel(e) : reason, nearest, answer].filter(Boolean).join(" ");
+}
+
+// Audio that arrived slower than it was spoken, and whether that was us.
+function recLateAudio(tt) {
+    if (tt.delivery_pct == null || tt.delivery_pct >= 80) return "";
+    const ours = (tt.loop_lag_ms || 0) >= 250 || (tt.handler_max_ms || 0) >= 250;
+    return `<p><span class="badge warn">${escapeHtml(t("rec.delivery_chip", { pct: Math.round(tt.delivery_pct) }))}</span>
+        <span class="meta">${escapeHtml(t(ours ? "rec.delivery_ours" : "rec.delivery_theirs"))}</span></p>`;
+}
+
+function recPlayers(e) {
+    if (!(e.audio || []).length) return `<p class="meta">${escapeHtml(t("rec.no_audio"))}</p>`;
+    return e.audio.map((kind) => {
+        const src = apiUrl(`/api/recognition/${e.id}/audio/${kind}`);
+        const save = escapeHtml(t("rec.audio_download"));
+        return `<div class="rec-audio">
+            <span class="meta">${escapeHtml(t("rec.audio_" + kind))}</span>
+            <audio controls preload="metadata" src="${src}"></audio>
+            <a download href="${src}" title="${save}" aria-label="${save}">${icon("download")}</a>
         </div>`;
     }).join("");
-    // The recordings, while they are still kept: what the microphone
-    // sent and, when it differs, the copy the service received.
-    const players = (e.audio || []).map((kind) => `
-        <div class="rec-audio">
-            <span class="meta">${escapeHtml(t("rec.audio_" + kind))}</span>
-            <audio controls preload="none" src="${apiUrl(`/api/recognition/${e.id}/audio/${kind}`)}"></audio>
-            <a class="meta" download href="${apiUrl(`/api/recognition/${e.id}/audio/${kind}`)}">${escapeHtml(t("rec.audio_download"))}</a>
-        </div>`).join("");
-
-    // The room, not the entity id — the id is still there on hover for
-    // anyone who needs it.
-    const sat = e.satellite_id
-        ? ` · <span title="${escapeHtml(e.satellite_id)}">${escapeHtml(
-              e.satellite_name || e.satellite_id)}</span>`
-        : "";
-    const whisperChip = (() => {
-        const score = e.whisper_score;
-        const has = score !== null && score !== undefined;
-        if (!e.whisper && !has) return "";
-        const label = e.whisper
-            ? t("rec.whisper") + (has ? ` ${score.toFixed(2)}` : "")
-            : t("rec.whisper_score", { score: score.toFixed(2) });
-        // Detected → solid; measured but under the bar → muted.
-        const cls = e.whisper ? "badge whisper" : "badge whisper below";
-        return `<span class="${cls}">${escapeHtml(label)}</span>`;
-    })();
-    // Blocked/unknown entries whose audio was captured can be turned into
-    // training data directly from the log.
-    const assignBtn = e.unknown_sample_id
-        ? `<button type="button" class="secondary small" data-assign-sample="${e.unknown_sample_id}"
-             data-nearest="${escapeHtml(e.matched_speaker || "")}">${escapeHtml(t("rec.add_to_speaker"))}</button>`
-        : "";
-    // One sentence a person can read, from the numbers underneath. The
-    // raw figures stay available, but they are evidence for a claim
-    // rather than the claim itself.
-    const verdict = (() => {
-        const answered = tt && tt.answer_ms != null
-            ? t("rec.answered_in", { ms: formatMs(tt.answer_ms) })
-            : "";
-        if (isMatch) {
-            const margin = (e.distance != null && e.threshold != null)
-                ? t("rec.margin_to_spare", {
-                      n: (e.threshold - e.distance).toFixed(2) })
-                : "";
-            return [t("rec.verdict_match"), margin, answered]
-                .filter(Boolean).join(" · ");
-        }
-        if (e.outcome === "uncertain-forwarded") {
-            return [t("rec.verdict_uncertain"), answered]
-                .filter(Boolean).join(" · ");
-        }
-        if (e.matched_speaker && e.distance != null && e.threshold != null) {
-            return [t("rec.verdict_too_far", {
-                name: e.matched_speaker,
-                d: e.distance.toFixed(2),
-                th: e.threshold.toFixed(2),
-            }), answered].filter(Boolean).join(" · ");
-        }
-        return [t("rec.verdict_nobody"), answered].filter(Boolean).join(" · ");
-    })();
-
-    // Everything that used to sit in three grey lines. Collapsed by
-    // default: it is what you open when something looks wrong, not what
-    // you read to find out whether it does.
-    // How the audio arrived. Far below 100 % means the stream ran slower
-    // than real time; the loop lag says whether Murdock was the reason.
-    let deliveryText = "";
-    let deliveryChip = "";
-    if (tt && tt.delivery_pct != null) {
-        const bits = [t("rec.delivery", { pct: Math.round(tt.delivery_pct) })];
-        if (tt.max_gap_ms != null) bits.push(t("rec.delivery_gap", { ms: formatMs(tt.max_gap_ms) }));
-        if (tt.loop_lag_ms != null) bits.push(t("rec.delivery_lag", { ms: formatMs(tt.loop_lag_ms) }));
-        deliveryText = escapeHtml(bits.join(" · "));
-        if (tt.delivery_pct < 80) {
-            const ours = (tt.loop_lag_ms || 0) >= 250 || (tt.handler_max_ms || 0) >= 250;
-            deliveryChip = `<span class="badge warn" title="${escapeHtml(
-                t(ours ? "rec.delivery_ours" : "rec.delivery_theirs"))}">${escapeHtml(
-                t("rec.delivery_chip", { pct: Math.round(tt.delivery_pct) }))}</span>`;
-        }
-    }
-    const detailRows = [scoreLine, sttText, deliveryText, nearestHint].filter(Boolean);
-    const details = detailRows.length
-        ? `<details class="rec-details">
-               <summary>${escapeHtml(t("rec.details"))}</summary>
-               ${detailRows.map((r) => `<div class="meta">${r}</div>`).join("")}
-           </details>`
-        : "";
-
-    return `
-        <div class="list-item">
-            <div class="row">
-                <span class="${badgeCls}">${escapeHtml(meta.label)}</span>
-                <strong>${who}</strong>
-                ${whisperChip}
-                ${deliveryChip}
-                <span class="meta">${ts} · ${e.duration_sec.toFixed(2)}s${sat}</span>
-            </div>
-            ${transcript}
-            ${shadow}
-            ${players}
-            <div class="meta verdict">${escapeHtml(verdict)}</div>
-            ${details}
-            ${assignBtn ? `<div class="row">${assignBtn}</div>` : ""}
-        </div>
-    `;
 }
 
-// Delegated handler: "add to speaker" on a captured recognition event.
-document.addEventListener("click", async (ev) => {
-    const btn = ev.target.closest("[data-assign-sample]");
-    if (!btn) return;
-    const sampleId = btn.dataset.assignSample;
-    const nearest = btn.dataset.nearest || "";
-    const name = prompt(t("rec.assign_prompt"), nearest);
-    if (!name || !name.trim()) return;
+// The shadow services' reading of the same recording, filled in after the
+// answer went out. One that differs is marked: that is what they are for.
+function recComparison(e, tt) {
+    if (!(e.shadows || []).length) return "";
+    const line = (facts, text, differs) => `<div${differs ? ' class="differs"' : ""}>
+        <div class="meta">${escapeHtml(facts.filter(Boolean).join(" · "))}</div>
+        <div>${escapeHtml(text)}</div></div>`;
+    const plain = (text) => (text || "").trim().toLowerCase();
+    const rows = e.shadows.map((sh) => {
+        if (sh.error) return line([sh.engine, t("rec.shadow_failed")], sh.error, true);
+        const slower = sh.ms != null && e.transcript_ms != null ? sh.ms - e.transcript_ms : null;
+        const same = plain(sh.transcript) === plain(e.transcript);
+        return line([
+            sh.engine, formatMs(sh.ms),
+            slower !== null && t(slower >= 0 ? "rec.slower_by" : "rec.faster_by", { ms: formatMs(Math.abs(slower)) }),
+            !same && t("rec.shadow_differs"),
+        ], t("rec.quote", { text: sh.transcript || "" }), !same);
+    });
+    return `<div class="compare"><h3>${escapeHtml(t("rec.compare"))}</h3>
+        ${line([tt.rescued_by || tt.main_engine, formatMs(e.transcript_ms), t("rec.answered")],
+            t("rec.quote", { text: e.transcript || "" }), false)}
+        ${rows.join("")}</div>`;
+}
+
+// A stranger's command can become a voice sample, straight from the log.
+function recAssign(e) {
+    if (!e.unknown_sample_id) return "";
+    const people = CACHED_SPEAKERS.map((s) => s.name);
+    const options = people.map((name) =>
+        `<option${name === e.matched_speaker ? " selected" : ""}>${escapeHtml(name)}</option>`).join("");
+    return `<form class="assign" data-sample="${e.unknown_sample_id}">
+        <label><span>${escapeHtml(t("rec.assign_who"))}</span>
+            <select name="person">${options}<option value="">${escapeHtml(t("rec.assign_new"))}</option></select></label>
+        <label${people.length ? " hidden" : ""}><span>${escapeHtml(t("speakers.name"))}</span>
+            <input type="text" name="new_name" maxlength="60" autocomplete="off"></label>
+        <button type="submit" class="secondary">${escapeHtml(t("rec.add_to_speaker"))}</button>
+        <small class="meta">${escapeHtml(t("rec.assign_hint"))}</small>
+    </form>`;
+}
+
+function recFacts(e, tt) {
+    const has = (value) => value !== null && value !== undefined;
+    const facts = [
+        ["time", formatDateTime(e.created_at)],
+        ["length", `${formatNumber(e.duration_sec, 1)}\u00a0s`],
+        ["device", e.satellite_id],
+        ["result", recLabel(e)],
+        ["distance", has(e.distance) && t("rec.fact_distance_value", {
+            d: formatNumber(e.distance, 3), th: has(e.threshold) ? formatNumber(e.threshold, 3) : "–" })],
+        ["verify", formatMs(e.verify_ms)],
+        ["whisper", has(e.whisper_score) && formatNumber(e.whisper_score, 2)],
+        ["service", tt.rescued_by || tt.main_engine],
+        ["main_failed", (tt.failed || tt.main_error)
+            && [tt.main_engine, t("rec.failed_" + (tt.failed || "error"))].filter(Boolean).join(": ")],
+        ["transcribe", formatMs(e.transcript_ms)],
+        // Time to the first byte holds the upload, the queue and the decoding.
+        // The rest is a few hundred bytes: if it takes long, it is the network.
+        ["request", [
+            has(tt.ttfb_ms) && t("rec.fact_first_byte", { time: formatMs(tt.ttfb_ms) }),
+            has(tt.body_ms) && t("rec.fact_body", { time: formatMs(tt.body_ms) }),
+            tt.sent_bytes && t("rec.fact_sent", { kb: Math.round(tt.sent_bytes / 1024) }),
+        ].filter(Boolean).join(", ")],
+        ["silence", tt.trimmed_ms > 0 && formatMs(tt.trimmed_ms)],
+        ["trim", (tt.trim_other_ms > 0 || tt.trim_pause_ms > 0) && t(
+            tt.trim_applied ? "rec.trim_applied" : "rec.trim_observed",
+            { other: formatMs(tt.trim_other_ms || 0), pause: formatMs(tt.trim_pause_ms || 0) })],
+        ["gate", formatMs(tt.gate_ms)],
+        ["answer", formatMs(tt.answer_ms)],
+        ["delivery", has(tt.delivery_pct) && [
+            t("rec.delivery", { pct: Math.round(tt.delivery_pct) }),
+            has(tt.max_gap_ms) && t("rec.delivery_gap", { ms: formatMs(tt.max_gap_ms) }),
+            has(tt.loop_lag_ms) && t("rec.delivery_lag", { ms: formatMs(tt.loop_lag_ms) }),
+        ].filter(Boolean).join(", ")],
+    ].filter(([, value]) => value);
+    return `<details class="rec-details"><summary>${escapeHtml(t("rec.details"))}</summary>
+        <dl class="facts">${facts.map(([key, value]) =>
+            `<dt>${escapeHtml(t("rec.fact_" + key))}</dt><dd>${escapeHtml(value)}</dd>`).join("")}</dl></details>`;
+}
+
+function renderRecognitionDetail(e) {
+    const tt = e.transcript_timing || {};
+    return `<p>${escapeHtml(recReason(e))}</p>
+        ${recLateAudio(tt)}${recPlayers(e)}${recComparison(e, tt)}${recAssign(e)}${recFacts(e, tt)}`;
+}
+
+// #history, #history/<group>, #history/<group>/<person> or #history/<entry>.
+function loadHistory(part = "", person = "") {
+    const option = (value, label) => `<option value="${escapeHtml(value)}">${escapeHtml(label)}</option>`;
+    const outcome = $("#rec-filter-outcome");
+    outcome.innerHTML = option("", t("rec.all"))
+        + Object.keys(REC_GROUPS).map((g) => option(g, t("rec.group_" + g))).join("");
+    outcome.value = REC_GROUPS[part] ? part : "";
+    const who = $("#rec-filter-person");
+    const names = CACHED_SPEAKERS.map((s) => s.name);
+    if (person && !names.includes(person)) names.push(person);
+    who.innerHTML = option("", t("rec.everyone")) + names.map((n) => option(n, n)).join("");
+    who.value = person;
+    recLimit = REC_PAGE;
+    loadRecognition(/^\d+$/.test(part) ? part : null);
+}
+
+async function loadRecognition(openId = null) {
+    const list = $("#rec-list");
+    if (!list.children.length) list.innerHTML = `<p class="empty">${escapeHtml(t("generic.loading"))}</p>`;
+    const person = $("#rec-filter-person").value;
+    // An unknown voice carries the name it came closest to. Asked for one
+    // person's commands, only the recognised ones are theirs.
+    const group = REC_GROUPS[$("#rec-filter-outcome").value] || (person && REC_GROUPS.match);
+    const query = new URLSearchParams({ limit: recLimit });
+    if (group) query.set("outcome", group.join(","));
+    if (person) query.set("speaker", person);
+    const asked = ++recAsked;
+    try {
+        const { events } = await api("/api/recognition?" + query);
+        if (asked !== recAsked) return;     // the filter has changed since
+        const open = new Set([...list.querySelectorAll(".rec[open]")].map((el) => el.dataset.rec));
+        if (openId) open.add(openId);
+        recEvents = new Map(events.map((e) => [String(e.id), e]));
+        const days = new Map();
+        events.forEach((e) => {
+            const day = formatDay(e.created_at);
+            days.set(day, (days.get(day) || "") + renderRecognitionRow(e));
+        });
+        list.innerHTML = [...days].map(([day, rows]) =>
+            `<section class="day"><h2>${escapeHtml(day)}</h2><div class="card flush">${rows}</div></section>`).join("")
+            || `<p class="empty">${escapeHtml(t(query.has("outcome") || query.has("speaker") ? "rec.no_match" : "rec.no_events"))}</p>`;
+        $("#rec-older").hidden = events.length < recLimit || recLimit >= REC_MAX;
+        open.forEach((id) => {
+            const row = list.querySelector(`[data-rec="${id}"]`);
+            if (row) openRecognition(row);
+        });
+        const target = openId && list.querySelector(`[data-rec="${openId}"]`);
+        if (target) target.scrollIntoView({ block: "center" });
+    } catch (err) {
+        list.innerHTML = `<p class="feedback err">${escapeHtml(err.message)}</p>`;
+    }
+}
+
+function openRecognition(row) {
+    const body = row.querySelector(".rec-body");
+    if (!body.children.length) body.innerHTML = renderRecognitionDetail(recEvents.get(row.dataset.rec));
+    row.open = true;
+}
+
+// "toggle" does not bubble, hence the capture.
+$("#rec-list").addEventListener("toggle", (ev) => {
+    if (ev.target.matches(".rec") && ev.target.open) openRecognition(ev.target);
+}, true);
+
+$("#rec-list").addEventListener("change", (ev) => {
+    if (ev.target.name !== "person") return;
+    ev.target.form.new_name.closest("label").hidden = ev.target.value !== "";
+});
+
+$("#rec-list").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const form = ev.target;
+    const name = form.person.value || form.new_name.value.trim();
+    if (!name) {
+        form.new_name.focus();
+        return;
+    }
+    const btn = form.querySelector("button");
     btn.disabled = true;
     try {
-        const res = await api(`/api/unknown/${sampleId}/assign`, {
+        const res = await api(`/api/unknown/${form.dataset.sample}/assign`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ speaker_name: name.trim(), create_if_missing: true }),
+            body: JSON.stringify({ speaker_name: name, create_if_missing: true }),
         });
-        setStatus(t("rec.assigned_ok", { name: res.speaker_name, n: res.total_samples }), "ok");
-        loadRecognition();
+        setStatus(t("rec.assigned_ok", { name: res.speaker_name, samples: samplesText(res.total_samples) }), "ok");
+        recEvents.get(form.closest(".rec").dataset.rec).unknown_sample_id = null;
+        form.remove();
         loadSpeakers();
     } catch (err) {
         setStatus(t("generic.error", { err: err.message }), "err");
@@ -2947,40 +3135,48 @@ document.addEventListener("click", async (ev) => {
     }
 });
 
-async function loadRecognition() {
-    const list = $("#rec-list");
-    if (!list) return;
-    list.innerHTML = `<p class="meta">${escapeHtml(t("generic.loading"))}</p>`;
-    const outcome = $("#rec-filter-outcome").value;
-    const limit = $("#rec-filter-limit").value;
-    const qs = new URLSearchParams({ limit });
-    if (outcome) qs.set("outcome", outcome);
+// The filter lives in the address, so going back finds it again.
+function recFilterChanged() {
+    const parts = [$("#rec-filter-outcome").value, $("#rec-filter-person").value];
+    const hash = parts[1] ? `history/${parts[0] || "all"}/${encodeURIComponent(parts[1])}`
+        : parts[0] ? `history/${parts[0]}` : "history";
+    history.replaceState(null, "", "#" + hash);
+    route.hash = hash;
+    recLimit = REC_PAGE;
+    loadRecognition();
+}
+
+$("#rec-filter-outcome").addEventListener("change", recFilterChanged);
+$("#rec-filter-person").addEventListener("change", recFilterChanged);
+$("#refresh-rec").addEventListener("click", () => loadRecognition());
+$("#rec-older").addEventListener("click", () => {
+    recLimit = Math.min(REC_MAX, recLimit + REC_PAGE);
+    loadRecognition();
+});
+
+// What the history has gathered, and emptying it: a settings page.
+async function loadRecStats() {
+    const box = $("#rec-stats");
     try {
-        const [events, stats] = await Promise.all([
-            api(`/api/recognition?${qs.toString()}`),
-            api("/api/recognition/stats?hours=24"),
-        ]);
-        renderRecognitionStats(stats);
-        if (!events.events.length) {
-            list.innerHTML =
-                `<p class="meta">${escapeHtml(t("rec.no_events"))}</p>`;
-            return;
-        }
-        list.innerHTML = events.events.map(renderRecognitionEvent).join("");
+        const stats = await api("/api/recognition/stats?hours=24");
+        const facts = (entries) => `<dl class="facts">${entries.sort((a, b) => b[1] - a[1])
+            .map(([name, n]) => `<dt>${escapeHtml(name)}</dt><dd>${n}</dd>`).join("")}</dl>`;
+        const outcomes = Object.entries(stats.per_outcome || {}).map(([outcome, n]) => [recLabel({ outcome }), n]);
+        const people = Object.entries(stats.per_speaker || {});
+        box.innerHTML = outcomes.length
+            ? facts(outcomes) + (people.length ? `<h3>${escapeHtml(t("nav.people"))}</h3>${facts(people)}` : "")
+            : `<p class="meta">${escapeHtml(t("rec.no_events_window"))}</p>`;
     } catch (err) {
-        list.innerHTML = `<p class="feedback err">${escapeHtml(err.message)}</p>`;
+        box.innerHTML = `<p class="feedback err">${escapeHtml(err.message)}</p>`;
     }
 }
 
-$("#refresh-rec").addEventListener("click", loadRecognition);
-$("#rec-filter-outcome").addEventListener("change", loadRecognition);
-$("#rec-filter-limit").addEventListener("change", loadRecognition);
 $("#clear-rec").addEventListener("click", async () => {
     if (!confirm(t("rec.confirm_clear"))) return;
     try {
         const res = await api("/api/recognition", { method: "DELETE" });
         setStatus(t("rec.cleared", { n: res.deleted }), "ok");
-        loadRecognition();
+        loadRecStats();
     } catch (err) {
         setStatus(t("generic.error", { err: err.message }), "err");
     }
@@ -2989,7 +3185,7 @@ $("#test-rec").addEventListener("click", async () => {
     try {
         const res = await api("/api/recognition/test", { method: "POST" });
         setStatus(res.message, res.ok ? "ok" : "err");
-        loadRecognition();
+        loadRecStats();
     } catch (err) {
         setStatus(t("generic.error", { err: err.message }), "err");
     }
@@ -3090,7 +3286,7 @@ if (qualityRescoreBtn) {
     });
 }
 
-// --- Wake word check (experimental) ----------------------------------------
+// --- Wake word check --------------------------------------------------------
 //
 // Per wake word an ordered list of stages, edited as a draft and saved
 // whole (PUT /api/wake/cascade/{word}). Models are uploaded once and can
@@ -3149,23 +3345,27 @@ function wakeAddOptions(draft) {
     return opts;
 }
 
+// One check of a wake word: its name and buttons, then its role and values.
+function renderWakeStage(s, i) {
+    const m = s.kind === "model" ? wakeModels()[s.model] || {} : null;
+    const button = (action, symbol, label) =>
+        `<button type="button" class="icon-btn" data-wake-${action} title="${escapeHtml(label)}" aria-label="${escapeHtml(label)}">${icon(symbol)}</button>`;
+    const field = (label, input, cls = "") =>
+        `<label class="${cls}"><span>${escapeHtml(label)}</span>${input}</label>`;
+    const roles = WAKE_ROLES.map((r) =>
+        `<option value="${r}"${r === s.role ? " selected" : ""}>${escapeHtml(t("wake.role_" + r))}</option>`).join("");
+    const unusable = s.usable === false && s.role !== "off"
+        ? `<span class="badge warn">${escapeHtml(t("wake.unusable"))}</span>` : "";
+    return `<div class="stage" data-idx="${i}">
+        <div class="stage-head"><div><strong>${escapeHtml(wakeStageLabel(s))}</strong> ${unusable}</div>
+            ${i > 0 ? button("up", "up", t("wake.move_up")) : ""}${button("del", "close", t("wake.remove_stage"))}</div>
+        ${field(t("wake.col_role"), `<select data-wake-role>${roles}</select>`, "stage-role")}
+        ${m ? field(t("wake.col_threshold"), `<input type="number" step="0.01" data-wake-thr value="${s.threshold ?? ""}" placeholder="${m.threshold ?? ""}">`)
+            + field(t("wake.col_frames"), `<input type="number" min="1" max="10" data-wake-frames value="${s.frames ?? ""}" placeholder="${m.frames ?? ""}">`) : ""}
+    </div>`;
+}
+
 function renderWakeWord(draft) {
-    const models = wakeModels();
-    const rows = draft.stages.map((s, i) => {
-        const m = s.kind === "model" ? models[s.model] : null;
-        const unusable = s.usable === false && s.role !== "off"
-            ? ` <span class="badge warn">${escapeHtml(t("wake.unusable"))}</span>` : "";
-        const roleSel = `<select data-wake-role>${WAKE_ROLES.map((r) =>
-            `<option value="${r}"${r === s.role ? " selected" : ""}>${escapeHtml(t("wake.role_" + r))}</option>`).join("")}</select>`;
-        const thr = s.kind === "model"
-            ? `<input type="number" step="0.01" data-wake-thr value="${s.threshold ?? ""}" placeholder="${m && m.threshold != null ? m.threshold : ""}" style="width:6em">` : "";
-        const frames = s.kind === "model"
-            ? `<input type="number" min="1" max="10" data-wake-frames value="${s.frames ?? ""}" placeholder="${m && m.frames != null ? m.frames : ""}" style="width:4em">` : "";
-        return `<tr data-idx="${i}"><td>${escapeHtml(wakeStageLabel(s))}${unusable}</td><td>${roleSel}</td>` +
-               `<td>${thr}</td><td>${frames}</td>` +
-               `<td><button type="button" class="secondary small" data-wake-up title="↑">↑</button> ` +
-               `<button type="button" class="danger small" data-wake-del title="×">×</button></td></tr>`;
-    }).join("");
     const listed = draft.checked
         ? `<span class="badge ok">${escapeHtml(t("wake.listed"))}</span>`
         : draft.listed
@@ -3176,17 +3376,15 @@ function renderWakeWord(draft) {
     return `<div class="list-item" data-wake-word="${escapeHtml(draft.id)}">
         <div class="row"><h3>${escapeHtml(draft.phrase || draft.id)} <span class="meta">${escapeHtml(draft.id)}</span></h3>${listed} ${source}</div>
         <div class="row">
-            <label><span>${escapeHtml(t("wake.phrase"))}</span> <input type="text" data-wake-phrase value="${escapeHtml(draft.phrase || "")}" maxlength="60"></label>
-            <label><span>${escapeHtml(t("wake.tail"))}</span> <input type="number" min="0" max="1000" step="50" data-wake-tail value="${draft.tail_ms}" style="width:6em"></label>
+            <label><span>${escapeHtml(t("wake.phrase"))}</span><input type="text" data-wake-phrase value="${escapeHtml(draft.phrase || "")}" maxlength="60"></label>
+            <label><span>${escapeHtml(t("wake.tail"))}</span><input type="number" min="0" max="1000" step="50" data-wake-tail value="${draft.tail_ms}"></label>
             <label class="switch"><input type="checkbox" data-wake-enabled${draft.enabled ? " checked" : ""}><span>${escapeHtml(t("wake.enabled"))}</span></label>
-            <label class="switch" title="${escapeHtml(t("wake.collect_hint"))}"><input type="checkbox" data-wake-collect${draft.collect ? " checked" : ""}><span>${escapeHtml(t("wake.collect"))}</span></label>
+            <label class="switch"><input type="checkbox" data-wake-collect${draft.collect ? " checked" : ""}><span>${escapeHtml(t("wake.collect"))}</span>
+                <small class="meta">${escapeHtml(t("wake.collect_hint"))}</small></label>
         </div>
-        <table class="distances"><thead><tr><th>${escapeHtml(t("wake.col_stage"))}</th><th>${escapeHtml(t("wake.col_role"))}</th>` +
-        `<th>${escapeHtml(t("wake.col_threshold"))}</th><th>${escapeHtml(t("wake.col_frames"))}</th><th></th></tr></thead>
-        <tbody>${rows || `<tr><td colspan="5" class="meta">${escapeHtml(t("wake.no_stages"))}</td></tr>`}</tbody></table>
-        <div class="row">
-            ${options ? `<select data-wake-add>${options}</select> <button type="button" class="secondary" data-wake-add-btn>${escapeHtml(t("wake.add_stage"))}</button>` : ""}
-        </div>
+        <div>${draft.stages.map(renderWakeStage).join("") || `<p class="meta">${escapeHtml(t("wake.no_stages"))}</p>`}</div>
+        ${options ? `<div class="row"><select data-wake-add aria-label="${escapeHtml(t("wake.add_stage"))}">${options}</select>
+            <button type="button" class="secondary" data-wake-add-btn>${escapeHtml(t("wake.add_stage"))}</button></div>` : ""}
         <div class="row">
             <button type="button" data-wake-save>${escapeHtml(t("generic.save"))}</button>
             ${draft.source === "configured" ? `<button type="button" class="secondary" data-wake-reset>${escapeHtml(t("wake.reset"))}</button>` : ""}
@@ -3202,11 +3400,11 @@ function wakeSyncDraft(item) {
     draft.tail_ms = parseInt(item.querySelector("[data-wake-tail]").value, 10) || 0;
     draft.enabled = item.querySelector("[data-wake-enabled]").checked;
     draft.collect = item.querySelector("[data-wake-collect]").checked;
-    item.querySelectorAll("tr[data-idx]").forEach((tr) => {
-        const s = draft.stages[parseInt(tr.dataset.idx, 10)];
-        s.role = tr.querySelector("[data-wake-role]").value;
-        const thr = tr.querySelector("[data-wake-thr]");
-        const frames = tr.querySelector("[data-wake-frames]");
+    item.querySelectorAll("[data-idx]").forEach((row) => {
+        const s = draft.stages[parseInt(row.dataset.idx, 10)];
+        s.role = row.querySelector("[data-wake-role]").value;
+        const thr = row.querySelector("[data-wake-thr]");
+        const frames = row.querySelector("[data-wake-frames]");
         if (thr) s.threshold = thr.value === "" ? null : parseFloat(thr.value);
         if (frames) s.frames = frames.value === "" ? null : parseInt(frames.value, 10);
     });
@@ -3292,10 +3490,6 @@ async function loadWake() {
 let wakeTraining = null;
 let wakeTrainingTimer = null;
 
-function wakeSatelliteName(id) {
-    return String(id || "").replace(/^assist_satellite\./, "").replace(/_assist_satellite$/, "");
-}
-
 function wakeIsoTime(iso) {
     return iso ? String(iso).replace("T", " ") : "";
 }
@@ -3308,7 +3502,7 @@ function renderWakeTrainingForm() {
     const sel = form.querySelector("[name=satellite_id]");
     const current = sel.value;
     const sats = wakeTraining.satellites || [];
-    sel.innerHTML = sats.map((s) => `<option value="${escapeHtml(s)}"${s === current ? " selected" : ""}>${escapeHtml(wakeSatelliteName(s))}</option>`).join("")
+    sel.innerHTML = sats.map((s) => `<option value="${escapeHtml(s)}"${s === current ? " selected" : ""}>${escapeHtml(roomName(s))}</option>`).join("")
         || `<option value="">${escapeHtml(t("wake.training_no_satellites"))}</option>`;
     $("#wake-training-words").innerHTML = (wakeTraining.words || [])
         .map((w) => `<option value="${escapeHtml(w)}"></option>`).join("");
@@ -3355,7 +3549,7 @@ function renderWakeTraining() {
         const runs = (s.runs || []).slice().reverse().map((r) => renderWakeTrainingRun(s, r)).join("");
         return `<div class="list-item" data-wake-training="${escapeHtml(s.id)}" data-satellite="${escapeHtml(s.satellite_id)}">
             <div class="row"><h3>${escapeHtml(what)}</h3>${state}${left}</div>
-            <div class="meta">${escapeHtml(wakeIsoTime(s.started_at))} · ${escapeHtml(wakeSatelliteName(s.satellite_id))} · ${escapeHtml(t("wake.training_runs", { n: (s.runs || []).length }))}${s.error ? " · " + escapeHtml(s.error) : ""}</div>
+            <div class="meta">${escapeHtml(wakeIsoTime(s.started_at))} · ${escapeHtml(roomName(s.satellite_id))} · ${escapeHtml(t("wake.training_runs", { n: (s.runs || []).length }))}${s.error ? " · " + escapeHtml(s.error) : ""}</div>
             ${runs}
             <div class="row">
                 ${s.active
@@ -3381,8 +3575,8 @@ async function loadWakeTraining({ form = true } = {}) {
     const active = (wakeTraining.sessions || []).some((s) => s.active);
     if (active && !wakeTrainingTimer) {
         wakeTrainingTimer = setInterval(() => {
-            const tab = $("#tab-experimental");
-            if (tab && !tab.classList.contains("active")) return;
+            // Nobody is looking: the page is closed, or the card folded.
+            if (!$("#wake-training").offsetParent) return;
             loadWakeTraining({ form: false });
         }, 2000);
     } else if (!active && wakeTrainingTimer) {
@@ -3399,12 +3593,14 @@ function wakeFeedback(el, kind, text) {
 
 if ($("#wake-card")) {
     $("#wake-words").addEventListener("click", async (ev) => {
-        const item = ev.target.closest("[data-wake-word]");
-        if (!item) return;
+        // The button, also when its symbol was hit.
+        const btn = ev.target.closest("button");
+        if (!btn) return;
+        const item = btn.closest("[data-wake-word]");
         const word = item.dataset.wakeWord;
         const fb = item.querySelector("[data-wake-fb]");
-        const tr = ev.target.closest("tr[data-idx]");
-        if (ev.target.matches("[data-wake-add-btn]")) {
+        const row = btn.closest("[data-idx]");
+        if (btn.matches("[data-wake-add-btn]")) {
             const draft = wakeSyncDraft(item);
             const value = item.querySelector("[data-wake-add]").value;
             const [kind, ref] = value.includes(":") ? value.split(/:(.*)/s) : [value, null];
@@ -3414,16 +3610,16 @@ if ($("#wake-card")) {
             if (kind === "voice") stage.role = "advisory";
             draft.stages.push(stage);
             item.outerHTML = renderWakeWord(draft);
-        } else if (ev.target.matches("[data-wake-del]") && tr) {
+        } else if (btn.matches("[data-wake-del]")) {
             const draft = wakeSyncDraft(item);
-            draft.stages.splice(parseInt(tr.dataset.idx, 10), 1);
+            draft.stages.splice(parseInt(row.dataset.idx, 10), 1);
             item.outerHTML = renderWakeWord(draft);
-        } else if (ev.target.matches("[data-wake-up]") && tr) {
+        } else if (btn.matches("[data-wake-up]")) {
             const draft = wakeSyncDraft(item);
-            const i = parseInt(tr.dataset.idx, 10);
+            const i = parseInt(row.dataset.idx, 10);
             if (i > 0) [draft.stages[i - 1], draft.stages[i]] = [draft.stages[i], draft.stages[i - 1]];
             item.outerHTML = renderWakeWord(draft);
-        } else if (ev.target.matches("[data-wake-save]")) {
+        } else if (btn.matches("[data-wake-save]")) {
             const draft = wakeSyncDraft(item);
             const body = {
                 phrase: draft.phrase || null, enabled: draft.enabled, collect: draft.collect,
@@ -3446,14 +3642,14 @@ if ($("#wake-card")) {
             } catch (err) {
                 wakeFeedback(fb, "err", t("generic.error", { err: err.message }));
             }
-        } else if (ev.target.matches("[data-wake-reset]")) {
+        } else if (btn.matches("[data-wake-reset]")) {
             try {
                 await api(`/api/wake/cascade/${encodeURIComponent(word)}`, { method: "DELETE" });
                 await loadWake();
             } catch (err) {
                 wakeFeedback(fb, "err", t("generic.error", { err: err.message }));
             }
-        } else if (ev.target.matches("[data-wake-eval]")) {
+        } else if (btn.matches("[data-wake-eval]")) {
             wakeFeedback(fb, "", t("wake.evaluating"));
             try {
                 const result = await api("/api/wake/evaluate", {
@@ -3483,6 +3679,7 @@ if ($("#wake-card")) {
             renderWake();
             const target = $(`[data-wake-word="${CSS.escape(model.wake_word)}"]`);
             if (target) {
+                setFolded(target.closest(".card"), false);
                 wakeFeedback(target.querySelector("[data-wake-fb]"), "warn", t("wake.added_unsaved"));
                 target.scrollIntoView({ behavior: "smooth", block: "center" });
             }
@@ -3599,49 +3796,47 @@ function escapeHtml(s) {
     }[c]));
 }
 
-// --- Collapsible settings cards --------------------------------------------
+// --- Folding cards ----------------------------------------------------------
 //
-// The settings tab has grown long; every card collapses to its heading.
-// Default: first card (core settings) open, the rest closed. The choice
-// is remembered per card in localStorage. Hidden cards still receive
-// their loadSettings() population — display:none doesn't affect that.
-function initCollapsibleCards() {
-    // Descendant, not direct child: the cards moved inside .settings-group
-    // containers and this selector quietly stopped matching anything, so
-    // every card had been rendering expanded ever since.
-    const groups = document.querySelectorAll("#tab-settings .settings-group");
-    const scopes = groups.length ? groups : [$("#tab-settings")];
-    scopes.forEach((scope) => {
-        scope.querySelectorAll(".card").forEach((card, i) => {
+// Cards in a [data-fold] block fold to their heading. The first one starts
+// open, unless the block says "closed". Each remembers how it was left. What
+// is folded away is still filled in by loadSettings().
+
+function setFolded(card, folded) {
+    card.classList.toggle("folded", folded);
+    card.querySelector("h2").setAttribute("aria-expanded", String(!folded));
+}
+
+function initFolding() {
+    $$("[data-fold]").forEach((block) => {
+        const cards = [...block.children].filter((el) => el.classList.contains("card"));
+        cards.forEach((card, i) => {
             const h2 = card.querySelector("h2");
-            if (!h2) return;
-            const key = "murdock.collapse." + (h2.dataset.i18n || i);
-            card.classList.add("collapsible");
+            const key = "murdock.collapse." + h2.dataset.i18n;
             const stored = localStorage.getItem(key);
-            // First card of each group open, the rest folded away — the
-            // index is per group, so switching group does not land on a
-            // wall of collapsed headings.
-            const collapsed = stored === null ? i > 0 : stored === "1";
-            card.classList.toggle("collapsed", collapsed);
-            h2.addEventListener("click", () => {
-                card.classList.toggle("collapsed");
-                localStorage.setItem(
-                    key, card.classList.contains("collapsed") ? "1" : "0"
-                );
+            card.classList.add("foldable");
+            h2.tabIndex = 0;
+            h2.setAttribute("role", "button");
+            setFolded(card, stored === null ? i > 0 || block.dataset.fold === "closed" : stored === "1");
+            const toggle = () => {
+                setFolded(card, !card.classList.contains("folded"));
+                localStorage.setItem(key, card.classList.contains("folded") ? "1" : "0");
+            };
+            h2.addEventListener("click", toggle);
+            h2.addEventListener("keydown", (ev) => {
+                if (ev.key !== "Enter" && ev.key !== " ") return;
+                ev.preventDefault();
+                toggle();
             });
         });
     });
 }
 
-// Initial load
-loadOverview();
-loadRoles();
-loadSpeakers();
-initMicAvailability();
-initCollapsibleCards();
-api("/api/health")
-    .then((h) => setStatus(t("health.status", { version: h.version, n: h.speakers })))
-    .catch((err) => setStatus(t("health.failed", { err: err.message }), "err"));
+$("#people-enroll-btn").addEventListener("click", () => {
+    const card = $("#enroll-card");
+    setFolded(card, false);
+    card.scrollIntoView({ behavior: "smooth", block: "start" });
+});
 
 // -- Bias-prompt vocabulary editor ---------------------------------
 //
@@ -3685,7 +3880,7 @@ function renderVocabularyPanel() {
                   terms: data.term_count,
                   cap: data.term_cap,
                   version: data.version || "?",
-                  age: data.created_at ? formatTimestamp(data.created_at) : "",
+                  age: data.created_at ? formatDateTime(data.created_at) : "",
               })
             : t("vocab.mirror_none");
     }
@@ -3755,7 +3950,7 @@ async function putVocabSelection(payload) {
         renderVocabularyPanel();
         setStatus(t("vocab.saved"), "ok");
     } catch (err) {
-        setStatus(String(err), "error");
+        setStatus(err.message, "err");
     }
 }
 
@@ -3783,7 +3978,7 @@ async function saveOwnTerms(terms) {
         await loadVocabularyMirror();
         setStatus(t("vocab.saved"), "ok");
     } catch (err) {
-        setStatus(String(err), "error");
+        setStatus(err.message, "err");
     }
 }
 
@@ -3882,7 +4077,7 @@ if (canonList) {
             await loadCanonicalizerHits();
             await loadSettings();
         } catch (err) {
-            setStatus(String(err), "error");
+            setStatus(err.message, "err");
         }
     });
 }
@@ -3892,47 +4087,6 @@ if (canonRefreshBtn) canonRefreshBtn.addEventListener("click", loadCanonicalizer
 
 const vocabRefreshBtn = $("#vocab-refresh-btn");
 if (vocabRefreshBtn) vocabRefreshBtn.addEventListener("click", loadVocabularyMirror);
-
-// ── Settings sub-navigation ────────────────────────────────────────
-//
-// The settings tab grew to a dozen cards; showing one group at a time
-// keeps it scannable. The chosen group is remembered so a save + reload
-// doesn't dump you back at the top.
-const SETTINGS_GROUP_KEY = "murdock.settingsGroup";
-
-function showSettingsGroup(key) {
-    const groups = document.querySelectorAll(".settings-group");
-    if (!groups.length) return;
-    const known = [...groups].map((g) => g.dataset.settingsGroup);
-    const target = known.includes(key) ? key : known[0];
-    groups.forEach((g) => {
-        g.classList.toggle("active", g.dataset.settingsGroup === target);
-    });
-    document.querySelectorAll(".settings-nav-btn").forEach((b) => {
-        b.classList.toggle("active", b.dataset.settingsGroup === target);
-    });
-    try {
-        localStorage.setItem(SETTINGS_GROUP_KEY, target);
-    } catch (err) {
-        /* private mode — remembering is a nicety, not a requirement */
-    }
-}
-
-document.querySelectorAll(".settings-nav-btn").forEach((btn) => {
-    btn.addEventListener("click", () =>
-        showSettingsGroup(btn.dataset.settingsGroup)
-    );
-});
-
-if (document.querySelector(".settings-group")) {
-    let remembered = null;
-    try {
-        remembered = localStorage.getItem(SETTINGS_GROUP_KEY);
-    } catch (err) {
-        remembered = null;
-    }
-    showSettingsGroup(remembered || "recognition");
-}
 
 // ── Whisper detection (experimental) ───────────────────────────────
 const whisperFormEl = $("#whisper-form");
@@ -3957,8 +4111,8 @@ if (whisperFormEl) {
             fb.textContent = t("whisper.saved");
             setStatus(t("whisper.saved"), "ok");
         } catch (err) {
-            fb.className = "feedback error";
-            fb.textContent = String(err);
+            fb.className = "feedback err";
+            fb.textContent = err.message;
         }
     });
 }
@@ -4039,3 +4193,16 @@ if (recAudioForm) {
         }
     });
 }
+
+// --- Start ------------------------------------------------------------------
+//
+// Last in the file: everything the pages use is defined by now.
+
+initMicAvailability();
+initFolding();
+// The people first: every page draws somebody's name and colour.
+loadSpeakers().finally(showPage);
+loadReviewCount();
+api("/api/health")
+    .then((h) => $$("[data-app-version]").forEach((el) => { el.textContent = "Murdock " + h.version; }))
+    .catch((err) => setStatus(t("health.failed", { err: err.message }), "err"));

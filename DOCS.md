@@ -95,12 +95,12 @@ sends every voice run to a Voice Support app, with the wake word audio.
 With `wake_proxy` on, Murdock is that app:
 
 - it checks the wake word with a cascade you set up in the Web UI
-  (Experimental → Wake word check), with uploaded openWakeWord or
+  (More → Wake words), with uploaded openWakeWord or
   vsWakeWord models;
 - it finds where the command ends (Silero);
 - it uses the wake word audio for speaker recognition, and can follow the
   speaker through the command and cut out another voice such as a
-  television (Settings → Trimming).
+  television (More → Voice recognition → Trimming).
 
 To use it, turn on `wake_proxy`, restart the add-on, and point Home
 Assistant's Voice support integration at this add-on's hostname on port
@@ -128,21 +128,21 @@ etc.), the optional `8099/tcp` port can be mapped on the addon's
 
 Ingress needs no extra sign-in. The Murdock integration, scripts and
 direct access on port 8099 need the API token, shown in the Web UI under
-Settings → Home Assistant → API access. On direct access the Web UI asks
+More → Home Assistant → API access. On direct access the Web UI asks
 for it once per browser. After upgrading from 0.13.0 or earlier, Home
 Assistant asks for the token on the existing integration entry.
 
 ## Troubleshooting
 
-- **"Upstream unreachable"** in the Settings tab: the `upstream_uri`
-  host isn't resolvable from inside the addon. Use `core-whisper` (the
-  hostname of another addon) or an IP — `host.docker.internal` does
+- **A speech-to-text service fails its Test** (More → Speech to text):
+  its host isn't resolvable from inside the addon. Use `core-whisper`
+  (the hostname of another addon) or an IP — `host.docker.internal` does
   not work inside HA addons.
-- **Always "unknown"**: run **Debug VAD** in the Speakers tab on one of
-  your enrollments. If the speech ratio is 0 % the upstream audio
-  isn't reaching the embedder; check that the satellite actually
-  streams audio.
-- **HA entities not updating**: check the Home Assistant tab in the Web
+- **Always "unknown"**: open one of these commands in the **History** and
+  play its recording. With no speech in it, check that the satellite
+  actually streams audio. Otherwise say there whose voice it is: it
+  becomes another voice sample of that person.
+- **HA entities not updating**: open More → Home Assistant in the Web
   UI. The **Test** button verifies the addon can reach HA; if it fails,
   the supervisor token wasn't injected — restart the addon.
 
