@@ -170,6 +170,7 @@ class ClusterMemberOut(BaseModel):
     best_speaker: Optional[str]
     best_distance: float
     liveness_score: Optional[float]
+    whisper_score: Optional[float] = None
     satellite_id: Optional[str]
     created_at: float
     tag: Optional[str]

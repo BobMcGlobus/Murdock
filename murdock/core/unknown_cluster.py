@@ -46,6 +46,7 @@ class ClusterMember:
     satellite_id: Optional[str]
     created_at: float
     tag: Optional[str]
+    whisper_score: Optional[float] = None
 
 
 @dataclass
@@ -88,7 +89,7 @@ def _load_samples_with_embeddings(
     with store._lock:  # noqa: SLF001 — intentional, shared sqlite lock
         rows = store.conn.execute(
             "SELECT id, session_id, satellite_id, duration_sec, best_distance, "
-            "best_speaker, liveness_score, tag, created_at, embedding "
+            "best_speaker, liveness_score, whisper_score, tag, created_at, embedding "
             f"FROM unknown_samples {where} "
             "ORDER BY created_at DESC LIMIT ?",
             (limit,),
@@ -113,6 +114,7 @@ def _load_samples_with_embeddings(
             "best_distance": row["best_distance"],
             "best_speaker": row["best_speaker"],
             "liveness_score": row["liveness_score"],
+            "whisper_score": row["whisper_score"],
             "tag": row["tag"],
             "created_at": row["created_at"],
             "embedding": emb,
@@ -160,6 +162,7 @@ def cluster_unknown_samples(
                 satellite_id=s["satellite_id"],
                 created_at=s["created_at"],
                 tag=s["tag"],
+                whisper_score=s["whisper_score"],
             )
             cluster.members.append(member)
             # Update centroid as running mean, re-normalised so future
@@ -186,6 +189,7 @@ def cluster_unknown_samples(
                     satellite_id=s["satellite_id"],
                     created_at=s["created_at"],
                     tag=s["tag"],
+                    whisper_score=s["whisper_score"],
                 )
             )
             clusters.append(cluster)

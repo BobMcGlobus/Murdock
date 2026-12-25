@@ -200,6 +200,9 @@ take the label back.
 - "How many commands keep their recording" counted recordings instead, and
   a command often has two. Set to 20, only about 10 commands kept theirs.
   It now counts commands, so the recordings take more space than before.
+- `GET /api/unknown/clusters`, which groups unknown recordings by voice,
+  has answered with an error since 0.8.5. It works again. Neither the Web
+  UI nor the integration uses it.
 
 ## 0.15.0
 
