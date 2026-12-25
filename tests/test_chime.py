@@ -16,7 +16,6 @@ from murdock.config import Settings
 from murdock.core.chime import (
     MIN_SPEECH_SECONDS,
     find_chime,
-    quiet_spans,
     silence,
     speech_in_window,
 )
@@ -85,7 +84,7 @@ class _SileroLike:
 
 def test_the_blip_silero_hears_in_a_chime_is_not_speech():
     # Measured on the Voice PE's chime: 0.032–0.096 s at 0.89 and 0.53.
-    window = b"\x00" * int(0.3 * _RATE) * 2
+    window = _pcm(_fading(12000, 0.3))
     assert speech_in_window(window, _Segments((0.032, 0.096))) == []
     assert find_chime(window, _Segments((0.032, 0.096))) == [(0, len(window))]
 
@@ -100,13 +99,64 @@ def test_a_word_inside_the_window_is_speech():
     window = b"\x00" * int(0.5 * _RATE) * 2
     word = (0.1, 0.1 + MIN_SPEECH_SECONDS)
     assert speech_in_window(window, _Segments(word)) == [word]
-    assert find_chime(window, _Segments(word)) == [(0, 3200), (8000, len(window))]
 
 
-def test_everything_around_the_speech_is_quiet():
-    assert quiet_spans(1000, []) == [(0, 1000)]
-    assert quiet_spans(16000, [(0.0, 0.5)]) == []
-    assert quiet_spans(16000, [(0.1, 0.2), (0.15, 0.3)]) == [(0, 3200), (9600, 16000)]
+# --- what is taken out of the window -------------------------------------
+
+
+def _fading(value, seconds):
+    """A chime dying away, by 60 dB a second."""
+    n = int(seconds * _RATE)
+    return (value * 10 ** (-3 * np.arange(n) / _RATE)).astype(np.int16)
+
+
+def _rising(value, seconds):
+    """The start of a word, 30 dB up to ``value``."""
+    n = int(seconds * _RATE)
+    return (value * 10 ** (-1.5 * (1 - np.arange(n) / n))).astype(np.int16)
+
+
+def _silenced(*parts, speech=()):
+    [(first, last)] = find_chime(_pcm(*parts), _Segments(*speech)) or [(0, 0)]
+    assert first == 0
+    return last / 2 / _RATE
+
+
+def test_the_cut_is_in_the_dip_before_the_word_not_where_silero_hears_it():
+    # The word begins at 0.35 s; Silero says so 0.13 s later.
+    parts = _fading(12000, 0.3), _gap(0.05), _rising(3000, 0.1), _tone(JONAS, 0.4)
+    assert 0.3 <= _silenced(*parts, speech=[(0.48, 0.85)]) <= 0.35
+
+
+def test_a_word_beginning_as_the_window_ends_is_left_whole():
+    # Nothing Silero would call speech yet.
+    parts = _fading(12000, 0.2), _gap(0.03), _rising(3000, 0.07)
+    assert 0.2 <= _silenced(*parts) <= 0.23
+
+
+def test_a_command_already_under_way_is_not_touched():
+    # Said straight after the wake word: "Um die Hälfte leiser" became "Die
+    # Hälfte leiser", and 12 ms went missing where the window ends.
+    parts = _rising(3000, 0.1), _tone(3000, 0.2)
+    assert _silenced(*parts, speech=[(0.096, 0.288)]) == 0.0
+
+
+def test_a_quiet_microphone_is_not_touched():
+    # A tablet's whole command at -60 dB below full scale; Silero hears none
+    # of its first 0.3 s.
+    parts = _gap(0.2), _tone(30, 0.1)
+    assert _silenced(*parts) == 0.0
+    assert _silenced(_tone(200, 0.1), _gap(0.2)) == 0.0
+
+
+def test_steady_noise_is_not_a_chime():
+    noise = np.random.default_rng(1).normal(0, 2000, int(0.3 * _RATE)).astype(np.int16)
+    assert _silenced(noise) == 0.0
+
+
+def test_a_window_too_short_to_judge_is_left_alone():
+    assert find_chime(b"", _Segments()) == []
+    assert find_chime(_pcm(_tone(CHIME, 0.01)), _Segments()) == []
 
 
 def test_silencing_keeps_the_length_and_the_rest():
@@ -209,7 +259,7 @@ def test_no_window_no_hold(tmp_path):
 
 def test_a_run_shorter_than_the_window_goes_up_at_its_end(tmp_path):
     handler, upstream = _streaming(tmp_path, window=0.5)
-    pcm = _pcm(_tone(CHIME, 0.2), _tone(JONAS, 0.2))
+    pcm = _pcm(_tone(CHIME, 0.15), _gap(0.05), _tone(JONAS, 0.2))
     _stream(handler, pcm)
     assert upstream.writes == []
 

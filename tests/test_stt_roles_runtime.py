@@ -44,7 +44,7 @@ def _service(sid, name, remote=False, kind=KIND_OPENAI):
     return svc
 
 
-def _chain_handler(services, outcomes, *, remote_down=False, log=None):
+def _chain_handler(services, outcomes, *, remote_down=False, log=None, unusable=()):
     log = log if log is not None else []
     backends = {
         s.id: (None if outcomes[s.id] is None else _Backend(s.name, outcomes[s.id], log))
@@ -52,8 +52,11 @@ def _chain_handler(services, outcomes, *, remote_down=False, log=None):
     }
     fake = SimpleNamespace(
         _session_id="s1", _remote_down=remote_down, _rescued_by=None,
-        _language="de",
+        _language="de", _discarded=[],
         context=SimpleNamespace(
+            unusable_answer=lambda text, language: (
+                "language" if text in unusable else None
+            ),
             get_fallback_services=lambda: services,
             is_service_remote=lambda s: s._remote,
             build_stt_backend=lambda s: backends[s.id],
@@ -68,6 +71,7 @@ def _chain_handler(services, outcomes, *, remote_down=False, log=None):
     fake._prefetch = {}
     # The real request helper, so the chain is tested as it runs.
     fake._call_service = lambda *a, **kw: MurdockHandler._call_service(fake, *a, **kw)
+    fake._stand_in_text = lambda *a: MurdockHandler._stand_in_text(fake, *a)
     return fake, log
 
 

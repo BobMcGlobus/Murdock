@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+### Silence after the last word, for engines that decode in blocks
+
+Kroko decodes in blocks of 1.41 s and never looks at a last one that is
+not full, so the end of a command went missing, or all of a short one. A
+Wyoming service now has `tail_silence_sec` (0-3 s, off by default): that
+much silence follows the audio, on the live stream as well as for
+fallbacks and shadows. It is sent at once, so the answer comes well
+under 0.1 s later. 1.5 s suits Kroko. Set through the API for now.
+
+### Wake word check: one model may be enough
+
+A wake word's cascade has a `rule`: `all` (as before, one refusal among
+the required stages refuses) or `any` (one acceptance accepts, and only
+refusals alone refuse). A stage that could not judge is left out either
+way. `POST /api/wake/evaluate` tries a rule on the stored wake words before
+it goes live. Set through the API for now.
+
+### A fallback's text in another language is not used
+
+Parakeet takes no language. Asked because the main service heard nothing,
+it turned a noise or half a German word into "Yeah." or "This is so", and
+the conversation agent answered that. A fallback's text is now dropped
+when it is plainly in another language than the pipeline's, or holds no
+word at all ("Hmm."), and the next fallback is asked. This is judged for
+German and English pipelines only, and in doubt the text goes out: a lone
+title or a device name in its own spelling passes. The main service's text
+is never touched. The recognition log keeps what was dropped (`discarded`).
+On by default; `fallback_same_language` in the speech-to-text roles turns
+it off.
+
+### A known voice for a wake word in doubt: noted, not acted on
+
+When the check refuses a wake word although one of its models came close,
+and the voice is near a known one, the wake history now says so
+(`voice_would_accept`), and the report counts how often it was a false
+alarm after all. It decides nothing yet. On 26 checked wake words of
+December 2026 it would have let in three more real calls and no false
+alarm, too few to act on.
+
 ### The chime no longer reaches speech-to-text
 
 A satellite's microphone hears its own wake chime. On a Voice PE that is a
@@ -11,9 +50,13 @@ it out, but the transcription engines got it whole. A run that held
 nothing but the chime came back from Parakeet as "Yeah." or "Hold it.",
 and the conversation agent answered that.
 
-- Inside the chime window (Settings → "Chime window"), everything that is
-  not speech is now silenced for every transcription engine: main,
-  fallbacks and shadows. On the streaming Wyoming path Murdock holds the
+- A chime inside the chime window (Settings → "Chime window") is now
+  silenced for every transcription engine: main, fallbacks and shadows. A
+  chime is a loud start followed by a dip; the cut is at the quietest moment
+  before the first word. Without one, nothing is touched. (0.16.0b14
+  silenced everything Silero did not call speech, and so took the first
+  syllable of a command said straight after the wake word, or into a quiet
+  microphone.) On the streaming Wyoming path Murdock holds the
   window back until it is complete, then sends it on with the chime
   silenced. A one-shot engine such as Parakeet decodes after the audio
   ends anyway, so this adds no wait. A streaming engine starts that much
@@ -21,8 +64,8 @@ and the conversation agent answered that.
   microphone's own, so the two can be compared.
 - Silero calls the loudest 64 ms of the Voice PE's chime speech. In the
   chime window a speech segment now counts only if it lasts at least
-  0.15 s or runs on past the window. The speaker check uses the same rule,
-  so that blip no longer reaches the voiceprint either.
+  0.15 s or runs on past the window, for the speaker check as well, so that
+  blip no longer reaches the voiceprint either.
 - A run that ends before "Give up after silence" has looked is checked
   when it ends: with the chime silenced, if it holds no more speech than
   that setting's floor, the turn is dropped as "No speech" instead of

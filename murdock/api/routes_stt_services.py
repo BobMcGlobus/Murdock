@@ -45,6 +45,9 @@ class RolesModel(BaseModel):
     fallbacks: List[int] = Field(default_factory=list)
     shadows: List[int] = Field(default_factory=list)
     fallback_on_empty: bool = True
+    #: A fallback's text counts only in the pipeline's language. Left out of
+    #: a request, it stays as it is.
+    fallback_same_language: Optional[bool] = None
 
 
 class ServicesOut(BaseModel):
@@ -99,6 +102,7 @@ def _services_out(ctx: AppContext) -> ServicesOut:
         roles=RolesModel(
             main=roles.main, fallbacks=roles.fallbacks,
             shadows=roles.shadows, fallback_on_empty=roles.fallback_on_empty,
+            fallback_same_language=roles.fallback_same_language,
         ),
     )
 
@@ -132,9 +136,13 @@ async def create_service(body: ServiceIn, ctx: AppContext = Depends(get_context)
 
 @router.put("/roles", response_model=ServicesOut)
 async def set_roles(body: RolesModel, ctx: AppContext = Depends(get_context)):
+    same_language = body.fallback_same_language
+    if same_language is None:
+        same_language = ctx.stt_services.roles().fallback_same_language
     ctx.stt_services.set_roles(SttRoles(
         main=body.main, fallbacks=list(body.fallbacks),
         shadows=list(body.shadows), fallback_on_empty=body.fallback_on_empty,
+        fallback_same_language=same_language,
     ))
     ctx.sync_upstream_from_services()
     return _services_out(ctx)

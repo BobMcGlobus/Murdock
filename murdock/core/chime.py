@@ -8,19 +8,29 @@ transcription engines got it whole, and a run that held nothing but the
 chime came back from Parakeet as "Yeah." or "Hold it.". That text then went
 to the conversation agent.
 
-The chime window (``skip_leading_seconds``) is where the chime is. Inside
-it, everything that is not speech is taken out.
+The chime window (``skip_leading_seconds``) is where the chime is, if there
+is one. Most runs have none: the satellite plays it only sometimes, or the
+command has already begun. So only what looks like a chime is silenced: a
+loud start, then a dip, then the first word or the end of the window.
 
-What counts as speech is the VAD's verdict, with one correction. Silero
-calls the loudest 64 ms of the Voice PE's chime speech, and no word is that
-short. A segment therefore counts only if it lasts at least
-:data:`MIN_SPEECH_SECONDS`, or if it runs on to the end of the window,
-which is a word the window's edge cut off.
+Silencing everything the VAD does not call speech cost the start of the
+command. Silero needs 60-200 ms to call a word speech, and on a quiet
+microphone it misses the first syllable altogether: "Erzähl mir einen Witz"
+arrived as "Ich sehe mir einen Witz". The cut is therefore at the quietest
+moment just before the word, not where Silero notices it.
+
+For the speaker check, which wants nothing but the voice, speech is what the
+VAD says, with one correction. Silero calls the loudest 64 ms of the Voice
+PE's chime speech, and no word is that short. A segment therefore counts only
+if it lasts at least :data:`MIN_SPEECH_SECONDS`, or if it runs on to the end
+of the window, which is a word the window's edge cut off.
 """
 
 from __future__ import annotations
 
 from typing import List, Sequence, Tuple
+
+import numpy as np
 
 SAMPLE_RATE = 16000
 
@@ -30,6 +40,19 @@ MIN_SPEECH_SECONDS = 0.15
 #: A segment ending this close to the window's end runs on past it. Silero
 #: works in 32 ms windows, so the last one can stop short of the end.
 _EDGE_SECONDS = 0.05
+
+#: A word begins up to this much before Silero calls it speech, or before the
+#: window ends without Silero having done so.
+_LEAD_SECONDS = 0.2
+
+#: A chime is at least this loud (dB below full scale), and at least this much
+#: louder than the dip after it. The end of a Voice PE's chime still has -28.
+#: Quiet microphones record whole commands at -60: nothing to take out there.
+_LOUD_DB = -35.0
+_DIP_DB = 10.0
+
+#: Loudness is measured over 20 ms, every 10 ms.
+_FRAME, _HOP = 320, 160
 
 
 def window_bytes(seconds: float) -> int:
@@ -50,26 +73,37 @@ def speech_in_window(window: bytes, vad) -> List[Tuple[float, float]]:
     ]
 
 
-def quiet_spans(
-    length: int, speech: Sequence[Tuple[float, float]]
-) -> List[Tuple[int, int]]:
-    """The byte ranges of a ``length``-byte window that are not ``speech``."""
-    spans: List[Tuple[int, int]] = []
-    pos = 0
-    for start, end in sorted(speech):
-        first = min(length, int(start * SAMPLE_RATE) * 2)
-        last = min(length, int(end * SAMPLE_RATE) * 2)
-        if first > pos:
-            spans.append((pos, first))
-        pos = max(pos, last)
-    if pos < length:
-        spans.append((pos, length))
-    return spans
+def _loudness(window: bytes) -> np.ndarray:
+    """The loudness of each frame, in dB below full scale."""
+    samples = np.frombuffer(window[:len(window) // 2 * 2], dtype="<i2").astype(np.float64)
+    if samples.size < _FRAME:
+        return np.empty(0)
+    energy = np.concatenate(([0.0], np.cumsum(samples ** 2)))
+    starts = np.arange(0, samples.size - _FRAME + 1, _HOP)
+    power = (energy[starts + _FRAME] - energy[starts]) / _FRAME
+    return 10.0 * np.log10(np.maximum(power, 1.0) / 32768.0 ** 2)
 
 
 def find_chime(window: bytes, vad) -> List[Tuple[int, int]]:
-    """The byte ranges of the chime window to silence."""
-    return quiet_spans(len(window), speech_in_window(window, vad))
+    """The byte range of the chime window to silence: one at its start, or none.
+
+    Without a dip there is no telling a chime from a voice, so nothing is
+    taken out: a chime that stays in costs less than a word that does not.
+    """
+    loudness = _loudness(window)
+    speech = speech_in_window(window, vad) if loudness.size else []
+    word = int(speech[0][0] * SAMPLE_RATE) if speech else len(window) // 2
+    last = min(loudness.size - 1, (word - _FRAME) // _HOP)
+    if last < 0:
+        return []
+    first = max(0, last - int(_LEAD_SECONDS * SAMPLE_RATE) // _HOP)
+    # The latest of the quietest frames, so that a chime which only fades is
+    # taken out to its end.
+    dip = last - int(np.argmin(loudness[first:last + 1][::-1]))
+    loudest = loudness[:dip + 1].max()
+    if loudest < _LOUD_DB or loudest - loudness[dip] < _DIP_DB:
+        return []
+    return [(0, (dip * _HOP + _FRAME) * 2)]
 
 
 def silence(audio: bytes, spans: Sequence[Tuple[int, int]]) -> bytes:
