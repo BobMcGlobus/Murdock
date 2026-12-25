@@ -1655,13 +1655,19 @@ button.player:disabled .player-symbol {
     clip-path: inset(0 calc(100% - var(--played, 0%)) 0 0);
 }
 
-.wave-gone {
+.wave-note {
     display: grid;
     align-content: center;
     height: 100%;
     color: var(--warn);
     font-size: 0.875rem;
     text-align: left;
+}
+
+/* Only said when it takes a while. */
+.wave-wait {
+    color: var(--muted);
+    animation: arrive 0.18s 0.4s ease-out both;
 }
 
 /* Where the satellite took it for the wake word. */

@@ -548,19 +548,21 @@ function drawReviewSound(run, { bars, seconds }) {
 
 async function showReviewSound(run) {
     const sound = reviewSound(run);
-    const wave = $("#review-wave");
-    $("#review-play").disabled = !sound.url;
+    const button = $("#review-play"), wave = $("#review-wave");
+    button.disabled = false;
     if (!sound.url) {
-        wave.innerHTML = "";
-        try {
-            await sound.ready;
-        } catch (err) {
-            const why = err.status === 404 ? t("review.gone") : t("review.no_sound", { err: err.message });
-            if (reviewQueue[0] === run) wave.innerHTML = `<span class="wave-gone">${escapeHtml(why)}</span>`;
+        // Play can be tapped already: it starts as soon as the sound is here.
+        showReviewPlaying();
+        wave.innerHTML = `<span class="wave-note wave-wait">${escapeHtml(t("generic.loading"))}</span>`;
+        let failed = null;
+        await sound.ready.catch((err) => { failed = err; });
+        if (reviewQueue[0] !== run) return;
+        if (failed) {
+            const why = failed.status === 404 ? t("review.gone") : t("review.no_sound", { err: failed.message });
+            wave.innerHTML = `<span class="wave-note">${escapeHtml(why)}</span>`;
+            button.disabled = true;
             return;
         }
-        if (reviewQueue[0] !== run) return;
-        $("#review-play").disabled = false;
     }
     // Loaded ahead, it gets here still within the tap, so the browser plays it.
     drawReviewSound(run, sound);
@@ -3062,7 +3064,7 @@ $("#backup-file").addEventListener("change", () => {
     const file = $("#backup-file").files[0];
     const panel = $("#backup-restore-panel");
     if (file) {
-        $("#backup-file-name").textContent = `${file.name} (${formatNumber(file.size / 1048576, 1)} MB)`;
+        $("#backup-file-name").textContent = `${file.name} (${formatNumber(file.size / 1048576, 1)}\u00a0MB)`;
         panel.hidden = false;
     } else {
         panel.hidden = true;
