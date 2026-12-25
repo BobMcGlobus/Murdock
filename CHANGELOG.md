@@ -183,6 +183,13 @@ the newest. `GET /api/wake/review/{clip}/audio` plays one, and `PUT
 /api/wake/review/{clip}` takes `{"label": "wake"}`, `"false"`, or null to
 take the label back.
 
+### Also fixed
+
+- A recording assigned to a person by hand lost the satellite it was heard
+  by, so it never counted towards the separate voiceprint for that
+  satellite, as samples learned automatically do. Now it does, assigned
+  alone or in a group. Recordings assigned earlier stay as they are.
+
 ## 0.15.0
 
 ### A wake word check of its own (experimental)

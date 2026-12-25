@@ -69,6 +69,15 @@ def _resolve_style(ctx, sample_id: int, requested: str) -> str:
     return STYLE_WHISPER if float(score) >= threshold else STYLE_NORMAL
 
 
+def _heard_by(ctx, sample_id: int) -> Optional[str]:
+    """The satellite that recorded a postbox sample.
+
+    It has to travel along when the sample is assigned: a room's own
+    voiceprint is built only from samples that name its satellite.
+    """
+    return (ctx.unknown.get_sample(sample_id) or {}).get("satellite_id")
+
+
 @router.get("", response_model=List[UnknownOut])
 async def list_unknown(
     include_tagged: bool = False,
@@ -141,6 +150,7 @@ async def assign_unknown(
             filename=f"unknown-{sample_id}.wav",
             skip_vad=True,  # user explicitly approved this sample
             style=_resolve_style(ctx, sample_id, body.style),
+            satellite_id=_heard_by(ctx, sample_id),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -292,6 +302,7 @@ async def bulk_assign_unknown(
                 filename=f"unknown-{sid}.wav",
                 skip_vad=True,  # user explicitly clustered these together
                 style=_resolve_style(ctx, sid, getattr(body, "style", "auto")),
+                satellite_id=_heard_by(ctx, sid),
             )
             ctx.unknown.tag(sid, f"assigned:{name}")
             assigned += 1

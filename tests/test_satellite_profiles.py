@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+from murdock.api.routes_unknown import (
+    AssignBody,
+    BulkAssignBody,
+    assign_unknown,
+    bulk_assign_unknown,
+)
 from murdock.core.calibration import compute_adaptive_thresholds
 from murdock.core.db import open_db
 from murdock.core.speaker_store import SpeakerStore
+from murdock.core.unknown_store import UnknownStore
 
 _RATE = 16000
 
@@ -86,6 +95,61 @@ def test_voiceprints_give_each_speaker_and_this_microphones_profile(tmp_path):
     assert prints["anna"]["centroid"].shape == (192,)
     assert prints["anna"]["satellite"] is not None and prints["ben"]["satellite"] is None
     assert all(p["satellite"] is None for p in store.voiceprints(None))
+
+
+# --- recordings assigned by hand -------------------------------------------------
+
+
+def _assigning(store):
+    """What the assignment routes need of the context."""
+    return SimpleNamespace(
+        speakers=store, unknown=UnknownStore(store.conn),
+        get_whisper_threshold=lambda: 0.62,
+    )
+
+
+def _heard(ctx, seed, satellite_id):
+    """An unknown voice as the handler keeps it, with where it was heard."""
+    return ctx.unknown.record(
+        session_id=f"s{seed}", pcm_bytes=_pcm(seed),
+        embedding=FakeEmbedder().embed_pcm(_pcm(seed)), duration_sec=2.0,
+        best_distance=0.6, satellite_id=satellite_id,
+    )
+
+
+def _rooms(store, speaker_id):
+    return {s["filename"]: s["satellite_id"] for s in store.list_samples(speaker_id)}
+
+
+def test_a_recording_assigned_by_hand_counts_for_its_room(tmp_path):
+    store = _store(tmp_path)
+    ctx = _assigning(store)
+    for i in range(2):
+        anna = store.enroll("anna", _pcm(i), 2.0, skip_vad=True,
+                            satellite_id="kitchen").speaker_id
+    assert store.list_satellite_profiles(anna) == {}  # one short
+
+    heard = _heard(ctx, 2, "kitchen")
+    asyncio.run(assign_unknown(heard, AssignBody(speaker_name="anna"), ctx))
+    assert _rooms(store, anna)[f"unknown-{heard}.wav"] == "kitchen"
+    assert store.list_satellite_profiles(anna) == {"kitchen": 3}
+
+
+def test_a_group_assigned_at_once_keeps_the_room_of_each(tmp_path):
+    store = _store(tmp_path)
+    ctx = _assigning(store)
+    # The last one was heard before anybody said which satellite it was.
+    rooms = ["kitchen", "bath", "kitchen", "kitchen", None]
+    heard = [_heard(ctx, i, room) for i, room in enumerate(rooms)]
+
+    out = asyncio.run(bulk_assign_unknown(
+        BulkAssignBody(speaker_name="anna", sample_ids=heard), ctx,
+    ))
+    assert out.assigned == 5 and out.errors == []
+    assert _rooms(store, out.speaker_id) == {
+        f"unknown-{sample_id}.wav": room for sample_id, room in zip(heard, rooms)
+    }
+    assert store.list_satellite_profiles(out.speaker_id) == {"kitchen": 3}
 
 
 # --- verification with sub-profiles --------------------------------------------
