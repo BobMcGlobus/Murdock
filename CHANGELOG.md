@@ -189,6 +189,10 @@ take the label back.
   by, so it never counted towards the separate voiceprint for that
   satellite, as samples learned automatically do. Now it does, assigned
   alone or in a group. Recordings assigned earlier stay as they are.
+- A backup did not say which voice samples were whispered, so a restore
+  put them into the normal voiceprint. Now it does. In an older backup
+  every sample still counts as normal, so make a new one if you have
+  whispered samples.
 
 ## 0.15.0
 

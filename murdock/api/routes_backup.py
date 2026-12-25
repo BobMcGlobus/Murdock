@@ -15,6 +15,7 @@ from pydantic import BaseModel
 
 from murdock.core.audio import decode_wav, to_mono_16k_pcm
 from murdock.core.context import AppContext
+from murdock.core.speaker_store import STYLE_NORMAL
 
 from .deps import get_context
 
@@ -82,6 +83,7 @@ async def export_backup(ctx: AppContext = Depends(get_context)):
                     "duration_sec": sample["duration_sec"],
                     "original_filename": sample.get("filename"),
                     "satellite_id": sample.get("satellite_id"),
+                    "style": sample.get("style") or STYLE_NORMAL,
                 })
                 total_samples += 1
 
@@ -245,6 +247,8 @@ async def restore_backup(
                     source=sample_info.get("source", "upload"),
                     filename=sample_info.get("original_filename"),
                     satellite_id=sample_info.get("satellite_id"),
+                    # An older backup does not say.
+                    style=sample_info.get("style") or STYLE_NORMAL,
                     skip_vad=True,
                 )
                 result.samples_imported += 1

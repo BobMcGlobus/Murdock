@@ -1,13 +1,28 @@
-"""Tests for the settings-backup helpers and the threshold recommendation."""
+"""Tests for backup and restore, and the threshold recommendation."""
 
 from __future__ import annotations
 
+import asyncio
+import io
+import json
+import zipfile
+
 import numpy as np
 import pytest
+from fastapi import UploadFile
 
-from murdock.api.routes_backup import apply_settings, dump_settings
+from murdock.api.routes_backup import (
+    apply_settings,
+    dump_settings,
+    export_backup,
+    restore_backup,
+)
 from murdock.api.routes_settings import recommend_threshold
+from murdock.config import Settings
+from murdock.core.audio import encode_wav
+from murdock.core.context import AppContext
 from murdock.core.db import open_db, set_setting
+from murdock.core.speaker_store import STYLE_NORMAL, STYLE_WHISPER, SpeakerStore
 
 
 # --- settings dump / apply ----------------------------------------------------
@@ -34,6 +49,87 @@ def test_apply_settings_skips_non_strings(tmp_path):
     n = apply_settings(dst, {"good": "1", "bad": 5, 7: "x"})
     assert n == 1
     assert dump_settings(dst) == {"good": "1"}
+
+
+# --- people and their voice samples ----------------------------------------------
+
+
+class _Embedder:
+    """One direction per kind of voice, told by the first byte."""
+
+    def embed_pcm(self, pcm: bytes) -> np.ndarray:
+        vector = np.zeros(192, dtype=np.float32)
+        vector[pcm[0]] = 1.0
+        return vector
+
+
+def _speech(voice: int = 0) -> bytes:
+    """Two seconds of it, 16 kHz mono."""
+    return bytes([voice]) + bytes(2 * 2 * 16000 - 1)
+
+
+def _people(tmp_path, name: str) -> SpeakerStore:
+    return SpeakerStore(open_db(tmp_path / name), _Embedder(), vad=None)
+
+
+def _context(people: SpeakerStore) -> AppContext:
+    return AppContext(
+        settings=Settings(), db=people.conn, embedder=None, vad=None,
+        speakers=people, unknown=None, ha=None, mqtt=None, recognition=None,
+    )
+
+
+def _export(people: SpeakerStore) -> bytes:
+    async def download():
+        response = await export_backup(_context(people))
+        return b"".join([chunk async for chunk in response.body_iterator])
+
+    return asyncio.run(download())
+
+
+def _restore(people: SpeakerStore, archive: bytes, mode: str = "merge"):
+    return asyncio.run(restore_backup(
+        file=UploadFile(io.BytesIO(archive), filename="backup.zip"),
+        mode=mode, restore_settings=False, ctx=_context(people),
+    ))
+
+
+def test_whispered_samples_are_still_whispered_after_a_restore(tmp_path):
+    """As normal ones they would pull the normal voiceprint their way."""
+    old = _people(tmp_path, "old.db")
+    for voice, style in [(0, STYLE_NORMAL), (1, STYLE_WHISPER)] * 2:
+        old.enroll("Anna", _speech(voice), 2.0, style=style)
+
+    new = _people(tmp_path, "new.db")
+    result = _restore(new, _export(old))
+    assert result.samples_imported == 4 and result.errors == []
+    [anna] = new.list_speakers()
+    assert new.whisper_profile_counts() == {anna.id: 2}
+    [before], [after] = old.voiceprints(), new.voiceprints()
+    assert after["centroid"] == pytest.approx(before["centroid"])
+
+
+def test_a_backup_that_does_not_say_how_a_sample_was_spoken(tmp_path):
+    """Every backup made before styles were saved. They count as normal."""
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("manifest.json", json.dumps({"version": 2}))
+        zf.writestr("speakers/Anna/sample_001_upload.wav", encode_wav(_speech()))
+        zf.writestr("speakers/Anna/speaker.json", json.dumps({
+            "name": "Anna", "ha_user_id": None, "role": "Familie",
+            "samples": [{
+                "filename": "sample_001_upload.wav", "source": "upload",
+                "duration_sec": 2.0, "original_filename": "anna.wav",
+                "satellite_id": "kitchen",
+            }],
+        }))
+
+    people = _people(tmp_path, "new.db")
+    result = _restore(people, archive.getvalue())
+    assert result.samples_imported == 1 and result.errors == []
+    [sample] = people.list_samples(people.get_speaker_by_name("Anna").id)
+    assert sample["style"] == STYLE_NORMAL
+    assert sample["satellite_id"] == "kitchen"
 
 
 # --- threshold recommendation --------------------------------------------------
