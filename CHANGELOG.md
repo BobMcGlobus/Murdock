@@ -208,6 +208,11 @@ take the label back.
   but not kept with the recording. Now it is, so the recording joins the
   person's whispered samples. Only with "Detect whispered commands" on
   (More → Experimental). Recordings from before still count as normal.
+- With the same setting on, "Keep learning from recognised commands" also
+  learned from whispered ones and added them to the normal voiceprint. It
+  leaves them out now. What it learned before stays: under People, listen
+  to the samples marked "Learned automatically" and delete the whispered
+  ones.
 
 ## 0.15.0
 

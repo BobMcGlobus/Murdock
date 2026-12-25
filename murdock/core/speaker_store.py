@@ -501,7 +501,8 @@ class SpeakerStore:
         Smart replacement: if at the cap, only replace the worst-scoring
         auto sample when the new sample scores higher.  Recomputes the
         centroid so subsequent verifications benefit from the updated
-        profile.  Returns True if a sample was actually added.
+        profile.  The sample counts as normal speech, so whispered audio
+        must not get here.  Returns True if a sample was actually added.
         """
         now = time.time()
         wav_bytes = encode_wav(audio_16k)

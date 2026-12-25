@@ -2650,9 +2650,10 @@ class MurdockHandler(AsyncEventHandler):
         informative (between ``auto_enroll_min_distance`` and threshold).
         Very close matches (d < min) mean the profile is already good;
         adding them just wastes DB space. Skipped when extraction declined
-        and heard another voice, because the clip is mixed.
+        and heard another voice, because the clip is mixed. Skipped for a
+        whisper, because what is learned here joins the normal voiceprint.
         """
-        if not self.context.get_auto_enroll() or self._mixed_clip:
+        if not self.context.get_auto_enroll() or self._mixed_clip or self._whisper:
             return
         if speaker_id is None or distance is None:
             return

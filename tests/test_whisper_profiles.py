@@ -321,6 +321,30 @@ def test_an_unknown_command_is_assigned_the_way_it_was_spoken(tmp_path, enrolled
     assert [s["style"] for s in ctx.speakers.list_samples(jonas["speaker_id"])] == [style]
 
 
+def test_nothing_is_learned_from_a_recognised_whisper(tmp_path):
+    handler = _handler(tmp_path, auto_enroll=True)
+    ctx = handler.context
+    jonas = _teach(ctx.speakers, "Jonas", STYLE_NORMAL)
+    _teach(ctx.speakers, "Jonas", STYLE_WHISPER)
+
+    def voiceprint():
+        return ctx.speakers.voiceprints()[0]["centroid"]
+
+    def learned():
+        return [s["source"] for s in ctx.speakers.list_samples(jonas)].count("auto")
+
+    before = voiceprint()
+    _run(handler, _command(whispered=True))
+    [event] = ctx.recognition.list_events()
+    assert (event.matched_speaker, event.whisper) == ("Jonas", True)
+    np.testing.assert_allclose(voiceprint(), before, atol=1e-6)
+    assert learned() == 0
+
+    # Spoken normally, a command as far from the voiceprint is learned from.
+    _run(handler, _command(whispered=False))
+    assert learned() == 1
+
+
 def test_whisper_flag_and_score_reach_the_event_payload():
     from murdock.core.event_payload import build_recognition_payload
 
