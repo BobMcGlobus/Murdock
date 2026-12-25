@@ -215,11 +215,20 @@ async def restore_backup(
             _LOGGER.info("Skipping existing speaker: %s", name)
             continue
 
-        sp_dir = sp_path.rsplit("/speaker.json", 1)[0]
-        samples = sp_meta.get("samples", [])
-        first_sample = True
+        # The person first and then the samples, because there may be none,
+        # or none that can be read.
+        try:
+            ctx.speakers.create_speaker(
+                name, role=sp_meta.get("role"), ha_user_id=sp_meta.get("ha_user_id"),
+            )
+        except ValueError as exc:
+            result.errors.append(f"Failed {sp_path}: {exc}")
+            continue
+        result.speakers_created += 1
+        existing_names.add(name.lower())
 
-        for sample_info in samples:
+        sp_dir = sp_path.rsplit("/speaker.json", 1)[0]
+        for sample_info in sp_meta.get("samples", []):
             fname = sample_info.get("filename")
             if not fname:
                 continue
@@ -242,8 +251,6 @@ async def restore_backup(
                     speaker_name=name,
                     pcm_bytes=pcm,
                     duration_sec=duration,
-                    ha_user_id=sp_meta.get("ha_user_id") if first_sample else None,
-                    role=sp_meta.get("role") if first_sample else None,
                     source=sample_info.get("source", "upload"),
                     filename=sample_info.get("original_filename"),
                     satellite_id=sample_info.get("satellite_id"),
@@ -252,14 +259,9 @@ async def restore_backup(
                     skip_vad=True,
                 )
                 result.samples_imported += 1
-                first_sample = False
             except Exception as exc:
                 result.errors.append(f"Failed {wav_path}: {exc}")
                 _LOGGER.warning("Restore sample failed: %s — %s", wav_path, exc)
-
-        if not first_sample:
-            result.speakers_created += 1
-            existing_names.add(name.lower())
 
     # Settings: apply after speakers so a replace-mode wipe can't clobber
     # what we just restored, then reconfigure the live clients.

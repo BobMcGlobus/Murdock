@@ -132,6 +132,39 @@ def test_a_backup_that_does_not_say_how_a_sample_was_spoken(tmp_path):
     assert sample["satellite_id"] == "kitchen"
 
 
+@pytest.mark.parametrize("mode", ["merge", "replace"])
+def test_somebody_without_samples_comes_back_too(tmp_path, mode):
+    """Set up already, samples to follow, or all of them deleted."""
+    old = _people(tmp_path, "old.db")
+    old.enroll("Anna", _speech(), 2.0, role="Admin", ha_user_id="ha-anna")
+    old.create_speaker("Ben", role="Familie", ha_user_id="ha-ben")
+    archive = _export(old)
+
+    # "replace" deletes everybody first, here as well.
+    people = old if mode == "replace" else _people(tmp_path, "new.db")
+    result = _restore(people, archive, mode)
+    assert result.speakers_created == 2 and result.errors == []
+    assert [(p.name, p.role, p.ha_user_id, p.enrollment_count) for p in people.list_speakers()] == [
+        ("Anna", "Admin", "ha-anna", 1), ("Ben", "Familie", "ha-ben", 0),
+    ]
+
+
+def test_somebody_whose_samples_are_missing_comes_back_without_them(tmp_path):
+    people = _people(tmp_path, "m.db")
+    people.enroll("Anna", _speech(), 2.0, role="Admin", ha_user_id="ha-anna")
+    damaged = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(_export(people))) as whole, zipfile.ZipFile(damaged, "w") as zf:
+        for name in whole.namelist():
+            if not name.endswith(".wav"):
+                zf.writestr(name, whole.read(name))
+
+    result = _restore(people, damaged.getvalue(), "replace")
+    assert len(result.errors) == 1 and "Missing audio" in result.errors[0]
+    assert (result.speakers_created, result.samples_imported) == (1, 0)
+    [anna] = people.list_speakers()
+    assert (anna.name, anna.role, anna.ha_user_id) == ("Anna", "Admin", "ha-anna")
+
+
 # --- threshold recommendation --------------------------------------------------
 
 

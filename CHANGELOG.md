@@ -193,6 +193,10 @@ take the label back.
   put them into the normal voiceprint. Now it does. In an older backup
   every sample still counts as normal, so make a new one if you have
   whispered samples.
+- A restore left out people without voice samples and did not say so. With
+  "Delete everybody first" they were gone. They now come back with their
+  role and Home Assistant user, and so do people whose samples cannot be
+  read.
 
 ## 0.15.0
 
