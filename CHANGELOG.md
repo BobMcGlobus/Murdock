@@ -28,9 +28,13 @@ it out, but the transcription engines got it whole. A run that held
 nothing but the chime came back from Parakeet as "Yeah." or "Hold it.",
 and the conversation agent answered that.
 
-- Inside the chime window (Settings → "Chime window"), everything that is
-  not speech is now silenced for every transcription engine: main,
-  fallbacks and shadows. On the streaming Wyoming path Murdock holds the
+- A chime inside the chime window (Settings → "Chime window") is now
+  silenced for every transcription engine: main, fallbacks and shadows. A
+  chime is a loud start followed by a dip; the cut is at the quietest moment
+  before the first word. Without one, nothing is touched. (0.16.0b14
+  silenced everything Silero did not call speech, and so took the first
+  syllable of a command said straight after the wake word, or into a quiet
+  microphone.) On the streaming Wyoming path Murdock holds the
   window back until it is complete, then sends it on with the chime
   silenced. A one-shot engine such as Parakeet decodes after the audio
   ends anyway, so this adds no wait. A streaming engine starts that much
@@ -38,8 +42,8 @@ and the conversation agent answered that.
   microphone's own, so the two can be compared.
 - Silero calls the loudest 64 ms of the Voice PE's chime speech. In the
   chime window a speech segment now counts only if it lasts at least
-  0.15 s or runs on past the window. The speaker check uses the same rule,
-  so that blip no longer reaches the voiceprint either.
+  0.15 s or runs on past the window, for the speaker check as well, so that
+  blip no longer reaches the voiceprint either.
 - A run that ends before "Give up after silence" has looked is checked
   when it ends: with the chime silenced, if it holds no more speech than
   that setting's floor, the turn is dropped as "No speech" instead of

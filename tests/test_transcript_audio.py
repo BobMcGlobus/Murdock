@@ -24,7 +24,7 @@ from wyoming_murdock.handler import MurdockHandler
 _RATE = 16000
 
 # Each sound is a constant sample value.
-CHIME = 500
+CHIME = 12000     # louder than the voice after it, as on a Voice PE
 JONAS = 2000      # enrolled
 STRANGER = 3000   # not enrolled
 
@@ -232,7 +232,7 @@ def test_embedder_gets_speech_without_the_chime(tmp_path):
 def test_short_regions_dropped_by_extraction_are_transcribed(tmp_path):
     s = _setup(tmp_path)
     # The 0.4 s word is too short to score, so extraction drops it.
-    pcm = _pcm(_tone(CHIME, 1.0), _tone(JONAS, 2.0), _gap(0.1), _tone(JONAS, 0.4))
+    pcm = _pcm(_tone(CHIME, 0.9), _gap(0.1), _tone(JONAS, 2.0), _gap(0.1), _tone(JONAS, 0.4))
     _run(s.handler, pcm)
     assert s.sent == ["Licht an"]
     assert s.engine.audio == [_heard(pcm)]
@@ -240,7 +240,7 @@ def test_short_regions_dropped_by_extraction_are_transcribed(tmp_path):
 
 def test_minority_speaker_blocked_by_require_match(tmp_path):
     s = _setup(tmp_path, require_match=True)
-    pcm = _pcm(_tone(CHIME, 1.0), _tone(JONAS, 0.7), _gap(0.1), _tone(STRANGER, 2.3))
+    pcm = _pcm(_tone(CHIME, 0.9), _gap(0.1), _tone(JONAS, 0.7), _gap(0.1), _tone(STRANGER, 2.3))
     _run(s.handler, pcm)
     assert s.sent == [""]
     assert s.engine.audio == []
@@ -249,7 +249,7 @@ def test_minority_speaker_blocked_by_require_match(tmp_path):
 
 def test_minority_speaker_not_published_as_known(tmp_path):
     s = _setup(tmp_path)
-    pcm = _pcm(_tone(CHIME, 1.0), _tone(JONAS, 0.7), _gap(0.1), _tone(STRANGER, 2.3))
+    pcm = _pcm(_tone(CHIME, 0.9), _gap(0.1), _tone(JONAS, 0.7), _gap(0.1), _tone(STRANGER, 2.3))
     _run(s.handler, pcm)
     assert s.sent == ["Licht an"]
     assert s.engine.audio == [_heard(pcm)]
@@ -258,7 +258,7 @@ def test_minority_speaker_not_published_as_known(tmp_path):
 
 def test_majority_speaker_is_extracted_and_recognised(tmp_path):
     s = _setup(tmp_path, require_match=True)
-    pcm = _pcm(_tone(CHIME, 1.0), _tone(JONAS, 2.5), _gap(0.1), _tone(STRANGER, 0.8))
+    pcm = _pcm(_tone(CHIME, 0.9), _gap(0.1), _tone(JONAS, 2.5), _gap(0.1), _tone(STRANGER, 0.8))
     _run(s.handler, pcm)
     assert s.sent == ["Licht an"]
     assert s.engine.audio == [_heard(pcm)]
@@ -283,7 +283,7 @@ def test_chime_window_speech_counts_toward_majority(tmp_path):
 
 def test_early_match_is_reverified(tmp_path):
     s = _setup(tmp_path, require_match=True)
-    pcm = _pcm(_tone(CHIME, 1.0), _tone(JONAS, 0.7), _gap(0.1), _tone(STRANGER, 2.5))
+    pcm = _pcm(_tone(CHIME, 0.9), _gap(0.1), _tone(JONAS, 0.7), _gap(0.1), _tone(STRANGER, 2.5))
     _run(s.handler, pcm, early_match=True)
     assert s.sent == [""]
     assert s.engine.audio == []
@@ -293,7 +293,7 @@ def test_a_confirmed_early_match_is_not_announced_twice(tmp_path):
     """The probe already published Jonas while he was talking; a second
     identical event would fire event-triggered automations twice."""
     s = _setup(tmp_path, require_match=True)
-    _run(s.handler, _pcm(_tone(CHIME, 1.0), _tone(JONAS, 2.5)), early_match=True)
+    _run(s.handler, _pcm(_tone(CHIME, 0.9), _gap(0.1), _tone(JONAS, 2.5)), early_match=True)
     assert s.sent == ["Licht an"]
     assert s.published == []
 
@@ -307,7 +307,7 @@ def test_a_whispered_early_match_is_announced_again(tmp_path):
         score=0.9, rms=0.01, is_whisper=True, voiced_ratio=0.2,
     )
     ctx.classify_voice_style = lambda *a, **kw: "whispered"
-    _run(s.handler, _pcm(_tone(CHIME, 1.0), _tone(JONAS, 2.5)), early_match=True)
+    _run(s.handler, _pcm(_tone(CHIME, 0.9), _gap(0.1), _tone(JONAS, 2.5)), early_match=True)
     assert s.sent == ["Licht an"]
     [event] = s.published
     assert event["speaker"] == "Jonas" and event["whisper"] is True
@@ -316,7 +316,7 @@ def test_a_whispered_early_match_is_announced_again(tmp_path):
 def test_an_early_match_overruled_by_the_full_check_is_corrected(tmp_path):
     """Early on it looked like someone else: the final event must say Jonas."""
     s = _setup(tmp_path, require_match=True)
-    _run(s.handler, _pcm(_tone(CHIME, 1.0), _tone(JONAS, 2.5)),
+    _run(s.handler, _pcm(_tone(CHIME, 0.9), _gap(0.1), _tone(JONAS, 2.5)),
          early_match=True, early_id=2)
     assert _known(s.published) == ["Jonas"]
 
@@ -332,7 +332,7 @@ def test_fallback_and_shadows_get_the_whole_command_without_the_chime(tmp_path):
         shadows.append(audio_16k)
 
     s.handler._run_shadows = _shadows
-    pcm = _pcm(_tone(CHIME, 1.0), _tone(JONAS, 2.0), _gap(0.1), _tone(JONAS, 0.4))
+    pcm = _pcm(_tone(CHIME, 0.9), _gap(0.1), _tone(JONAS, 2.0), _gap(0.1), _tone(JONAS, 0.4))
     _run(s.handler, pcm)
     assert s.sent == ["Licht an"]
     assert s.fallback.audio == [_heard(pcm)]
@@ -345,7 +345,7 @@ def test_no_auto_enroll_when_extraction_declined(tmp_path):
     # the majority; the stranger's 0.7 s is scored. The whole clip still
     # matches.
     pcm = _pcm(
-        _tone(CHIME, 1.0),
+        _tone(CHIME, 0.9), _gap(0.1),
         _tone(JONAS, 0.7), _gap(0.1),
         _tone(JONAS, 0.5), _gap(0.1),
         _tone(JONAS, 0.5), _gap(0.1),
