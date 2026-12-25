@@ -72,6 +72,7 @@ _KEY_MAIN = "stt_main_service"
 _KEY_FALLBACKS = "stt_fallback_services"
 _KEY_SHADOWS = "stt_shadow_services"
 _KEY_FALLBACK_ON_EMPTY = "stt_fallback_on_empty"
+_KEY_FALLBACK_SAME_LANGUAGE = "stt_fallback_same_language"
 
 #: Single-label names and these suffixes are treated as the local network.
 _LOCAL_SUFFIXES = (".local", ".lan", ".home", ".internal", ".home.arpa", ".localdomain")
@@ -153,6 +154,9 @@ class SttRoles:
     fallbacks: List[int] = field(default_factory=list)
     shadows: List[int] = field(default_factory=list)
     fallback_on_empty: bool = True
+    #: Whether a fallback's text counts only in the pipeline's language
+    #: (``murdock.core.language_guard``).
+    fallback_same_language: bool = True
 
 
 def _clean_config(kind: str, config: dict) -> dict:
@@ -320,7 +324,15 @@ class SttServiceStore:
             if self._roles is None:
                 self._roles = self._read_roles()
             r = self._roles
-        return SttRoles(r.main, list(r.fallbacks), list(r.shadows), r.fallback_on_empty)
+        return SttRoles(
+            r.main, list(r.fallbacks), list(r.shadows),
+            r.fallback_on_empty, r.fallback_same_language,
+        )
+
+    def _flag(self, key: str) -> bool:
+        """A stored switch that is on until someone turns it off."""
+        value = get_setting(self.conn, key)
+        return True if value is None else value.lower() in ("1", "true", "yes", "on")
 
     def _read_roles(self) -> SttRoles:
         main_raw = get_setting(self.conn, _KEY_MAIN)
@@ -328,15 +340,12 @@ class SttServiceStore:
             main = int(main_raw) if main_raw else None
         except ValueError:
             main = None
-        on_empty = get_setting(self.conn, _KEY_FALLBACK_ON_EMPTY)
         return SttRoles(
             main=main,
             fallbacks=self._ids(get_setting(self.conn, _KEY_FALLBACKS)),
             shadows=self._ids(get_setting(self.conn, _KEY_SHADOWS)),
-            fallback_on_empty=(
-                True if on_empty is None
-                else on_empty.lower() in ("1", "true", "yes", "on")
-            ),
+            fallback_on_empty=self._flag(_KEY_FALLBACK_ON_EMPTY),
+            fallback_same_language=self._flag(_KEY_FALLBACK_SAME_LANGUAGE),
         )
 
     def set_roles(self, roles: SttRoles) -> SttRoles:
@@ -360,9 +369,16 @@ class SttServiceStore:
             self.conn, _KEY_FALLBACK_ON_EMPTY,
             "true" if roles.fallback_on_empty else "false",
         )
+        set_setting(
+            self.conn, _KEY_FALLBACK_SAME_LANGUAGE,
+            "true" if roles.fallback_same_language else "false",
+        )
         with self._lock:
             self._roles = None
-        return SttRoles(main, fallbacks, shadows, roles.fallback_on_empty)
+        return SttRoles(
+            main, fallbacks, shadows,
+            roles.fallback_on_empty, roles.fallback_same_language,
+        )
 
     # -- backup ------------------------------------------------------------
 

@@ -8,8 +8,8 @@ Kroko decodes in blocks of 1.41 s and never looks at a last one that is
 not full, so the end of a command went missing, or all of a short one. A
 Wyoming service now has `tail_silence_sec` (0-3 s, off by default): that
 much silence follows the audio, on the live stream as well as for
-fallbacks and shadows. It is sent at once, so the answer comes about 0.1 s
-later. 1.5 s suits Kroko. Set through the API for now.
+fallbacks and shadows. It is sent at once, so the answer comes well
+under 0.1 s later. 1.5 s suits Kroko. Set through the API for now.
 
 ### Wake word check: one model may be enough
 
@@ -18,6 +18,28 @@ the required stages refuses) or `any` (one acceptance accepts, and only
 refusals alone refuse). A stage that could not judge is left out either
 way. `POST /api/wake/evaluate` tries a rule on the stored wake words before
 it goes live. Set through the API for now.
+
+### A fallback's text in another language is not used
+
+Parakeet takes no language. Asked because the main service heard nothing,
+it turned a noise or half a German word into "Yeah." or "This is so", and
+the conversation agent answered that. A fallback's text is now dropped
+when it is plainly in another language than the pipeline's, or holds no
+word at all ("Hmm."), and the next fallback is asked. This is judged for
+German and English pipelines only, and in doubt the text goes out: a lone
+title or a device name in its own spelling passes. The main service's text
+is never touched. The recognition log keeps what was dropped (`discarded`).
+On by default; `fallback_same_language` in the speech-to-text roles turns
+it off.
+
+### A known voice for a wake word in doubt: noted, not acted on
+
+When the check refuses a wake word although one of its models came close,
+and the voice is near a known one, the wake history now says so
+(`voice_would_accept`), and the report counts how often it was a false
+alarm after all. It decides nothing yet. On 26 checked wake words of
+December 2026 it would have let in three more real calls and no false
+alarm, too few to act on.
 
 ### The chime no longer reaches speech-to-text
 

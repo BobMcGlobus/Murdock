@@ -1241,6 +1241,25 @@ class AppContext:
     def get_fallback_on_empty(self) -> bool:
         return self.stt_services.roles().fallback_on_empty
 
+    def unusable_answer(self, text: str, language: Optional[str]) -> Optional[str]:
+        """Why a stand-in's text cannot be the answer, or None if it can.
+
+        ``language`` is the pipeline's, or the configured one without it.
+        Never raises: in doubt the text goes out.
+        """
+        if not self.stt_services.roles().fallback_same_language:
+            return None
+        from .language_guard import unusable_answer
+
+        try:
+            return unusable_answer(
+                text, language or self.get_stt_language(),
+                known=self.get_canonicalizer_terms,
+            )
+        except Exception:
+            _LOGGER.exception("Language check failed — the text is used")
+            return None
+
     def service_timeout(self, service) -> float:
         """The service's own timeout, or the global default."""
         value = (service.config or {}).get("timeout_sec") if service else None

@@ -96,6 +96,7 @@ from .wake_cascade import (
     KIND_MODEL,
     KIND_REMOTE,
     KIND_VOICE,
+    MODEL_OWW,
     REJECTED,
     ROLE_ADVISORY,
     ROLE_FALLBACK,
@@ -184,6 +185,14 @@ _MIN_WAKE_AUDIO_MS = 300
 #: Wake word audio that never comes louder than this is not a recording of
 #: anything (a satellite sending its buffer as zeros): it is accepted.
 _SILENT_PEAK = 64
+#: A wake word the models refused, said by a voice this near to a known one
+#: (looser than the voiceprint's own threshold) while a model was at least
+#: this far on the way: noted as "a known voice would have accepted it", and
+#: decided nowhere. The figures fit the 26 checked runs of December 2026
+#: (three more real calls, no false alarm), too few to act on.
+_DOUBT_VOICE_DISTANCE = 0.50
+_DOUBT_OWW_SCORE = 0.2
+_DOUBT_SHARE_OF_THRESHOLD = 0.75
 #: After the run, stages that decide nothing get this long for the log.
 _ADVISORY_GRACE_SECONDS = 1.0
 #: The first message must be run-start, and must come soon.
@@ -1796,6 +1805,7 @@ class WakeProxy:
             if embedding is not None and record.mode != MODE_COLLECT:
                 learnt, command_view = await self._learn(record, embedding, clip_name)
 
+        voice_would = self._voice_would_accept(record, wake_view)
         en, de = record.verdicts.get(EN, Verdict()), record.verdicts.get(DE, Verdict())
         stages = [record.stages[sid].to_row() for sid in record.stage_order
                   if sid in record.stages]
@@ -1839,6 +1849,7 @@ class WakeProxy:
             "command_speaker": command_view.speaker if command_view else None,
             "command_distance": round(command_view.distance, 4)
             if command_view and command_view.distance is not None else None,
+            "voice_would_accept": voice_would,
             "learnt": learnt,
             "clip": clip_name,
             "trim_audio": trim_audio,
@@ -1861,11 +1872,13 @@ class WakeProxy:
                     if record.training else "")
         if record.has_wake_word:
             _LOGGER.info(
-                "[wake] %s: %s — %s → %s (%s) · voice %s · end %s%s%s%s%s",
+                "[wake] %s: %s — %s → %s (%s) · voice %s%s · end %s%s%s%s%s",
                 record.satellite_id or "?", record.wake_word_phrase,
                 " · ".join(_describe_stage(s) for s in stages) or record.mode,
                 record.verdict or "no verdict", record.authority,
-                _describe_view(wake_view), _describe_end(record),
+                _describe_view(wake_view),
+                " (known, would have accepted)" if voice_would else "",
+                _describe_end(record),
                 f" · stt by {record.stt_link}" if record.stt_link else "",
                 f" · label {record.label}" if record.label else "",
                 f" · learnt for {learnt}" if learnt else "", training,
@@ -1875,6 +1888,39 @@ class WakeProxy:
                         "[wake] %s: run without a wake word, %d ms, end %s%s%s",
                         record.satellite_id or "?", row["audio_ms"], _describe_end(record),
                         f" · stt by {record.stt_link}" if record.stt_link else "", training)
+
+    def _voice_would_accept(self, record: RunRecord,
+                            view: Optional[SpeakerView]) -> Optional[dict]:
+        """What a rule not in force yet makes of a refused wake word.
+
+        A model in doubt and a known voice together would accept it. Kept
+        with the run, so the rule can be judged on wake words it was not
+        fitted to before it decides anything.
+        """
+        if (
+            record.verdict != REJECTED or view is None
+            or view.nearest is None or view.distance is None
+            or view.distance > _DOUBT_VOICE_DISTANCE
+        ):
+            return None
+        best: Optional[StageResult] = None
+        for result in record.stages.values():
+            if result.kind != KIND_MODEL or result.score is None or not result.threshold:
+                continue
+            meta = self.models.meta.get(result.id.partition(":")[2]) or {}
+            # openWakeWord's scores are probabilities, crowded at both ends;
+            # any other model is measured against its own threshold.
+            floor = (_DOUBT_OWW_SCORE if meta.get("kind") == MODEL_OWW
+                     else _DOUBT_SHARE_OF_THRESHOLD * result.threshold)
+            if result.score >= floor and (
+                best is None
+                or result.score / result.threshold > best.score / best.threshold
+            ):
+                best = result
+        if best is None:
+            return None
+        return {"speaker": view.nearest, "distance": round(view.distance, 4),
+                "stage": best.id, "score": best.score}
 
     async def _learn(self, record: RunRecord, embedding: np.ndarray,
                      clip_name: Optional[str]) -> tuple[Optional[str], Optional[SpeakerView]]:
@@ -2096,6 +2142,7 @@ class WakeProxy:
                 "runs": 0, "accepted": 0, "rejected": 0, "no_verdict": 0,
                 "false_alarms_through": 0, "false_alarms_caught": 0,
                 "missed": 0, "en_accepted": 0, "de_accepted": 0,
+                "voice_would_accept": 0, "voice_would_accept_false": 0,
             })
             day["runs"] += 1
             verdict = row.get("verdict")
@@ -2104,6 +2151,10 @@ class WakeProxy:
                 day["en_accepted"] += 1
             if row.get("de") == ACCEPTED:
                 day["de_accepted"] += 1
+            if row.get("voice_would_accept"):
+                day["voice_would_accept"] += 1
+                if row.get("label") == LABEL_FALSE:
+                    day["voice_would_accept_false"] += 1
             if row.get("label") == LABEL_FALSE:
                 day["false_alarms_through" if verdict == ACCEPTED
                     else "false_alarms_caught"] += 1

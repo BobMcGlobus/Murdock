@@ -333,6 +333,8 @@ class MurdockHandler(AsyncEventHandler):
         self._transcript_ms: Optional[float] = None
         self._transcript_timing: Optional[dict] = None
         self._rescued_by: Optional[str] = None
+        # What stand-ins offered and could not be the answer, for the log.
+        self._discarded: list = []
         self._stt_prep: Optional[dict] = None
 
         # Canonicalizations applied to this transcript, for the log.
@@ -588,6 +590,7 @@ class MurdockHandler(AsyncEventHandler):
         self._transcript_timing = None
         self._stt_prep = None
         self._rescued_by = None
+        self._discarded = []
         self._canonicalizations = []
         self._whisper = False
         self._whisper_score = None
@@ -1496,13 +1499,14 @@ class MurdockHandler(AsyncEventHandler):
         answer = backup.result()
         if answer["network"] and self.context.is_service_remote(hedge):
             self._remote_down = True
-        if not answer["text"]:
+        text = await self._stand_in_text(hedge, answer["text"])
+        if not text:
             # The stand-in has nothing to offer; the main is the only
             # hope left, so give it the rest of its time.
             return self._take_main(main, await main_task, started)
         _LOGGER.info(
             "[%s] %s still busy after %.1fs — answering with %s (%.0fms): %r",
-            sid, main.name, patience, hedge.name, answer["ms"], answer["text"][:80],
+            sid, main.name, patience, hedge.name, answer["ms"], text[:80],
         )
         self._rescued_by = hedge.name
         self._transcript_ms = (time.monotonic() - started) * 1000
@@ -1511,7 +1515,31 @@ class MurdockHandler(AsyncEventHandler):
             "overtaken": True,
         }
         self._late_main = main_task
-        return answer["text"]
+        return text
+
+    async def _stand_in_text(self, service, text: str) -> str:
+        """A stand-in's text, or "" when it cannot be the answer.
+
+        An engine that takes no language makes English out of a noise or a
+        short German command. Asked because the main heard nothing, it would
+        put words into the silence, and the agent would answer them.
+        """
+        if not text:
+            return ""
+        reason = await asyncio.to_thread(
+            self.context.unusable_answer, text, self._language
+        )
+        if reason is None:
+            return text
+        entry = {"engine": service.name, "text": text[:200], "reason": reason}
+        if entry not in self._discarded:
+            self._discarded.append(entry)
+        _LOGGER.info(
+            "[%s] %s offered %r — not used (%s)", self._session_id, service.name,
+            text[:80],
+            "no words in it" if reason == "no_words" else "not the pipeline's language",
+        )
+        return ""
 
     async def _run_fallback_chain(self, audio_16k: bytes, *, reason: str) -> str:
         """Try the fallback services in order until one answers.
@@ -1524,6 +1552,9 @@ class MurdockHandler(AsyncEventHandler):
         otherwise each of them would burn its own timeout before the
         chain reached the local service at the end, which is the offline
         fallback by virtue of being last.
+
+        A text that cannot be the answer (:meth:`_stand_in_text`) hands on
+        to the next service, too.
 
         Never raises; returns ``""`` when nothing answered.
         """
@@ -1573,14 +1604,14 @@ class MurdockHandler(AsyncEventHandler):
                         "[%s] Fallback %s failed: %s", sid, service.name, result["error"]
                     )
                 continue
-            text = result["text"]
+            text = await self._stand_in_text(service, result["text"])
             if text:
                 self._rescued_by = service.name
                 _LOGGER.info(
                     "[%s] Answered by fallback %s: %r", sid, service.name, text[:80]
                 )
                 return text
-            if reason == "error":
+            if reason == "error" and not result["text"]:
                 # A working service that heard nothing *is* the answer:
                 # nobody said anything. Asking further down the chain
                 # would only add latency.
@@ -2972,6 +3003,8 @@ class MurdockHandler(AsyncEventHandler):
             timing.update(self._main_result)
         if self._rescued_by:
             timing["rescued_by"] = self._rescued_by
+        if getattr(self, "_discarded", None):
+            timing["discarded"] = list(self._discarded)
         if self._gate_ms is not None:
             timing["gate_ms"] = round(self._gate_ms, 1)
         if self._answer_ms is not None:
