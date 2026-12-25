@@ -3049,6 +3049,7 @@ class MurdockHandler(AsyncEventHandler):
                 None,   # best_speaker
                 self._satellite_id,
                 liveness_score,
+                self._whisper_score,
             )
             _LOGGER.info(
                 "[%s] Captured utterance for training (no enrolled speakers)", sid
@@ -3079,6 +3080,7 @@ class MurdockHandler(AsyncEventHandler):
                 best_speaker,
                 self._satellite_id,
                 float(liveness.score),
+                self._whisper_score,
             )
         except Exception:
             _LOGGER.exception("[%s] Failed to log unknown sample", sid)

@@ -203,6 +203,11 @@ take the label back.
 - `GET /api/unknown/clusters`, which groups unknown recordings by voice,
   has answered with an error since 0.8.5. It works again. Neither the Web
   UI nor the integration uses it.
+- A whispered command that nobody was recognised in counted as a normal
+  voice once it was assigned to a person: its whisper score was measured,
+  but not kept with the recording. Now it is, so the recording joins the
+  person's whispered samples. Only with "Detect whispered commands" on
+  (More → Experimental). Recordings from before still count as normal.
 
 ## 0.15.0
 

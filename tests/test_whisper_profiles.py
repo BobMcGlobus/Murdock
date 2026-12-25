@@ -12,9 +12,12 @@ Two properties matter more than the feature itself:
 
 from __future__ import annotations
 
+import asyncio
+
 import numpy as np
 import pytest
 
+from murdock.api.routes_unknown import AssignBody, assign_unknown
 from murdock.core.db import open_db
 from murdock.core.speaker_store import (
     STYLE_NORMAL,
@@ -22,6 +25,8 @@ from murdock.core.speaker_store import (
     WHISPER_PROFILE_MIN_SAMPLES,
     SpeakerStore,
 )
+from murdock.core.unknown_store import UnknownStore
+from test_transcript_audio import _run, _setup
 
 
 class _StyleEmbedder:
@@ -242,6 +247,78 @@ def test_explicit_style_overrides_the_score(tmp_path):
         get_whisper_threshold=lambda: 0.62,
     )
     assert _resolve_style(ctx2, 1, "whisper") == STYLE_WHISPER
+
+
+# ----------------------------------------------------------------------
+# A whispered command, from the microphone to the voiceprint
+# ----------------------------------------------------------------------
+
+
+class _SoundEmbedder(_StyleEmbedder):
+    """Embeds noise as a whisper and a tone as a normal voice.
+
+    Quiet audio lands a little to the side (0.2): near enough to recognise
+    the person, far enough for automatic learning to want the sample.
+    """
+
+    def embed_pcm(self, pcm: bytes) -> np.ndarray:
+        s = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
+        whispered = np.mean(np.diff(np.sign(s)) != 0) > 0.2
+        aside = np.abs(s).max() < 5000
+        vec = np.zeros(self.EMBEDDING_DIM, dtype=np.float32)
+        vec[1 if whispered else 0] = 0.8 if aside else 1.0
+        vec[2] = 0.6 if aside else 0.0
+        return vec
+
+
+def _sound(whispered: bool, level: int) -> bytes:
+    t = np.arange(int(2.5 * 16000)) / 16000
+    if whispered:
+        wave = np.random.default_rng(7).uniform(-1, 1, t.size)
+    else:
+        wave = np.sign(np.sin(2 * np.pi * 130 * t))
+    return (level * wave).astype("<i2").tobytes()
+
+
+def _command(whispered: bool) -> bytes:
+    return _sound(whispered, level=2000)
+
+
+def _teach(store, name: str, style: str) -> int:
+    for _ in range(2):
+        result = store.enroll(
+            speaker_name=name, pcm_bytes=_sound(style == STYLE_WHISPER, level=9000),
+            duration_sec=2.5, source="upload", style=style,
+        )
+    return result.speaker_id
+
+
+def _handler(tmp_path, **kw):
+    """The real handler with the real stores and the real whisper detector."""
+    handler = _setup(tmp_path, extraction=False, **kw).handler
+    ctx = handler.context
+    ctx.vad, ctx.embedder = None, _SoundEmbedder()
+    ctx.speakers = SpeakerStore(ctx.db, ctx.embedder, vad=None)
+    ctx.unknown = UnknownStore(ctx.db)
+    del ctx.detect_whisper
+    ctx.set_enable_whisper_detection(True)
+    ctx.set_unknown_logging(True)
+    return handler
+
+
+@pytest.mark.parametrize("enrolled", [["Mia"], []], ids=["not recognised", "nobody enrolled"])
+@pytest.mark.parametrize("style", [STYLE_WHISPER, STYLE_NORMAL])
+def test_an_unknown_command_is_assigned_the_way_it_was_spoken(tmp_path, enrolled, style):
+    handler = _handler(tmp_path)
+    ctx = handler.context
+    # Mia is only known by the other way of speaking, so she is never matched.
+    for name in enrolled:
+        _teach(ctx.speakers, name, STYLE_NORMAL if style == STYLE_WHISPER else STYLE_WHISPER)
+    _run(handler, _command(style == STYLE_WHISPER))
+
+    [heard] = ctx.unknown.list_samples()
+    jonas = asyncio.run(assign_unknown(heard.id, AssignBody(speaker_name="Jonas"), ctx=ctx))
+    assert [s["style"] for s in ctx.speakers.list_samples(jonas["speaker_id"])] == [style]
 
 
 def test_whisper_flag_and_score_reach_the_event_payload():
