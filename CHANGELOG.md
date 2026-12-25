@@ -197,6 +197,9 @@ take the label back.
   "Delete everybody first" they were gone. They now come back with their
   role and Home Assistant user, and so do people whose samples cannot be
   read.
+- "How many commands keep their recording" counted recordings instead, and
+  a command often has two. Set to 20, only about 10 commands kept theirs.
+  It now counts commands, so the recordings take more space than before.
 
 ## 0.15.0
 

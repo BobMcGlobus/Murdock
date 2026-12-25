@@ -75,6 +75,19 @@ def test_older_utterances_lose_their_audio(tmp_path):
     assert log.get_audio(ids[0], "mic") is None
 
 
+def test_the_limit_counts_commands_not_recordings(tmp_path):
+    """A command has one to three of them and keeps or loses them together."""
+    log = _log(tmp_path)
+    recordings = [
+        ["mic", "upload"], ["mic"], ["mic", "trimmed", "upload"], ["mic", "upload"], ["mic"],
+    ]
+    ids = [_event(log, f"s{i}") for i in range(len(recordings))]
+    for event_id, kinds in zip(ids, recordings):
+        for kind in kinds:
+            log.store_audio(event_id, kind, b"\x00" * 3200, keep_events=3)
+    assert log.audio_for(ids) == dict(zip(ids[-3:], recordings[-3:]))
+
+
 def test_the_log_says_which_recordings_it_still_has(tmp_path):
     log = _log(tmp_path)
     event_id = _event(log)

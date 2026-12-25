@@ -395,9 +395,12 @@ class RecognitionLog:
                     "VALUES (?, ?, ?, ?, ?)",
                     (int(event_id), kind, sqlite3.Binary(pcm), int(sample_rate), time.time()),
                 )
+                # A row is one recording, and an event has up to three.
+                # Without DISTINCT the limit would count those.
                 self.conn.execute(
                     "DELETE FROM event_audio WHERE event_id NOT IN ("
-                    "SELECT event_id FROM event_audio ORDER BY event_id DESC LIMIT ?)",
+                    "SELECT DISTINCT event_id FROM event_audio "
+                    "ORDER BY event_id DESC LIMIT ?)",
                     (int(keep_events),),
                 )
                 self.conn.commit()
