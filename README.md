@@ -111,10 +111,10 @@ cluster, and tag the sample later.
   times is one click instead of five.
 
 ### UI & operations
-- **Web UI** — speaker enrollment (browser mic or WAV/MP3/M4A/OGG/
-  FLAC/WebM upload), sample review with playback, unknown-voice
-  review, cluster review, recognition event log, runtime settings
-  (collapsible sections).
+- **Web UI**, made for the phone first — history of every command with
+  its recording and corrections, a review of the wake words Murdock was
+  unsure of, speaker enrollment (browser mic or WAV/MP3/M4A/OGG/FLAC/
+  WebM upload), sample playback, runtime settings.
 - **Voice map** — 2-D PCA projection of the embedding space: every
   sample, each speaker's centroid, and the unknown samples on one
   scatter plot. Shows at a glance how cleanly speakers separate and
@@ -192,7 +192,7 @@ open http://localhost:8099
 ```
 
 All integration settings (MQTT broker, HA connection, entities) are
-configured **in the Web UI** (Settings tab) — no `.env` file required.
+configured **in the Web UI** (More) — no `.env` file required.
 
 ### Home Assistant setup
 
@@ -200,13 +200,13 @@ configured **in the Web UI** (Settings tab) — no `.env` file required.
    Murdock as a Wyoming ASR provider at `tcp://<host>:10350`.
 2. **Assist Pipeline**: select `murdock-proxy` as the speech-to-text engine.
 3. **Integration** — pick one:
-   - **MQTT (recommended)**: enable it in **Web UI → MQTT**. In the
-     add-on the broker is auto-wired from Mosquitto; standalone, enter
-     your broker host/credentials. Entities appear automatically under a
-     **Murdock** device — no helpers to create.
-   - **REST (legacy)**: **Web UI → Home Assistant** tab, enter HA URL +
-     long-lived token, then **Copy HA template** for a ready-made
-     `configuration.yaml` snippet with all helper entities.
+   - **MQTT (recommended)**: enable it in the Web UI under **More →
+     Home Assistant → MQTT**. In the add-on the broker is auto-wired from
+     Mosquitto; standalone, enter your broker host/credentials. Entities
+     appear automatically under a **Murdock** device — no helpers to
+     create.
+   - **REST (legacy)**: in the same place, enter HA URL + long-lived
+     token and the helper entities you created in Home Assistant.
 4. **Conversation agent**: add to `extra_system_prompt`:
 
    ```

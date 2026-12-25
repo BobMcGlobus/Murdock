@@ -9,13 +9,13 @@ from __future__ import annotations
 import asyncio
 from typing import List, Literal, Optional, Union
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from murdock.core.context import AppContext
 from murdock.core.trimming import HOP_SECONDS, WINDOW_SECONDS
-from murdock.core.wake_review import open_runs
+from murdock.core.wake_review import open_runs, to_judge
 
 from .deps import get_context
 
@@ -55,6 +55,10 @@ class LabelRangeIn(BaseModel):
 class LabelLastIn(BaseModel):
     label: Literal["wake", "false"] = "false"
     target: Optional[Literal["latest", "finished", "rejected"]] = None
+
+
+class JudgeIn(BaseModel):
+    label: Optional[Literal["wake", "false"]] = None
 
 
 class ReplayIn(BaseModel):
@@ -151,13 +155,47 @@ async def label_last(body: LabelLastIn, ctx: AppContext = Depends(get_context)):
     return labelled
 
 
+def _clips(proxy) -> dict:
+    """The recordings of wake words still there, by name."""
+    return {p.name: p for p in proxy.runs_dir.glob("*.wav")} if proxy.runs_dir else {}
+
+
 @router.get("/review")
-async def review(ctx: AppContext = Depends(get_context)):
+async def review(limit: int = Query(default=0, ge=0, le=300),
+                 ctx: AppContext = Depends(get_context)):
     """How many recorded wake words Murdock was unsure of still wait for
-    somebody to say whether they were meant."""
+    somebody to say whether they were meant, and the newest ``limit``."""
     proxy = _proxy(ctx)
-    clips = {path.name for path in proxy.runs_dir.glob("*.wav")} if proxy.runs_dir else set()
-    return {"open": len(open_runs(proxy.history(), clips))}
+    rows, clips = proxy.history(), _clips(proxy)
+    out: dict = {"open": len(open_runs(rows, clips))}
+    if limit:
+        out["runs"] = to_judge(rows, clips, limit, ctx.recognition.commands_since)
+        for run in out["runs"]:
+            run["satellite_name"] = ctx.satellite_label(run["satellite_id"])
+    return out
+
+
+@router.get("/review/{clip}/audio")
+async def review_audio(clip: str, ctx: AppContext = Depends(get_context)):
+    """The wake word as the satellite heard it, and 1.5 s after it."""
+    # Looked up among the files there are, so no name leads out of the folder.
+    path = _clips(_proxy(ctx)).get(clip)
+    if path is None:
+        raise HTTPException(status_code=404, detail="no such recording")
+    return FileResponse(path, media_type="audio/wav", filename=clip,
+                        content_disposition_type="inline")
+
+
+@router.put("/review/{clip}")
+async def judge(clip: str, body: JudgeIn, ctx: AppContext = Depends(get_context)):
+    """Say whether one recorded wake word was meant ("wake") or a false alarm
+    ("false"). Null takes the judgement back."""
+    proxy = _proxy(ctx)
+    # By its recording: ``label_range`` goes by the second, and two satellites
+    # can hear a wake word in the same one, one of them hardly audible.
+    if not proxy._relabel(body.label, lambda row: row.get("clip") == clip):
+        raise HTTPException(status_code=404, detail="no such wake word")
+    return {"open": len(open_runs(proxy.history(), _clips(proxy)))}
 
 
 @router.get("/report")

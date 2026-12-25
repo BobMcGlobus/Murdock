@@ -1484,6 +1484,191 @@ button.chip-x {
 
 /* ── Wider screens ──────────────────────────────────────────────────── */
 
+/* ── Review: one wake word at a time ────────────────────────────────── */
+
+/* As high as the screen: the answers stay under the thumb, whatever is above. */
+.review {
+    display: flex;
+    flex-direction: column;
+    min-height: calc(100vh - 78px - var(--nav-height) - var(--safe-bottom));
+}
+
+.review h2 {
+    font-size: 1.25rem;
+}
+
+#review-run > * + * {
+    margin-top: 6px;
+}
+
+#review-run > *,
+#review-after > * {
+    animation: arrive 0.18s ease-out;
+}
+
+@keyframes arrive {
+    from { opacity: 0; transform: translateX(10px); }
+}
+
+button.player {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 16px;
+    width: 100%;
+    margin-top: 16px;
+    padding: 14px 16px 14px 14px;
+    border-radius: var(--radius);
+    background: var(--raised);
+    color: var(--text);
+}
+
+button.player:not(:disabled):hover {
+    background: var(--raised);
+}
+
+button.player:disabled {
+    opacity: 1;
+}
+
+button.player:disabled .player-symbol {
+    opacity: 0.35;
+}
+
+.player-symbol {
+    display: grid;
+    place-items: center;
+    width: 60px;
+    height: 60px;
+    border-radius: 50%;
+    background: var(--text);
+    color: var(--bg);
+}
+
+.player-symbol .icon {
+    width: 2rem;
+    height: 2rem;
+    margin: 0;
+}
+
+.wave {
+    position: relative;
+    display: block;
+    height: 84px;
+}
+
+.wave svg {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 62px;
+    fill: none;
+    stroke: var(--line-strong);
+    stroke-width: 3;
+    stroke-linecap: round;
+}
+
+.wave path {
+    vector-effect: non-scaling-stroke;
+}
+
+.wave .played {
+    stroke: var(--text);
+    clip-path: inset(0 calc(100% - var(--played, 0%)) 0 0);
+}
+
+.wave-gone {
+    display: grid;
+    align-content: center;
+    height: 100%;
+    color: var(--warn);
+    font-size: 0.875rem;
+    text-align: left;
+}
+
+/* Where the satellite took it for the wake word. */
+.wave-mark {
+    position: absolute;
+    top: 0;
+    height: 64px;
+    border-left: 2px dashed var(--warn);
+}
+
+.wave-mark small {
+    position: absolute;
+    top: 66px;
+    left: 0;
+    transform: translateX(-50%);
+    color: var(--warn);
+    font-size: 0.75rem;
+    font-weight: 500;
+    line-height: 18px;
+    white-space: nowrap;
+}
+
+#review-after:empty {
+    display: none;
+}
+
+#review-note {
+    margin-top: 0;
+}
+
+#review-after .entry {
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+}
+
+.review .hint {
+    margin-top: auto;
+    padding-top: 14px;
+}
+
+.keys {
+    display: none;
+}
+
+.judge {
+    position: sticky;
+    bottom: calc(var(--nav-height) + var(--safe-bottom) + 8px);
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    padding-top: 4px;
+    background: var(--surface);
+}
+
+.judge button {
+    touch-action: manipulation;
+}
+
+.judge .no,
+.judge .yes {
+    min-height: 68px;
+    padding: 7px 8px;
+    border-radius: var(--radius);
+    font-size: 1.0625rem;
+}
+
+.judge .no,
+.judge .no:not(:disabled):hover {
+    border-color: var(--bad);
+    background: var(--bad-tint);
+    color: var(--bad);
+}
+
+.judge .yes,
+.judge .yes:not(:disabled):hover {
+    border-color: var(--ok);
+    background: var(--ok-tint);
+    color: var(--ok);
+}
+
+.judge .no:active,
+.judge .yes:active {
+    transform: scale(0.98);
+}
+
 @media (min-width: 600px) {
     .tiles {
         grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1518,6 +1703,14 @@ button.chip-x {
 
     .phone-only {
         display: none;
+    }
+
+    .review {
+        min-height: 540px;
+    }
+
+    .judge {
+        bottom: 0;
     }
 
     .wide-only {
@@ -1595,9 +1788,12 @@ button.chip-x {
     }
 
     #page-history,
-    #page-review,
     #page-people {
         max-width: 860px;
+    }
+
+    #page-review {
+        max-width: 560px;
     }
 
     .toast-host {
@@ -1661,8 +1857,15 @@ button.chip-x {
     }
 }
 
+@media (min-width: 900px) and (pointer: fine) {
+    .keys {
+        display: block;
+    }
+}
+
 @media (prefers-reduced-motion: reduce) {
     * {
+        animation: none !important;
         transition: none !important;
     }
 }

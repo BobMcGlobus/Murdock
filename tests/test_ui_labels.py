@@ -11,6 +11,8 @@ import pathlib
 import re
 
 import murdock.core.recognition_log as rl
+import murdock.core.wake_review as wr
+from murdock.core.language_guard import REASON_LANGUAGE, REASON_NO_WORDS
 
 _UI = pathlib.Path(__file__).resolve().parent.parent / "murdock" / "ui" / "static"
 
@@ -57,6 +59,18 @@ def test_every_text_the_page_asks_for_exists():
     asked |= set(re.findall(r'\bt\(\s*"([\w.-]*\w)"\s*[,)]', script))
     assert len(asked) > 300, "the pattern no longer finds the keys"
     assert not (asked - defined), f"not defined: {sorted(asked - defined)}"
+
+
+def test_every_reason_has_words():
+    """The page puts these keys together, so the test above misses them."""
+    asked = {f"rec.discarded_{reason}" for reason in (REASON_LANGUAGE, REASON_NO_WORDS)}
+    asked |= {f"review.why_{doubt}" for doubt in (wr.REFUSED, wr.SILENT, wr.UNCHECKED, wr.VOICE)}
+    # These two come up for wake words let through and for refused ones.
+    asked |= {f"review.why_{doubt}_{way}" for doubt in (wr.CLOSE, wr.DISAGREE)
+              for way in ("in", "out")}
+    i18n = (_UI / "i18n.js").read_text(encoding="utf-8")
+    missing = {key for key in asked if i18n.count(f'"{key}":') != 2}
+    assert not missing, f"not in both languages: {sorted(missing)}"
 
 
 def _tag_stream(html: str):

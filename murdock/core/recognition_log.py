@@ -364,6 +364,17 @@ class RecognitionLog:
             for name, e in samples.items()
         }
 
+    def commands_since(self, since: float) -> List[dict]:
+        """Every event from then on, oldest first, with just enough to find
+        the command that belongs to something else."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT id, created_at, satellite_id, outcome, matched_speaker, transcript "
+                "FROM recognition_events WHERE created_at >= ? ORDER BY created_at",
+                (float(since),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def store_audio(
         self, event_id: int, kind: str, pcm: bytes, *, sample_rate: int = 16000,
         keep_events: int = 20,

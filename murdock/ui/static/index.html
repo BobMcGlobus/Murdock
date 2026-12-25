@@ -39,6 +39,9 @@
         <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 6.8h15M9.2 6.6V4.6h5.6v2M6.6 6.8l.9 12.4h9l.9-12.4M10.3 10.6v5M13.7 10.6v5"/></symbol>
         <symbol id="i-check" viewBox="0 0 24 24"><path d="m5.5 12.6 4.2 4.2 8.8-9.4"/></symbol>
         <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5.5v13M5.5 12h13"/></symbol>
+        <symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" d="M8.2 5.6v12.8L18.4 12z"/></symbol>
+        <symbol id="i-pause" viewBox="0 0 24 24"><path stroke-width="3" d="M9 6.5v11M15 6.5v11"/></symbol>
+        <symbol id="i-undo" viewBox="0 0 24 24"><path d="M8.6 5.4 4.8 9.2l3.8 3.8M5.2 9.2h8.6a5.2 5.2 0 0 1 0 10.4H9"/></symbol>
     </svg>
 
     <!-- A bar at the bottom on a phone, a sidebar on a wide screen. -->
@@ -126,8 +129,25 @@
         <section id="page-review" class="page">
             <header class="page-head">
                 <h1 data-i18n="nav.review">Review</h1>
+                <span class="meta" id="review-left"></span>
             </header>
-            <div class="card notice" id="review-card"></div>
+            <div class="card review" id="review-card" hidden>
+                <div id="review-run" aria-live="polite"></div>
+                <button type="button" class="player" id="review-play">
+                    <span class="player-symbol"></span>
+                    <span class="wave" id="review-wave"></span>
+                </button>
+                <div id="review-after"></div>
+                <p class="meta hint" data-i18n="review.hint">Can't hear the word? Then it was a false alarm.</p>
+                <p class="meta keys" data-i18n="review.keys">Keys: ← false alarm, → was meant, space plays, Z undoes.</p>
+                <div class="judge">
+                    <button type="button" class="no" data-judge="false"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg><span data-i18n="review.false">False alarm</span></button>
+                    <button type="button" class="yes" data-judge="wake"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg><span data-i18n="review.wake">Was meant</span></button>
+                    <button type="button" class="secondary" id="review-undo"><svg class="icon" aria-hidden="true"><use href="#i-undo"></use></svg><span data-i18n="review.undo">Undo</span></button>
+                    <button type="button" class="secondary" id="review-later" data-i18n="review.later">Later</button>
+                </div>
+            </div>
+            <div class="card notice" id="review-note" hidden></div>
         </section>
 
         <section id="page-people" class="page">
@@ -492,6 +512,11 @@
                                     <input type="number" step="0.5" min="1" max="120" name="timeout_sec" data-i18n-ph="svc.ph_timeout" placeholder="default">
                                     <small class="meta" data-i18n="svc.timeout_hint">Empty = the default timeout below. A slow cloud model may need more; a fallback that should answer quickly, less.</small>
                                 </label>
+                                <label data-kinds="wyoming">
+                                    <span data-i18n="svc.tail_silence">Silence after the last word (seconds)</span>
+                                    <input type="number" step="0.1" min="0" max="3" name="tail_silence_sec" placeholder="0">
+                                    <small class="meta" data-i18n="svc.tail_silence_hint">Some engines decode in blocks and ignore the last one when it is not full: the end of the command goes missing. This much silence fills it up and costs hardly any time. Kroko needs 1.5; empty means none.</small>
+                                </label>
                                 <div class="row">
                                     <button type="submit" data-i18n="generic.save">Save</button>
                                     <button type="button" id="svc-form-test" class="secondary" data-i18n="svc.test">Test</button>
@@ -507,6 +532,11 @@
                                     <input type="checkbox" name="fallback_on_empty">
                                     <span data-i18n="svc.fallback_on_empty">Ask the fallbacks when the main heard nothing</span>
                                     <small class="meta" data-i18n="svc.fallback_on_empty_hint">An unsure engine returns nothing rather than guessing — honest, and useless to the person waiting. With this on, an empty answer goes down the fallback chain like an error does. Costs latency only in that case.</small>
+                                </label>
+                                <label class="switch">
+                                    <input type="checkbox" name="fallback_same_language">
+                                    <span data-i18n="svc.same_language">Drop a fallback's text in another language</span>
+                                    <small class="meta" data-i18n="svc.same_language_hint">Some engines answer a noise with “Yeah.” or “This is so”, and the voice assistant replies to that. With this on, a fallback's text is dropped when it is plainly in the wrong language or holds no word, and the next fallback is asked. German and English only; in doubt the text counts. The history shows what was dropped.</small>
                                 </label>
                                 <label>
                                     <span data-i18n="stt.language">Language hint (ISO 639-1)</span>
@@ -652,9 +682,9 @@
                                 <details class="advanced">
                                     <summary data-i18n="settings.adv_noise">Advanced: noise &amp; multiple voices</summary>
                                     <label>
-                                        <span data-i18n="settings.skip_leading">Chime window in seconds (non-speech in it is cut before embedding and silenced for speech-to-text)</span>
+                                        <span data-i18n="settings.skip_leading">Chime window (seconds)</span>
                                         <input type="number" step="0.1" min="0" max="5" name="skip_leading_seconds">
-                                        <small class="meta" data-i18n="settings.skip_hint">STT still receives the full audio. Typical value: 1.0 s for ESPHome/Wyoming satellites.</small>
+                                        <small class="meta" data-i18n="settings.skip_hint">Right after the wake word, the microphone also hears the device's own chime. In this window, a chime is silenced for speech-to-text, and the speaker check leaves out everything but speech. Usually 1.0; 0 turns it off.</small>
                                     </label>
                                     <label>
                                         <span data-i18n="settings.min_liveness">Min liveness score (reject TV/background noise)</span>

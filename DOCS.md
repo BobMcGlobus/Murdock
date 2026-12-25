@@ -61,18 +61,20 @@ to the addon's `/data` volume. Addon updates don't wipe your speakers.
 
 ## Enrolling speakers
 
-Open the Web UI → **Speakers** tab, click **Start recording**, say a
-sentence or two, enter a name and hit **Enroll**. Repeat 3–5 times with
-different moods/sentences to train a robust voice profile.
+Open the Web UI → **People** → **Teach a voice**, enter a name, tap
+**Start recording**, say a sentence or two and tap **Save voice sample**.
+Repeat 3–5 times with different moods/sentences to train a robust voice
+profile.
 
 You can also upload pre-recorded audio (WAV, MP3, M4A, OGG, FLAC, WebM)
 if you already have samples lying around.
 
 ## Wiring it into automations
 
-The **Home Assistant** tab has one-click generators for the `input_text`
-helpers Murdock writes into. The `Copy HA template` button produces a
-YAML blob you can drop into `configuration.yaml`. Example automation:
+Connect Murdock under More → Home Assistant in the Web UI: by MQTT
+(recommended, its entities appear by themselves) or, the older way, by
+naming `input_text` helpers you created for it to write into. Example
+automation with such a helper:
 
 ```yaml
 automation:
@@ -119,6 +121,11 @@ background, and records what it hears: whole, labelled, and never
 answered. Murdock calls `assist_satellite.start_conversation` for it,
 through the add-on's own access to Home Assistant.
 
+The **Review** page asks about the wake words Murdock was unsure of. Listen,
+then tap "Was meant" or "False alarm". If the word cannot be heard, it was
+a false alarm. "Test on stored wake words" (More → Wake words) then shows
+how many real calls a setting keeps and how many false alarms it stops.
+
 ## Ingress
 
 The Web UI is exposed through HA's ingress, so you don't need to open
@@ -138,6 +145,9 @@ Assistant asks for the token on the existing integration entry.
   its host isn't resolvable from inside the addon. Use `core-whisper`
   (the hostname of another addon) or an IP — `host.docker.internal` does
   not work inside HA addons.
+- **The end of a command is missing** with a Wyoming service that decodes
+  in blocks, such as Kroko: set "Silence after the last word" to 1.5
+  (More → Speech to text → the service).
 - **Always "unknown"**: open one of these commands in the **History** and
   play its recording. With no speech in it, check that the satellite
   actually streams audio. Otherwise say there whose voice it is: it

@@ -9,7 +9,8 @@ not full, so the end of a command went missing, or all of a short one. A
 Wyoming service now has `tail_silence_sec` (0-3 s, off by default): that
 much silence follows the audio, on the live stream as well as for
 fallbacks and shadows. It is sent at once, so the answer comes well
-under 0.1 s later. 1.5 s suits Kroko. Set through the API for now.
+under 0.1 s later. 1.5 s suits Kroko. In the Web UI: More → Speech to
+text → the service → "Silence after the last word".
 
 ### Wake word check: one model may be enough
 
@@ -17,7 +18,8 @@ A wake word's cascade has a `rule`: `all` (as before, one refusal among
 the required stages refuses) or `any` (one acceptance accepts, and only
 refusals alone refuse). A stage that could not judge is left out either
 way. `POST /api/wake/evaluate` tries a rule on the stored wake words before
-it goes live. Set through the API for now.
+it goes live. In the Web UI: More → Wake words → "When several checks
+decide"; "Test on stored wake words" tries the choice before it is saved.
 
 ### A fallback's text in another language is not used
 
@@ -28,16 +30,18 @@ when it is plainly in another language than the pipeline's, or holds no
 word at all ("Hmm."), and the next fallback is asked. This is judged for
 German and English pipelines only, and in doubt the text goes out: a lone
 title or a device name in its own spelling passes. The main service's text
-is never touched. The recognition log keeps what was dropped (`discarded`).
-On by default; `fallback_same_language` in the speech-to-text roles turns
-it off.
+is never touched. The recognition log keeps what was dropped (`discarded`),
+and the History shows it with the command. On by default; to turn it off:
+More → Speech to text → "Drop a fallback's text in another language"
+(`fallback_same_language` in the speech-to-text roles).
 
 ### A known voice for a wake word in doubt: noted, not acted on
 
 When the check refuses a wake word although one of its models came close,
 and the voice is near a known one, the wake history now says so
-(`voice_would_accept`), and the report counts how often it was a false
-alarm after all. It decides nothing yet. On 26 checked wake words of
+(`voice_would_accept`), the Review page asks about it, and the report
+counts how often it was a false alarm after all. It decides nothing yet.
+On 26 checked wake words of
 December 2026 it would have let in three more real calls and no false
 alarm, too few to act on.
 
@@ -130,9 +134,30 @@ are at least 44 px high, and the same 64 commands fit on about 5 screens.
 - Nothing is lost: every setting and function is still there.
 
 API: `GET /api/recognition` takes several outcomes, comma-separated
-(`outcome=blocked-tv-noise,blocked-no-match`). `GET /api/wake/review`
-counts the recorded wake words Murdock was unsure of and nobody has
-labelled yet; judging them in the Web UI comes next.
+(`outcome=blocked-tv-noise,blocked-no-match`).
+
+### Review: say which wake words were meant
+
+Only labels tell how often a wake word goes off by mistake, or is refused
+although it was meant, and a model can only be improved with them. The Web
+UI had no place to label, so nobody did. The new **Review** page asks
+about the recorded wake words Murdock was unsure of: its checks disagreed,
+a score was within 10 % of its threshold, a single check refused, nothing
+checked at all, a known voice was refused, or nobody said anything
+afterwards. The clear ones are left alone.
+
+- One wake word at a time, with its room, why Murdock was unsure, the
+  recording, where in it the wake word went off, and what was said after
+  it. One tap answers: "Was meant" or "False alarm". The next recording
+  plays right away, so ten of them take well under a minute.
+- "Undo" takes back one answer after the other, "Later" puts a wake word
+  off to the end. An answer that could not be saved comes up again.
+- On a computer: ← false alarm, → was meant, space plays, Z undoes.
+
+API: `GET /api/wake/review` counts them, `?limit=` (up to 300) also lists
+the newest. `GET /api/wake/review/{clip}/audio` plays one, and `PUT
+/api/wake/review/{clip}` takes `{"label": "wake"}`, `"false"`, or null to
+take the label back.
 
 ## 0.15.0
 

@@ -49,7 +49,7 @@ async function api(path, options = {}) {
             const body = await res.json();
             if (body.detail) detail = body.detail;
         } catch {}
-        throw new Error(detail);
+        throw Object.assign(new Error(detail), { status: res.status });
     }
     const ct = res.headers.get("content-type") || "";
     if (ct.includes("application/json")) return res.json();
@@ -196,6 +196,7 @@ function showPage() {
     route = { hash, page, parts: rest };
     $$(".page").forEach((el) => el.classList.toggle("active", el.id === "page-" + page));
     $$(".nav-item").forEach((el) => markCurrent(el, el.dataset.page === page));
+    reviewPlayer.pause();
     PAGES[page](...rest);
     window.scrollTo(0, followedLink ? 0 : scrolledTo[hash] || 0);
     followedLink = false;
@@ -246,9 +247,13 @@ wideScreen.addEventListener("change", () => {
 // Back in the app after a while: show what happened meanwhile, unless
 // somebody is in the middle of an entry.
 document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState !== "visible") return;
+    if (document.visibilityState !== "visible") {
+        reviewPlayer.pause();
+        return;
+    }
     if (route.page === "home") loadHome();
     if (route.page === "history" && !$(".rec[open]")) loadRecognition();
+    if (route.page === "review" && !reviewQueue.length) loadReview();
 });
 
 // --- Home -------------------------------------------------------------------
@@ -363,26 +368,290 @@ async function loadHome() {
 }
 
 // --- Review -----------------------------------------------------------------
+//
+// One wake word at a time: listen, say whether it was meant, and the next one
+// plays. The recordings to come are loaded meanwhile, so each takes one tap
+// and about three seconds.
+
+const REVIEW_AHEAD = 3;
+const REVIEW_BARS = 56;
+const REVIEW_LEAD = 2.5;            // seconds to hear before it went off
+const reviewPlayer = new Audio();
+const reviewSounds = new Map();     // by recording, the one used last at the end
+let reviewQueue = [];
+let reviewLater = [];
+let reviewJudged = [];              // what was said here, to take it back
+let reviewAutoplay = false;         // from the first time somebody presses play
+let reviewSaving = Promise.resolve();
+let reviewJudgedAt = 0;
+let reviewFrame = 0;
+
+function showReviewCount(open) {
+    const count = $("#review-count");
+    count.hidden = !open;
+    count.textContent = open > 99 ? "99+" : open || "";
+}
 
 // Null when Murdock does not check wake words at all.
 async function loadReviewCount() {
     const review = await api("/api/wake/review").catch(() => null);
-    const count = $("#review-count");
-    count.hidden = !review || !review.open;
-    count.textContent = review && review.open > 99 ? "99+" : review ? review.open : "";
+    showReviewCount(review && review.open);
     return review;
 }
 
 async function loadReview() {
-    const review = await loadReviewCount();
-    const box = $("#review-card");
-    if (!review) {
-        box.innerHTML = `<p>${escapeHtml(t("review.off"))}</p><p><a href="#more/wake">${escapeHtml(t("more.wake"))}</a></p>`;
+    try {
+        await reviewSaving;
+        const { open, runs } = await api("/api/wake/review?limit=300");
+        const later = new Set(reviewLater.map((run) => run.clip));
+        reviewLater = runs.filter((run) => later.has(run.clip));
+        reviewQueue = runs.filter((run) => !later.has(run.clip));
+        showReviewCount(open);
+        showReview();
+    } catch (err) {
+        reviewQueue = [];
+        showReviewNote(`<p>${escapeHtml(err.status === 404 ? t("review.off") : t("generic.error", { err: err.message }))}</p>
+            <div class="entries">${linkRow({ href: "#more/wake", lead: "wave", title: t("more.wake") })}</div>`);
+    }
+}
+
+function reviewDoubt(run) {
+    const key = "review.why_" + run.doubt;
+    return ["disagree", "close"].includes(run.doubt) ? t(key + (run.accepted ? "_in" : "_out"))
+        : t(key, { name: run.voice });
+}
+
+// What was said after it often settles the matter without listening.
+function reviewCommand(e) {
+    if (!e || !e.transcript) return "";
+    const group = recGroup(e);
+    const who = group === "match" ? e.matched_speaker : t("rec.group_" + group);
+    return `<a class="entry" href="#history/${e.id}">${recAvatar(e)}
+        <span class="entry-main">
+            <span class="entry-title">${escapeHtml(t("rec.quote", { text: e.transcript }))}</span>
+            <span class="entry-sub">${escapeHtml(`${t("review.then")} · ${who}`)}</span>
+        </span>
+        <span class="entry-trail">${icon("next")}</span></a>`;
+}
+
+function showReview() {
+    const run = reviewQueue[0];
+    reviewPlayer.pause();
+    if (!run) {
+        showReviewEnd();
         return;
     }
-    box.innerHTML = `<h2>${escapeHtml(review.open ? t("review.open", { n: review.open }) : t("review.none"))}</h2>
-        <p class="meta">${escapeHtml(t("review.soon"))}</p>`;
+    $("#review-note").hidden = true;
+    $("#review-card").hidden = false;
+    showReviewProgress();
+    $("#review-run").innerHTML = `<h2>${escapeHtml(t("review.question", { word: run.wake_word }))}</h2>
+        <p class="meta">${escapeHtml(`${roomName(run.satellite_id, run.satellite_name)} · ${formatDay(run.created_at)}, ${formatClock(run.created_at)}`)}</p>
+        <p>${escapeHtml(reviewDoubt(run))}</p>`;
+    $("#review-after").innerHTML = reviewCommand(run.command);
+    showReviewSound(run);
+    reviewQueue.slice(1, 1 + REVIEW_AHEAD).forEach(reviewSound);
 }
+
+function showReviewProgress() {
+    $("#review-left").textContent = t("review.left", { n: reviewQueue.length });
+    $("#review-undo").disabled = !reviewJudged.length;
+}
+
+function showReviewNote(html) {
+    $("#review-card").hidden = true;
+    $("#review-left").textContent = "";
+    $("#review-note").hidden = false;
+    $("#review-note").innerHTML = html;
+}
+
+function showReviewEnd() {
+    const said = (label) => reviewJudged.filter((j) => j.label === label).length;
+    const judged = reviewJudged.length, later = reviewLater.length;
+    if (!judged && !later) {
+        showReviewNote(`<h2>${escapeHtml(t("review.none"))}</h2><p class="meta">${escapeHtml(t("review.none_hint"))}</p>`);
+        return;
+    }
+    showReviewNote(`<h2>${escapeHtml(later ? t("review.postponed", { n: later }) : t("review.done"))}</h2>
+        ${judged ? `<p>${escapeHtml(t("review.done_sum", { wake: said("wake"), false: said("false") }))}</p>` : ""}
+        <div class="row">
+            ${later ? `<button type="button" data-review-again>${escapeHtml(t("review.again"))}</button>` : ""}
+            ${judged ? `<button type="button" class="secondary" data-review-undo>${icon("undo")}${escapeHtml(t("review.undo"))}</button>` : ""}
+        </div>
+        ${judged ? `<div class="entries">${linkRow({ href: "#more/wake", lead: "wave", title: t("more.wake"), sub: escapeHtml(t("review.done_next")), wraps: true })}</div>` : ""}`);
+}
+
+// The recording, and its loudness as bars.
+function reviewSound(run) {
+    const sound = reviewSounds.get(run.clip) || { url: "", bars: [], seconds: 0 };
+    reviewSounds.delete(run.clip);
+    reviewSounds.set(run.clip, sound);
+    if (!sound.ready) {
+        sound.ready = loadReviewSound(run, sound);
+        // Tried again when its turn comes.
+        sound.ready.catch(() => reviewSounds.delete(run.clip));
+    }
+    if (reviewSounds.size > 4 * REVIEW_AHEAD) {
+        const [oldest, old] = reviewSounds.entries().next().value;
+        URL.revokeObjectURL(old.url);
+        reviewSounds.delete(oldest);
+    }
+    return sound;
+}
+
+async function loadReviewSound(run, sound) {
+    const res = await api(`/api/wake/review/${encodeURIComponent(run.clip)}/audio`);
+    const data = await res.arrayBuffer();
+    // 16 kHz, 16 bit, mono, after a header of 44 bytes.
+    const samples = new Int16Array(data, 44, (data.byteLength - 44) >> 1);
+    const step = Math.max(1, Math.floor(samples.length / REVIEW_BARS));
+    for (let i = 0; i < REVIEW_BARS; i++) {
+        sound.bars.push(samples.subarray(i * step, (i + 1) * step).reduce((top, v) => Math.max(top, Math.abs(v)), 0));
+    }
+    sound.seconds = samples.length / 16000;
+    sound.url = URL.createObjectURL(new Blob([data], { type: "audio/wav" }));
+}
+
+function drawReviewSound(run, { bars, seconds }) {
+    const top = Math.max(...bars, 1);
+    const path = bars.map((v, i) => {
+        const half = Math.max(1, (28 * v) / top);
+        return `M${i * 4 + 2} ${(32 - half).toFixed(1)}v${(2 * half).toFixed(1)}`;
+    }).join("");
+    const wave = (cls) => `<svg class="${cls}" viewBox="0 0 ${bars.length * 4} 64" preserveAspectRatio="none" aria-hidden="true"><path d="${path}"/></svg>`;
+    const mark = run.wake_word_ms ? Math.min(100, run.wake_word_ms / (10 * seconds)) : 0;
+    $("#review-wave").innerHTML = wave("") + wave("played")
+        + (mark ? `<span class="wave-mark" style="left:${mark.toFixed(1)}%"><small>${escapeHtml(t("review.mark"))}</small></span>` : "");
+}
+
+async function showReviewSound(run) {
+    const sound = reviewSound(run);
+    const wave = $("#review-wave");
+    $("#review-play").disabled = !sound.url;
+    if (!sound.url) {
+        wave.innerHTML = "";
+        try {
+            await sound.ready;
+        } catch (err) {
+            const why = err.status === 404 ? t("review.gone") : t("review.no_sound", { err: err.message });
+            if (reviewQueue[0] === run) wave.innerHTML = `<span class="wave-gone">${escapeHtml(why)}</span>`;
+            return;
+        }
+        if (reviewQueue[0] !== run) return;
+        $("#review-play").disabled = false;
+    }
+    // Loaded ahead, it gets here still within the tap, so the browser plays it.
+    drawReviewSound(run, sound);
+    showReviewPlaying();
+    if (reviewAutoplay) playReview();
+}
+
+function playReview() {
+    const run = reviewQueue[0], sound = run && reviewSounds.get(run.clip);
+    if (!sound || !sound.url || route.page !== "review") return;
+    if (reviewPlayer.src !== sound.url) {
+        reviewPlayer.src = sound.url;
+        reviewPlayer.currentTime = Math.max(0, (run.wake_word_ms || 0) / 1000 - REVIEW_LEAD);
+    }
+    // Refused by the browser, it simply waits for a tap on the button.
+    reviewPlayer.play().catch(() => {});
+}
+
+function showReviewPlaying() {
+    const playing = !reviewPlayer.paused;
+    const button = $("#review-play"), wave = $("#review-wave");
+    button.querySelector(".player-symbol").innerHTML = icon(playing ? "pause" : "play");
+    button.setAttribute("aria-label", t(playing ? "review.pause" : "review.play"));
+    const follow = () => {
+        const run = reviewQueue[0], sound = run && reviewSounds.get(run.clip);
+        const share = sound && reviewPlayer.src === sound.url ? reviewPlayer.currentTime / reviewPlayer.duration : 0;
+        wave.style.setProperty("--played", `${(100 * share || 0).toFixed(1)}%`);
+        if (!reviewPlayer.paused) reviewFrame = requestAnimationFrame(follow);
+    };
+    cancelAnimationFrame(reviewFrame);
+    follow();
+}
+
+["play", "pause", "ended"].forEach((type) => reviewPlayer.addEventListener(type, showReviewPlaying));
+
+function toggleReviewSound() {
+    reviewAutoplay = true;
+    if (reviewPlayer.paused) playReview();
+    else reviewPlayer.pause();
+}
+
+function saveReview(run, label) {
+    // One after the other: an answer and its undoing must not overtake each other.
+    reviewSaving = reviewSaving.then(async () => {
+        try {
+            const { open } = await api(`/api/wake/review/${encodeURIComponent(run.clip)}`, {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ label }),
+            });
+            showReviewCount(open);
+        } catch (err) {
+            setStatus(t("review.not_saved", { err: err.message }), "err");
+            reviewJudged = reviewJudged.filter((j) => j.run !== run);
+            // It comes up again, unless it is gone for good.
+            if (err.status !== 404 && !reviewQueue.includes(run)) reviewQueue.push(run);
+            if ($("#review-card").hidden) showReview();
+            else showReviewProgress();
+        }
+    });
+}
+
+function judgeReview(label) {
+    // A finger that taps twice means one answer.
+    if (!reviewQueue.length || Date.now() - reviewJudgedAt < 350) return;
+    reviewJudgedAt = Date.now();
+    const run = reviewQueue.shift();
+    reviewJudged.push({ run, label });
+    saveReview(run, label);
+    showReview();
+}
+
+function undoReview() {
+    const last = reviewJudged.pop();
+    if (!last) return;
+    saveReview(last.run, null);
+    reviewQueue.unshift(last.run);
+    showReview();
+}
+
+function postponeReview() {
+    reviewLater.push(reviewQueue.shift());
+    showReview();
+}
+
+function reviewPostponed() {
+    reviewQueue = reviewLater;
+    reviewLater = [];
+    showReview();
+}
+
+$("#page-review").addEventListener("click", (ev) => {
+    const button = ev.target.closest("button");
+    if (!button) return;
+    // Clicked with a mouse, it must not swallow the next press of the space bar.
+    if (ev.detail) button.blur();
+    if (button.dataset.judge) judgeReview(button.dataset.judge);
+    else if (button.id === "review-play") toggleReviewSound();
+    else if (button.id === "review-later") postponeReview();
+    else if (button.id === "review-undo" || button.matches("[data-review-undo]")) undoReview();
+    else if (button.matches("[data-review-again]")) reviewPostponed();
+});
+
+document.addEventListener("keydown", (ev) => {
+    if (route.page !== "review" || ev.repeat || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    const act = {
+        ArrowLeft: () => judgeReview("false"), ArrowRight: () => judgeReview("wake"),
+        " ": toggleReviewSound, z: undoReview, Z: undoReview,
+    }[ev.key];
+    // On a focused button, the space bar presses that button.
+    if (!act || ev.target.closest(ev.key === " " ? "button, a, input" : "input")) return;
+    ev.preventDefault();
+    act();
+});
 
 // --- Role / source vocab --------------------------------------------------
 
@@ -1680,7 +1949,7 @@ if (mediaRestrictRefresh) {
 
 let sttServicesState = {
     services: [],
-    roles: { main: null, fallbacks: [], shadows: [], fallback_on_empty: true },
+    roles: { main: null, fallbacks: [], shadows: [], fallback_on_empty: true, fallback_same_language: true },
 };
 let sttServiceStats = {};
 
@@ -1747,7 +2016,10 @@ function renderSttServices() {
     if (!list) return;
     const { services, roles } = sttServicesState;
     const globals = $("#stt-globals-form");
-    if (globals) globals.fallback_on_empty.checked = !!roles.fallback_on_empty;
+    if (globals) {
+        globals.fallback_on_empty.checked = !!roles.fallback_on_empty;
+        globals.fallback_same_language.checked = !!roles.fallback_same_language;
+    }
     if (!services.length) {
         list.innerHTML = `<p class="meta">${escapeHtml(t("svc.none"))}</p>`;
         return;
@@ -1798,6 +2070,7 @@ async function putSttRoles(mutate) {
         fallbacks: [...r.fallbacks],
         shadows: [...r.shadows],
         fallback_on_empty: r.fallback_on_empty,
+        fallback_same_language: r.fallback_same_language,
     };
     mutate(roles);
     try {
@@ -1947,6 +2220,7 @@ function openSvcForm(svc) {
     form.model.value = c.model || "";
     form.entity_id.value = c.entity_id || "";
     form.timeout_sec.value = c.timeout_sec ?? "";
+    form.tail_silence_sec.value = c.tail_silence_sec ?? "";
     const hint = $("#svc-key-hint");
     if (hint) {
         hint.textContent = svc && (svc.secrets_set || []).includes("api_key")
@@ -2035,9 +2309,12 @@ if (sttGlobalsForm) {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(body),
             });
-            const onEmpty = f.fallback_on_empty.checked;
-            if (onEmpty !== sttServicesState.roles.fallback_on_empty) {
-                await putSttRoles((r) => { r.fallback_on_empty = onEmpty; });
+            const chosen = {
+                fallback_on_empty: f.fallback_on_empty.checked,
+                fallback_same_language: f.fallback_same_language.checked,
+            };
+            if (Object.keys(chosen).some((k) => chosen[k] !== sttServicesState.roles[k])) {
+                await putSttRoles((r) => Object.assign(r, chosen));
             }
             fb.className = "feedback ok";
             fb.textContent = t("stt.saved");
@@ -2958,12 +3235,13 @@ function recPlayers(e) {
 // The shadow services' reading of the same recording, filled in after the
 // answer went out. One that differs is marked: that is what they are for.
 function recComparison(e, tt) {
-    if (!(e.shadows || []).length) return "";
+    const discarded = tt.discarded || [];
+    if (!(e.shadows || []).length && !discarded.length) return "";
     const line = (facts, text, differs) => `<div${differs ? ' class="differs"' : ""}>
         <div class="meta">${escapeHtml(facts.filter(Boolean).join(" · "))}</div>
         <div>${escapeHtml(text)}</div></div>`;
     const plain = (text) => (text || "").trim().toLowerCase();
-    const rows = e.shadows.map((sh) => {
+    const rows = (e.shadows || []).map((sh) => {
         if (sh.error) return line([sh.engine, t("rec.shadow_failed")], sh.error, true);
         const slower = sh.ms != null && e.transcript_ms != null ? sh.ms - e.transcript_ms : null;
         const same = plain(sh.transcript) === plain(e.transcript);
@@ -2974,8 +3252,9 @@ function recComparison(e, tt) {
         ], t("rec.quote", { text: sh.transcript || "" }), !same);
     });
     return `<div class="compare"><h3>${escapeHtml(t("rec.compare"))}</h3>
-        ${line([tt.rescued_by || tt.main_engine, formatMs(e.transcript_ms), t("rec.answered")],
-            t("rec.quote", { text: e.transcript || "" }), false)}
+        ${e.transcript || !discarded.length ? line([tt.rescued_by || tt.main_engine, formatMs(e.transcript_ms), t("rec.answered")],
+            t("rec.quote", { text: e.transcript || "" }), false) : ""}
+        ${discarded.map((d) => line([d.engine, t("rec.discarded_" + d.reason)], t("rec.quote", { text: d.text }), true)).join("")}
         ${rows.join("")}</div>`;
 }
 
@@ -3320,11 +3599,12 @@ function wakeDraftFor(word) {
         const cfg = ((wakeStatus && wakeStatus.words) || []).find((w) => w.id === word);
         wakeDrafts[word] = cfg
             ? { id: cfg.id, phrase: cfg.phrase, enabled: cfg.enabled !== false, tail_ms: cfg.tail_ms ?? 300,
+                rule: cfg.rule || "all",
                 collect: !!cfg.collect, source: cfg.source, listed: cfg.listed,
                 checked: cfg.checked !== undefined ? cfg.checked : cfg.listed,
                 stages: cfg.stages.map(({ kind, role, model, source, threshold, frames, usable }) =>
                     ({ kind, role, model, source, threshold, frames, usable })) }
-            : { id: word, phrase: word.replace(/_/g, " "), enabled: true, tail_ms: 300,
+            : { id: word, phrase: word.replace(/_/g, " "), enabled: true, tail_ms: 300, rule: "all",
                 collect: false, source: "new", listed: false, checked: false, stages: [] };
     }
     return wakeDrafts[word];
@@ -3385,6 +3665,9 @@ function renderWakeWord(draft) {
         <div>${draft.stages.map(renderWakeStage).join("") || `<p class="meta">${escapeHtml(t("wake.no_stages"))}</p>`}</div>
         ${options ? `<div class="row"><select data-wake-add aria-label="${escapeHtml(t("wake.add_stage"))}">${options}</select>
             <button type="button" class="secondary" data-wake-add-btn>${escapeHtml(t("wake.add_stage"))}</button></div>` : ""}
+        <label><span>${escapeHtml(t("wake.rule"))}</span><select data-wake-rule>${["all", "any"].map((rule) =>
+            `<option value="${rule}"${rule === draft.rule ? " selected" : ""}>${escapeHtml(t("wake.rule_" + rule))}</option>`).join("")}</select>
+            <small class="meta">${escapeHtml(t("wake.rule_hint"))}</small></label>
         <div class="row">
             <button type="button" data-wake-save>${escapeHtml(t("generic.save"))}</button>
             ${draft.source === "configured" ? `<button type="button" class="secondary" data-wake-reset>${escapeHtml(t("wake.reset"))}</button>` : ""}
@@ -3398,6 +3681,7 @@ function wakeSyncDraft(item) {
     const draft = wakeDraftFor(item.dataset.wakeWord);
     draft.phrase = item.querySelector("[data-wake-phrase]").value.trim();
     draft.tail_ms = parseInt(item.querySelector("[data-wake-tail]").value, 10) || 0;
+    draft.rule = item.querySelector("[data-wake-rule]").value;
     draft.enabled = item.querySelector("[data-wake-enabled]").checked;
     draft.collect = item.querySelector("[data-wake-collect]").checked;
     item.querySelectorAll("[data-idx]").forEach((row) => {
@@ -3623,7 +3907,7 @@ if ($("#wake-card")) {
             const draft = wakeSyncDraft(item);
             const body = {
                 phrase: draft.phrase || null, enabled: draft.enabled, collect: draft.collect,
-                tail_ms: draft.tail_ms,
+                tail_ms: draft.tail_ms, rule: draft.rule,
                 stages: draft.stages.map(({ kind, role, model, source, threshold, frames }) => {
                     const s = { kind, role };
                     if (model) s.model = model;
@@ -3654,7 +3938,7 @@ if ($("#wake-card")) {
             try {
                 const result = await api("/api/wake/evaluate", {
                     method: "POST", headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ wake_word: word, cascade: true }),
+                    body: JSON.stringify({ wake_word: word, cascade: true, rule: item.querySelector("[data-wake-rule]").value }),
                 });
                 wakeFeedback(fb, "ok", wakeEvalText(result));
             } catch (err) {
