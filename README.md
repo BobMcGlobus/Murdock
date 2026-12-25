@@ -123,12 +123,13 @@ cluster, and tag the sample later.
   quality trend (newest vs. oldest samples), with drifted samples
   flagged for pruning.
 - **Satellite tagging** — samples remember which satellite recorded
-  them, visible in the UI.
+  them; the UI calls it by its room in Home Assistant.
 - **Backup/restore** — ZIP export of all speakers, samples and
   metadata; import with merge or replace mode.
 - **Protected API** — access via Home Assistant ingress, the API token
   or a signed-in browser (see [Security](#security)).
-- **DE / EN UI** — full translation for both locales.
+- **DE / EN UI**, light and dark — both languages in full, the colours
+  following Home Assistant or the device.
 
 ### Home Assistant integration
 - **MQTT auto-discovery (recommended)** — publishes recognition results
@@ -201,7 +202,7 @@ configured **in the Web UI** (More) — no `.env` file required.
 2. **Assist Pipeline**: select `murdock-proxy` as the speech-to-text engine.
 3. **Integration** — pick one:
    - **MQTT (recommended)**: enable it in the Web UI under **More →
-     Home Assistant → MQTT**. In the add-on the broker is auto-wired from
+     Home Assistant**. In the add-on the broker is auto-wired from
      Mosquitto; standalone, enter your broker host/credentials. Entities
      appear automatically under a **Murdock** device — no helpers to
      create.
@@ -222,7 +223,7 @@ configured **in the Web UI** (More) — no `.env` file required.
 | `murdock/sensor/<name>/state` | Murdock → HA | recognition state (retained) |
 | `murdock/binary_sensor/speaker_recognized/state` | Murdock → HA | `ON` / `OFF` |
 | `murdock/event/recognition` | Murdock → HA | full JSON event (not retained) |
-| `murdock/active_satellite` | HA → Murdock | `{"id": "...", "area": "..."}` (or bare id) |
+| `murdock/active_satellite` | HA → Murdock | `{"id": "...", "area": "..."}` (or bare id; optional `"name"`: what the UI calls it) |
 | `murdock/context/media/<entity_id>` | HA → Murdock | `{"playing": true, "area": "..."}` (retain!) |
 | `murdock/context/<room>/tv` | HA → Murdock | `{"playing": true}` (retain!, legacy single-TV) |
 | `murdock/context/<room>/presence` | HA → Murdock | `{"present": true}` (retain!) |
@@ -230,10 +231,11 @@ configured **in the Web UI** (More) — no `.env` file required.
 Inbound context topics **must** be published with `retain: true` so
 Murdock pulls the last known state immediately on (re)connect instead of
 starting blind (the `active_satellite` signal is momentary and need not
-be retained). The Web UI's **MQTT** card generates ready-to-paste HA
-automations for both the **media context** (one automation covers all
-your TVs/radios) and **satellite identification**. Media gating tightens
-the threshold when any player in the active satellite's room is playing.
+be retained). The Web UI has ready-to-paste HA automations for both
+under **More → Home Assistant → Connection over MQTT**: what is playing
+(one automation covers all your TVs/radios) and which satellite is
+listening. Media gating tightens the threshold when any player in the
+active satellite's room is playing.
 
 ### Enrolling speakers
 
@@ -298,8 +300,9 @@ mode: queued
 max: 10
 ```
 
-The Web UI's **MQTT → Satellite identification** section generates this
-snippet for you. Murdock only uses the value when it's fresh (≤ 30 s) and
+The Web UI has a snippet like this one ready to copy (**More → Home
+Assistant → Connection over MQTT**); it sends the satellite's id along
+with its room. Murdock only uses the value when it's fresh (≤ 30 s) and
 when `Transcribe.name` was empty, so a directly-connected
 `wyoming-satellite` with its own name still wins. Use the **area name**
 as the payload so it lines up with the `murdock/context/<room>/…` topics

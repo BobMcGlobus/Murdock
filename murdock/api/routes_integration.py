@@ -4,6 +4,7 @@ Serves the integration's config flow and initial sync:
 
 - ``GET /api/version``     — proxy version (connection test)
 - ``GET /api/satellites``  — satellites the proxy has seen
+- ``GET /api/satellites/names`` — satellite → room or name, for the web UI
 - ``GET /api/state``       — last recognition per satellite
 
 The integration reconstructs its in-memory speaker state from
@@ -110,6 +111,12 @@ async def list_satellites(ctx: AppContext = Depends(get_context)) -> SatelliteLi
             for row in cur.fetchall()
         ]
     )
+
+
+@router.get("/satellites/names")
+async def satellite_names(ctx: AppContext = Depends(get_context)) -> dict[str, str]:
+    """What to call each satellite that has a room or a name."""
+    return ctx.get_satellite_names()
 
 
 @router.get("/state", response_model=StateOut)

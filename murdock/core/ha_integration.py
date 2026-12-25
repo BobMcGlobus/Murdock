@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import Counter
 from typing import Optional
 
 import httpx
@@ -16,6 +17,16 @@ import httpx
 from murdock.core.event_payload import build_recognition_payload
 
 _LOGGER = logging.getLogger("murdock.ha")
+
+# Every voice satellite and the room it stands in. A template, because no
+# other REST call of Home Assistant knows the rooms.
+_SATELLITES = """\
+{%- set ns = namespace(found=[]) -%}
+{%- for s in states.assist_satellite -%}
+{%- set ns.found = ns.found + [{"id": s.entity_id, "room": area_name(s.entity_id), "device":
+    device_attr(s.entity_id, "name_by_user") or device_attr(s.entity_id, "name") or s.name}] -%}
+{%- endfor -%}
+{{ ns.found | to_json }}"""
 
 
 class HomeAssistantClient:
@@ -282,6 +293,26 @@ class HomeAssistantClient:
         except Exception as exc:
             _LOGGER.debug("Could not read TV state: %s", exc)
             return False
+
+    async def satellite_labels(self) -> Optional[dict]:
+        """What to call each voice satellite: its room, with the device added
+        where a room has several. None when Home Assistant gives no answer."""
+        if not self.configured:
+            return None
+        try:
+            response = await self._get_client().post("/api/template", json={"template": _SATELLITES})
+            response.raise_for_status()
+            found = response.json()
+            per_room = Counter(s["room"] for s in found)
+            return {
+                s["id"]: s["device"] if not s["room"]
+                else s["room"] if per_room[s["room"]] == 1
+                else f"{s['room']} ({s['device']})"
+                for s in found
+            }
+        except Exception as exc:
+            _LOGGER.debug("Could not ask Home Assistant for its satellites: %s", exc)
+            return None
 
     async def call_service(self, domain: str, service: str, data: dict,
                            timeout: float = 30.0) -> None:

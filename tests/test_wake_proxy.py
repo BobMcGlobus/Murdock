@@ -1016,6 +1016,36 @@ def test_the_api_labels_the_last_run_and_reports(tmp_path):
         assert client.get("/api/wake/report").json()["totals"]["false_alarms_through"] == 1
 
 
+def test_a_change_to_the_checks_can_be_tested_before_it_is_saved(tmp_path):
+    """The page tests the checks as it shows them, also those of a wake
+    word that has none saved yet."""
+    proxy = _proxy(tmp_path, en=_App("accepted"), tools=_Tools())
+    with TestClient(proxy.build_app()) as client:
+        _drive(client)
+        _settle(client, proxy)
+    _add_model(proxy, model=_Model(score=9.0), word="okay_nabu")
+    word = proxy.history()[0]["wake_word"]
+    check = {"kind": "model", "model": "satori-vsww-1", "role": "required"}
+    with _api(proxy) as client:
+        assert client.put(f"/api/wake/cascade/{word}",
+                          json={"stages": [{**check, "threshold": 8.5}]}).status_code == 200
+
+        def accepted(**tried):
+            result = client.post("/api/wake/evaluate",
+                                 json={"wake_word": word, "cascade": True, **tried})
+            return result.json()["summary"]["unlabelled"]["accepted"]
+
+        assert accepted() == 1
+        assert accepted(stages=[{**check, "threshold": 9.5}]) == 0
+        assert accepted(stages=[{**check, "threshold": 9.5, "role": "advisory"}]) == 1
+        saved = {w["id"]: w for w in client.get("/api/wake/cascade").json()["words"]}
+        assert saved["okay_nabu"]["stages"][0]["threshold"] == 8.5
+        unknown = {"wake_word": "computer", "cascade": True}
+        assert client.post("/api/wake/evaluate", json=unknown).status_code == 404
+        assert client.post("/api/wake/evaluate", json={**unknown, "stages": [check]}
+                           ).json()["summary"] == {}
+
+
 def test_the_api_configures_cascades_and_guards_models_in_use(tmp_path):
     proxy = _proxy(tmp_path, de=_App(), tools=_Tools())
     _add_model(proxy)

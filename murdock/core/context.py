@@ -300,31 +300,46 @@ class AppContext:
     # Satellite display names
     # ------------------------------------------------------------------
 
-    def get_satellite_names(self) -> dict:
-        raw = get_setting(self.db, "satellite_names")
-        if not raw:
-            return {}
+    # Kept in the database rather than only in memory so the UI can name a
+    # satellite that has not spoken since the last restart.
+
+    def _stored_satellites(self, key: str) -> dict:
         try:
-            data = json.loads(raw)
+            data = json.loads(get_setting(self.db, key) or "{}")
             return data if isinstance(data, dict) else {}
         except (ValueError, TypeError):
             return {}
 
-    def remember_satellite_name(self, satellite_id: str, name: str) -> None:
-        """Persist a friendly name announced over MQTT.
+    def _store_satellites(self, key: str, labels: dict) -> None:
+        known = self._stored_satellites(key)
+        merged = {**known, **{sat.strip(): label.strip() for sat, label in labels.items()
+                              if (sat or "").strip() and (label or "").strip()}}
+        if merged != known:
+            set_setting(self.db, key, json.dumps(merged))
 
-        Kept in the database rather than only in memory so the UI can
-        name a satellite that has not spoken since the last restart.
-        """
-        sat = (satellite_id or "").strip()
-        label = (name or "").strip()
-        if not sat or not label:
-            return
-        names = self.get_satellite_names()
-        if names.get(sat) == label:
-            return
-        names[sat] = label
-        set_setting(self.db, "satellite_names", json.dumps(names))
+    def get_satellite_names(self) -> dict:
+        """Satellite → what to call it: a name sent for it, else its room."""
+        return {**self._stored_satellites("satellite_rooms"),
+                **self._stored_satellites("satellite_names")}
+
+    def remember_satellite_name(self, satellite_id: str, name: str) -> None:
+        """Persist a friendly name announced over MQTT."""
+        self._store_satellites("satellite_names", {satellite_id: name})
+
+    def remember_satellite_room(self, satellite_id: str, room: str) -> None:
+        """The room announced over MQTT. Home Assistant's own answer also tells
+        two satellites in one room apart, so that is kept."""
+        known = self._stored_satellites("satellite_rooms").get(satellite_id, "")
+        if not known.startswith(f"{room} ("):
+            self._store_satellites("satellite_rooms", {satellite_id: room})
+
+    async def refresh_satellite_rooms(self) -> bool:
+        """Ask Home Assistant where its satellites stand. False: no answer."""
+        labels = await self.ha.satellite_labels()
+        if labels is None:
+            return False
+        self._store_satellites("satellite_rooms", labels)
+        return True
 
     def satellite_label(self, satellite_id: Optional[str]) -> str:
         """What a human should see for this satellite."""
@@ -1838,6 +1853,7 @@ def build_context(settings: Optional[Settings] = None) -> AppContext:
     # Names announced over MQTT are persisted, so a satellite keeps its
     # label across restarts and shows up named even before it next speaks.
     mqtt.on_satellite_name = _CONTEXT.remember_satellite_name
+    mqtt.on_satellite_room = _CONTEXT.remember_satellite_room
     # Pre-0.11 installs configured speech-to-text as flat settings. Turn
     # them into services once, so nobody has to re-enter a key.
     try:

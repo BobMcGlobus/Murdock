@@ -326,14 +326,16 @@ class CascadeIn(BaseModel):
 
 class EvaluateIn(BaseModel):
     """Either one model (with an optional threshold to try) or a wake word's
-    whole cascade, on the stored clips."""
+    whole cascade, on the stored clips. What is given along with a cascade is
+    tried in place of what is saved."""
 
     model: Optional[str] = None
     threshold: Optional[float] = None
     frames: Optional[int] = Field(default=None, ge=1, le=10)
     wake_word: Optional[str] = None
     cascade: bool = False
-    #: A rule to try on the cascade; its own when left out.
+    stages: Optional[List[StageIn]] = Field(default=None, max_length=8)
+    tail_ms: Optional[int] = Field(default=None, ge=0, le=1000)
     rule: Optional[Literal["all", "any"]] = None
     label: Optional[Literal["wake", "false"]] = None
     limit: int = Field(default=100, ge=1, le=300)
@@ -411,9 +413,12 @@ async def evaluate(body: EvaluateIn, ctx: AppContext = Depends(get_context)):
     rule = "all"
     if body.cascade:
         config = proxy.config_for(body.wake_word)
-        if config is None:
+        if config is None and body.stages is None:
             raise HTTPException(status_code=404, detail="no cascade for that wake word")
-        stages, tail = config["stages"], config.get("tail_ms", 300)
+        config = config or {}
+        stages = (config["stages"] if body.stages is None
+                  else [s.model_dump(exclude_none=True) for s in body.stages])
+        tail = config.get("tail_ms", 300) if body.tail_ms is None else body.tail_ms
         rule = body.rule or config.get("rule") or "all"
     elif body.model:
         if body.model not in proxy.models.meta:

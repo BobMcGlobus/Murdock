@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -30,12 +32,27 @@ _LOGGER = logging.getLogger("murdock.api")
 _STATIC_DIR = Path(__file__).parent.parent / "ui" / "static"
 
 
+async def _keep_rooms_current(context: AppContext) -> None:
+    """Rooms get renamed, and Home Assistant may start after Murdock."""
+    while True:
+        answered = await context.refresh_satellite_rooms()
+        await asyncio.sleep(600 if answered else 60)
+
+
 def create_app(context: AppContext, auth: Optional[ApiAuth] = None) -> FastAPI:
     """Build the FastAPI application bound to an :class:`AppContext`."""
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        rooms = asyncio.create_task(_keep_rooms_current(context))
+        yield
+        rooms.cancel()
+
     app = FastAPI(
         title="Murdock",
         description="Speaker recognition proxy for Home Assistant",
         version=__version__,
+        lifespan=lifespan,
     )
     app.state.context = context
     app.state.auth = auth or ApiAuth.from_settings(context.settings)

@@ -102,7 +102,7 @@ With `wake_proxy` on, Murdock is that app:
 - it finds where the command ends (Silero);
 - it uses the wake word audio for speaker recognition, and can follow the
   speaker through the command and cut out another voice such as a
-  television (More → Voice recognition → Trimming).
+  television (More → Voice recognition → Cut out other voices).
 
 To use it, turn on `wake_proxy`, restart the add-on, and point Home
 Assistant's Voice support integration at this add-on's hostname on port
@@ -111,11 +111,11 @@ list every 5 minutes; reload the Voice support entry to apply a change
 sooner.
 
 A satellite sends wake word audio only if every wake word it has active
-is on that list. For a second wake word that nothing can check yet, tick
-"Collect without checking": it is listed, accepted unchecked, and its
-audio kept.
+is on that list. For a second wake word that nothing can check yet, turn on
+"Collect without checking" in its fine-tuning: it is listed, accepted
+unchecked, and its audio kept.
 
-The training section in the same card has a satellite prompt for a wake
+"Training recordings" on the same page has a satellite prompt for a wake
 word (several times), for words that only sound like it, or for
 background, and records what it hears: whole, labelled, and never
 answered. Murdock calls `assist_satellite.start_conversation` for it,
@@ -123,8 +123,8 @@ through the add-on's own access to Home Assistant.
 
 The **Review** page asks about the wake words Murdock was unsure of. Listen,
 then tap "Was meant" or "False alarm". If the word cannot be heard, it was
-a false alarm. "Test on stored wake words" (More → Wake words) then shows
-how many real calls a setting keeps and how many false alarms it stops.
+a false alarm. "Test with old recordings" (More → Wake words → the word) then
+shows how many real calls a setting keeps and how many false alarms it stops.
 
 ## Ingress
 
@@ -132,6 +132,9 @@ The Web UI is exposed through HA's ingress, so you don't need to open
 port 8099 to the LAN. If you prefer direct access (browser bookmarks
 etc.), the optional `8099/tcp` port can be mapped on the addon's
 **Network** tab.
+
+The page is light or dark like Home Assistant around it (More → System →
+Colours fixes one), and calls each satellite by its room there.
 
 Ingress needs no extra sign-in. The Murdock integration, scripts and
 direct access on port 8099 need the API token, shown in the Web UI under
@@ -153,7 +156,7 @@ Assistant asks for the token on the existing integration entry.
   actually streams audio. Otherwise say there whose voice it is: it
   becomes another voice sample of that person.
 - **HA entities not updating**: open More → Home Assistant in the Web
-  UI. The **Test** button verifies the addon can reach HA; if it fails,
+  UI. **Test connection** verifies the addon can reach HA; if it fails,
   the supervisor token wasn't injected — restart the addon.
 
 ## Uninstall

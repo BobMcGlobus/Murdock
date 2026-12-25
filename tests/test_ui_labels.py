@@ -7,6 +7,7 @@ label in JavaScript are two separate acts and nothing connected them.
 
 from __future__ import annotations
 
+import ast
 import pathlib
 import re
 
@@ -71,6 +72,54 @@ def test_every_reason_has_words():
     i18n = (_UI / "i18n.js").read_text(encoding="utf-8")
     missing = {key for key in asked if i18n.count(f'"{key}":') != 2}
     assert not missing, f"not in both languages: {sorted(missing)}"
+
+
+def _texts_in_python() -> set[str]:
+    """Every string in the code, with a 1 where an f-string has a value."""
+    def filled(part):
+        if isinstance(part, ast.Constant):
+            return str(part.value)
+        return "'1'" if part.conversion == ord("r") else "1"
+
+    root = _UI.parent.parent.parent
+    found = set()
+    for path in [*(root / "murdock").rglob("*.py"), *(root / "wyoming_murdock").rglob("*.py")]:
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                found.add(node.value)
+            elif isinstance(node, ast.JoinedStr):
+                found.add("".join(filled(part) for part in node.values))
+    return found
+
+
+def test_the_page_recognises_the_servers_messages():
+    """The page translates messages by their wording. Rewording one in
+    Python would quietly bring its English back."""
+    i18n = (_UI / "i18n.js").read_text(encoding="utf-8")
+    table = re.search(r"const SERVER_MESSAGES = \[\n(.*?)\n    \];", i18n, re.S).group(1)
+    entry = re.compile(r'^\s*\[/(.+)/i?, "([\w.-]+)"\],$', re.M)
+    assert len(entry.findall(table)) == table.count('"],'), "an entry has another form"
+
+    missing = {key for _, key in entry.findall(table) if i18n.count(f'"{key}":') != 2}
+    assert not missing, f"not in both languages: {sorted(missing)}"
+
+    ours = table.split("// From libraries and other services")[0]
+    assert ours != table, "the comment that ends our own messages is gone"
+    texts = _texts_in_python()
+    stale = [pattern for pattern, _ in entry.findall(ours)
+             if not any(re.search(pattern.replace("(?<", "(?P<"), text) for text in texts)]
+    assert not stale, f"no message in the code reads like this any more: {stale}"
+
+
+def test_every_tip_for_better_recognition_has_words():
+    """The coach writes English; the page says it in its own language."""
+    root = _UI.parent.parent.parent
+    coach = (root / "murdock" / "core" / "enrollment_coach.py").read_text(encoding="utf-8")
+    codes = set(re.findall(r'code="(\w+)"', coach))
+    assert codes
+    i18n = (_UI / "i18n.js").read_text(encoding="utf-8")
+    missing = {code for code in codes if i18n.count(f'"coach.{code}":') != 2}
+    assert not missing, f"tips without words in both languages: {sorted(missing)}"
 
 
 def _tag_stream(html: str):

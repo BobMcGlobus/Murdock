@@ -3,8 +3,9 @@
  * Written for a phone first: it is mostly opened inside the Home Assistant
  * app. From 900 px on, the bar at the bottom becomes a sidebar.
  *
- * Colours only through the variables below, so that a second theme is one
- * more block of them. Whatever people tap is at least --tap high.
+ * Colours only through the variables below: dark first, then what is
+ * different in light. theme.js decides which of the two it is. Whatever
+ * people tap is at least --tap high.
  */
 
 :root {
@@ -36,6 +37,7 @@
     --info-tint: rgba(140, 200, 247, 0.15);
 
     --nobody: #5f6b7d;
+    --shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
 
     --tap: 44px;
     --pad: 14px;
@@ -44,6 +46,34 @@
     --nav-height: 62px;
     --safe-bottom: env(safe-area-inset-bottom, 0px);
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+:root[data-theme="light"] {
+    color-scheme: light;
+
+    --bg: #f2f3f6;
+    --surface: #ffffff;
+    --raised: #eceef2;
+    --field: #ffffff;
+    --line: #dadde4;
+    --line-strong: #7a8391;
+
+    --text: #1a1d23;
+    --muted: #565e6b;
+
+    --accent-text: #b3212a;
+    --accent-tint: rgba(207, 42, 47, 0.1);
+
+    --ok: #116b41;
+    --ok-tint: rgba(17, 107, 65, 0.13);
+    --warn: #7d5000;
+    --warn-tint: rgba(200, 130, 0, 0.18);
+    --bad: #b3212a;
+    --bad-tint: rgba(207, 42, 47, 0.12);
+    --info: #1a5c97;
+    --info-tint: rgba(26, 92, 151, 0.12);
+
+    --shadow: 0 8px 28px rgba(20, 25, 35, 0.2);
 }
 
 * {
@@ -618,6 +648,11 @@ form {
     flex: 1 1 130px;
 }
 
+/* A choice with long options takes a line of its own before it cuts them. */
+.row > .roomy:not(.switch):not(.svc-toggle) {
+    flex-basis: 240px;
+}
+
 label {
     display: grid;
     gap: 5px;
@@ -660,14 +695,14 @@ textarea {
 
 ::placeholder {
     color: var(--muted);
-    opacity: 0.8;
+    opacity: 0.85;
 }
 
 select {
     -webkit-appearance: none;
     appearance: none;
     padding-right: 36px;
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238d95a3' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9.5 6 6 6-6'/%3E%3C/svg%3E");
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%237f8896' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9.5 6 6 6-6'/%3E%3C/svg%3E");
     background-position: right 10px center;
     background-repeat: no-repeat;
     background-size: 20px;
@@ -928,7 +963,7 @@ pre {
     border: 1px solid var(--line-strong);
     border-radius: 12px;
     background: var(--raised);
-    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+    box-shadow: var(--shadow);
     font-weight: 550;
 }
 
@@ -1063,13 +1098,15 @@ pre {
     border-top: 1px solid var(--line);
 }
 
-.rec > summary {
+.rec > summary,
+.fold > summary {
     display: block;
     list-style: none;
     cursor: pointer;
 }
 
-.rec > summary:focus-visible {
+.rec > summary:focus-visible,
+.fold > summary:focus-visible {
     outline-offset: -2px;
 }
 
@@ -1429,6 +1466,47 @@ button.chip-x {
     font-size: 1rem;
 }
 
+/* A row that unfolds in place: a wake word, a training, a model. */
+.fold > summary .entry {
+    grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.fold > summary .entry-sub {
+    white-space: normal;
+}
+
+.fold[open] {
+    background: var(--raised);
+}
+
+.card > .entries:last-child > .fold:last-child {
+    border-radius: 0 0 var(--radius) var(--radius);
+}
+
+.fold[open] > summary .entry-trail .icon {
+    transform: rotate(180deg);
+}
+
+.fold-body {
+    padding: 2px var(--pad) var(--pad);
+}
+
+.fold-body > * + * {
+    margin-top: 12px;
+}
+
+.fold-body .feedback {
+    white-space: pre-line;
+}
+
+.fold-body .feedback:empty {
+    display: none;
+}
+
+.entries > .meta {
+    padding: 8px var(--pad);
+}
+
 /* One check of a wake word: its name and buttons, then its values. */
 .stage {
     display: grid;
@@ -1681,7 +1759,10 @@ button.player:disabled .player-symbol {
     form {
         max-width: 640px;
     }
+}
 
+/* Not in between: there the menu stands beside the settings. */
+@media (min-width: 600px) and (max-width: 899px), (min-width: 1200px) {
     .stage {
         grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr);
     }
@@ -1817,8 +1898,8 @@ button.player:disabled .player-symbol {
 
     #page-more.active {
         display: grid;
-        grid-template-columns: 290px minmax(0, 1fr);
-        gap: 28px;
+        grid-template-columns: 256px minmax(0, 1fr);
+        gap: 20px;
         align-items: start;
     }
 
@@ -1854,6 +1935,24 @@ button.player:disabled .player-symbol {
         position: static;
         margin: 0;
         padding: 0;
+    }
+}
+
+/* Beside the sidebar of Home Assistant there is no room for both columns. */
+@media (min-width: 900px) and (max-width: 1199px) {
+    .more-menu .entry-sub {
+        display: none;
+    }
+
+    .more-menu .entry {
+        min-height: 52px;
+    }
+}
+
+@media (min-width: 1200px) {
+    #page-more.active {
+        grid-template-columns: 290px minmax(0, 1fr);
+        gap: 28px;
     }
 }
 

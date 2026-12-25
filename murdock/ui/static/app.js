@@ -41,13 +41,23 @@ const UI_HEADERS = { "X-Murdock-UI": "1" };
 
 async function api(path, options = {}) {
     const headers = { ...UI_HEADERS, ...(options.headers || {}) };
-    const res = await fetch(apiUrl(path), { ...options, headers });
+    let res;
+    try {
+        res = await fetch(apiUrl(path), { ...options, headers });
+    } catch {
+        // Every browser words this differently, and always in English.
+        throw new Error(t("generic.unreachable"));
+    }
     if (res.status === 401 && !path.startsWith("/api/auth/")) showLogin();
     if (!res.ok) {
-        let detail = res.statusText;
+        // Without a word from Murdock itself, 502 to 504 are the proxy in
+        // front of it, which got no answer either.
+        let detail = [502, 503, 504].includes(res.status)
+            ? t("generic.unreachable") : res.statusText;
         try {
             const body = await res.json();
-            if (body.detail) detail = body.detail;
+            if (Array.isArray(body.detail)) detail = t("msg.invalid");
+            else if (body.detail) detail = I18N.serverText(body.detail);
         } catch {}
         throw Object.assign(new Error(detail), { status: res.status });
     }
@@ -70,6 +80,10 @@ langSelector.addEventListener("change", () => {
     showPage();
 });
 I18N.translatePage();
+
+const themeSelector = $("#theme-selector");
+themeSelector.value = THEME.preference();
+themeSelector.addEventListener("change", () => THEME.set(themeSelector.value));
 
 // --- Small parts shared by the pages ----------------------------------------
 
@@ -107,10 +121,19 @@ function personAvatar(name, cls = "") {
     return `<span class="avatar ${cls}"${color} aria-hidden="true">${escapeHtml(name.trim().charAt(0).toUpperCase())}</span>`;
 }
 
-// The room a satellite stands in: the name it announced, else its entity id
-// made readable. German installations end in "_assist_satellit".
-function roomName(id, name = "") {
-    if (name && name !== id) return name;
+// The room a satellite stands in, as Home Assistant calls it.
+let SATELLITE_NAMES = {};
+
+async function loadSatelliteNames() {
+    try {
+        SATELLITE_NAMES = await api("/api/satellites/names");
+    } catch { /* the entity ids have to do */ }
+}
+
+// Without a name the entity id is made readable. German installations end
+// in "_assist_satellit".
+function roomName(id) {
+    if (SATELLITE_NAMES[id]) return SATELLITE_NAMES[id];
     const room = String(id || "").replace(/^assist_satellite\./, "")
         .replace(/_assist_satellite?$/, "").replace(/_/g, " ").trim();
     return room.charAt(0).toUpperCase() + room.slice(1);
@@ -445,7 +468,7 @@ function showReview() {
     $("#review-card").hidden = false;
     showReviewProgress();
     $("#review-run").innerHTML = `<h2>${escapeHtml(t("review.question", { word: run.wake_word }))}</h2>
-        <p class="meta">${escapeHtml(`${roomName(run.satellite_id, run.satellite_name)} · ${formatDay(run.created_at)}, ${formatClock(run.created_at)}`)}</p>
+        <p class="meta">${escapeHtml(`${roomName(run.satellite_id)} · ${formatDay(run.created_at)}, ${formatClock(run.created_at)}`)}</p>
         <p>${escapeHtml(reviewDoubt(run))}</p>`;
     $("#review-after").innerHTML = reviewCommand(run.command);
     showReviewSound(run);
@@ -776,8 +799,10 @@ recordBtn.addEventListener("click", async () => {
                 recordedBlob = await encodeWavFromBlob(raw);
                 recordPlayback.hidden = false;
                 recordPlayback.src = URL.createObjectURL(recordedBlob);
+                // 16 kHz, 16 bit, one channel, after a header of 44 bytes.
+                const seconds = (recordedBlob.size - 44) / 32000;
                 recordStatus.textContent =
-                    t("speakers.recorded_kb", { kb: (recordedBlob.size / 1024).toFixed(0) });
+                    t("speakers.recorded", { sec: formatNumber(seconds, 1) });
                 recordBtn.textContent = t("speakers.start_recording");
             } catch (err) {
                 recordStatus.textContent = t("speakers.encode_error", { err: err.message });
@@ -855,14 +880,14 @@ $("#enroll-form").addEventListener("submit", async (e) => {
         if (res.vad_speech_ratio != null) {
             msg +=
                 ` (${t("speakers.speech_ratio", {
-                    pct: (res.vad_speech_ratio * 100).toFixed(0),
-                    sec: res.vad_speech_seconds.toFixed(1),
+                    pct: formatNumber(res.vad_speech_ratio * 100),
+                    sec: formatNumber(res.vad_speech_seconds, 1),
                 })})`;
         }
         feedback.className =
             "feedback " + (res.warnings.length ? "warn" : "ok");
         feedback.textContent =
-            msg + (res.warnings.length ? " — " + res.warnings.join("; ") : "");
+            [msg, ...res.warnings.map(I18N.serverText)].join(" · ");
         recordedBlob = null;
         recordPlayback.hidden = true;
         form.reset();
@@ -935,9 +960,8 @@ function renderEmbeddingMap(data) {
 
     for (const p of byKind.unknown) {
         const x = sx(p.x), y = sy(p.y);
-        const tip = `unknown #${p.sample_id}` +
-            (p.best_speaker ? ` · ${t("rec.nearest", { name: p.best_speaker })}` : "") +
-            (p.distance != null ? ` · d=${p.distance}` : "");
+        const tip = [t("rec.unknown"),
+            p.best_speaker && t("rec.nearest", { name: p.best_speaker })].filter(Boolean).join(" · ");
         shapes += `<g class="map-unknown map-clickable" data-map-kind="unknown"
             data-map-id="${p.sample_id}" data-map-nearest="${escapeHtml(p.best_speaker || "")}">
             <title>${escapeHtml(tip)}</title>
@@ -947,9 +971,9 @@ function renderEmbeddingMap(data) {
     }
     for (const p of byKind.sample) {
         const x = sx(p.x), y = sy(p.y);
-        const tip = `${p.speaker} #${p.sample_id} (${p.source || "?"})` +
-            (p.quality != null ? ` · q=${p.quality.toFixed(2)}` : "") +
-            (p.distance != null ? ` · d=${p.distance}` : "");
+        const tip = [p.speaker, sampleSource(p.source),
+            p.quality != null && t("quality.sample", { pct: formatPercent(p.quality) })]
+            .filter(Boolean).join(" · ");
         shapes += `<circle class="map-clickable" cx="${x}" cy="${y}" r="4"
             fill="${personColor(p.speaker_id)}" fill-opacity="0.75"
             data-map-kind="sample" data-map-id="${p.sample_id}"
@@ -979,9 +1003,7 @@ function renderEmbeddingMap(data) {
         <div id="map-action"></div>
         <p class="meta">${escapeHtml(t("map.stats", {
             n: data.count,
-            pc1: Math.round((data.explained?.[0] || 0) * 100),
-            pc2: Math.round((data.explained?.[1] || 0) * 100),
-            ms: Math.round(data.computed_ms || 0),
+            pct: Math.round(100 * ((data.explained?.[0] || 0) + (data.explained?.[1] || 0))),
         }))}</p>`;
 
     // Click a point → action panel (play / delete / assign).
@@ -999,7 +1021,7 @@ function showMapAction(d) {
     if (d.mapKind === "sample") {
         panel.innerHTML = `
             <div class="row">
-                <strong>${escapeHtml(d.mapSpeaker)}</strong> <code>#${escapeHtml(id)}</code>
+                <strong>${escapeHtml(d.mapSpeaker)}</strong>
                 <audio controls src="${apiUrl(`/api/speakers/samples/${id}/audio`)}"></audio>
                 <button type="button" class="danger small" data-map-del-sample="${escapeHtml(id)}">${escapeHtml(t("map.delete_sample"))}</button>
             </div>`;
@@ -1019,7 +1041,7 @@ function showMapAction(d) {
     } else if (d.mapKind === "unknown") {
         panel.innerHTML = `
             <div class="row">
-                <strong>${escapeHtml(t("rec.unknown"))}</strong> <code>#${escapeHtml(id)}</code>
+                <strong>${escapeHtml(t("rec.unknown"))}</strong>
                 <audio controls src="${apiUrl(`/api/unknown/${id}/audio`)}"></audio>
                 <button type="button" class="secondary small" data-map-assign="${escapeHtml(id)}">${escapeHtml(t("rec.add_to_speaker"))}</button>
                 <button type="button" class="danger small" data-map-del-unknown="${escapeHtml(id)}">${escapeHtml(t("map.delete_sample"))}</button>
@@ -1103,8 +1125,8 @@ $("#verify-form").addEventListener("submit", async (e) => {
             <p class="feedback ${matchClass}">${escapeHtml(matchText)}</p>
             <p class="meta">
                 ${escapeHtml(t("verify.best_distance", {
-                    d: res.distance.toFixed(3),
-                    t: res.threshold.toFixed(3),
+                    d: formatNumber(res.distance, 3),
+                    t: formatNumber(res.threshold, 3),
                 }))}
             </p>
         `;
@@ -1115,7 +1137,7 @@ $("#verify-form").addEventListener("submit", async (e) => {
             html += `<table class="distances"><thead><tr><th>${escapeHtml(t("verify.col_speaker"))}</th><th>${escapeHtml(t("verify.col_distance"))}</th></tr></thead><tbody>`;
             for (const [name, dist] of entries) {
                 const cls = dist <= res.threshold ? "ok" : "";
-                html += `<tr class="${cls}"><td>${escapeHtml(name)}</td><td>${dist.toFixed(3)}</td></tr>`;
+                html += `<tr class="${cls}"><td>${escapeHtml(name)}</td><td>${formatNumber(dist, 3)}</td></tr>`;
             }
             html += "</tbody></table>";
         } else {
@@ -1375,7 +1397,7 @@ function toggleEdit(btn, speaker) {
                 <input type="text" name="name" value="${escapeHtml(speaker.name)}" required>
             </label>
             <label>
-                <span>HA user ID</span>
+                <span>${escapeHtml(t("speakers.ha_user_id_edit"))}</span>
                 <input type="text" name="ha_user_id" value="${escapeHtml(speaker.ha_user_id || "")}" placeholder="${escapeHtml(t("speakers.ha_clear_hint"))}">
             </label>
             <label>
@@ -1500,7 +1522,7 @@ function renderLangHint(s) {
     if (!hint) return;
     const langs = (s.advertised_languages || []).join(", ");
     if (s.advertised_languages_source === "override") {
-        hint.textContent = t("hint.lang_override", { langs: langs || "(none)" });
+        hint.textContent = t("hint.lang_override", { langs: langs || t("hint.lang_empty") });
     } else if (langs) {
         hint.textContent = t("hint.lang_auto", { langs });
     } else {
@@ -1605,8 +1627,9 @@ async function loadSettings() {
         $("#settings-info").innerHTML = `
             <p class="meta">
                 ${escapeHtml(t("settings.listen"))} <code>${escapeHtml(s.listen_uri)}</code><br>
-                ${escapeHtml(t("settings.min_verify", { sec: s.min_verify_seconds.toFixed(1) }))}<br>
-                ${escapeHtml(t("settings.ttl", { h: s.unknown_ttl_hours }))} · ${escapeHtml(s.ha_configured ? t("settings.ha_yes") : t("settings.ha_no"))}
+                ${escapeHtml(t("settings.min_verify", { sec: formatNumber(s.min_verify_seconds, 1) }))}<br>
+                ${escapeHtml(t("settings.ttl", { h: s.unknown_ttl_hours }))}<br>
+                ${escapeHtml(s.ha_configured ? t("settings.ha_yes") : t("settings.ha_no"))}
             </p>
         `;
         // Populate HA settings form
@@ -1719,20 +1742,19 @@ async function loadSatelliteThresholds() {
             list.innerHTML = `<p class="meta">${escapeHtml(t("sat_threshold.none"))}</p>`;
             return;
         }
-        const defaultTh = data.default_threshold.toFixed(3);
+        const defaultTh = formatNumber(data.default_threshold, 3);
         list.innerHTML = "";
         for (const e of data.entries) {
             const row = document.createElement("div");
             row.className = "list-item";
             const hasOverride = e.threshold != null;
             const thValue = hasOverride ? e.threshold.toFixed(3) : "";
-            const lastSeen = e.last_seen
-                ? formatDateTime(e.last_seen)
-                : "–";
+            const seen = [t("sat_threshold.events", { n: e.seen_events }),
+                e.last_seen && t("sat_threshold.last_seen", { when: formatAgo(e.last_seen) })];
             row.innerHTML = `
                 <div class="row">
-                    <span class="badge satellite" title="${escapeHtml(e.satellite_id)}">${escapeHtml(roomName(e.satellite_id, e.name))}</span>
-                    <span class="meta">${escapeHtml(t("sat_threshold.events", { n: e.seen_events }))} · ${escapeHtml(t("sat_threshold.last_seen"))} ${escapeHtml(lastSeen)}</span>
+                    <span class="badge satellite" title="${escapeHtml(e.satellite_id)}">${escapeHtml(roomName(e.satellite_id))}</span>
+                    <span class="meta">${escapeHtml(seen.filter(Boolean).join(" · "))}</span>
                 </div>
                 <div class="row">
                     <label>
@@ -1743,7 +1765,7 @@ async function loadSatelliteThresholds() {
                                placeholder="${defaultTh}">
                     </label>
                     <button class="secondary" data-sat-save="${escapeHtml(e.satellite_id)}">${escapeHtml(t("generic.save"))}</button>
-                    <button class="danger" data-sat-clear="${escapeHtml(e.satellite_id)}" ${hasOverride ? "" : "disabled"}>${escapeHtml(t("sat_threshold.clear"))}</button>
+                    ${hasOverride ? `<button class="danger" data-sat-clear="${escapeHtml(e.satellite_id)}">${escapeHtml(t("sat_threshold.clear"))}</button>` : ""}
                 </div>
             `;
             list.appendChild(row);
@@ -1767,7 +1789,7 @@ async function loadSatelliteThresholds() {
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify(body),
                     });
-                    setSatFeedback(t("sat_threshold.saved", { sid }), "ok");
+                    setSatFeedback(t("sat_threshold.saved", { sid: roomName(sid) }), "ok");
                     loadSatelliteThresholds();
                 } catch (err) {
                     setSatFeedback(err.message, "err");
@@ -1783,7 +1805,7 @@ async function loadSatelliteThresholds() {
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({ satellite_id: sid, threshold: null }),
                     });
-                    setSatFeedback(t("sat_threshold.cleared", { sid }), "ok");
+                    setSatFeedback(t("sat_threshold.cleared", { sid: roomName(sid) }), "ok");
                     loadSatelliteThresholds();
                 } catch (err) {
                     setSatFeedback(err.message, "err");
@@ -1828,7 +1850,7 @@ function setMediaRestrictFeedback(msg, cls) {
     }, 4000);
 }
 
-function fillSelect(sel, values, placeholder) {
+function fillSelect(sel, values, placeholder, label = (v) => v) {
     if (!sel) return;
     const prev = sel.value;
     sel.innerHTML = "";
@@ -1839,7 +1861,7 @@ function fillSelect(sel, values, placeholder) {
     for (const v of values) {
         const o = document.createElement("option");
         o.value = v;
-        o.textContent = v;
+        o.textContent = label(v);
         sel.appendChild(o);
     }
     if (values.includes(prev)) sel.value = prev;
@@ -1851,13 +1873,13 @@ async function loadMediaRestrictions() {
     list.innerHTML = t("generic.loading");
     try {
         const data = await api("/api/settings/media-restrictions");
-        const boost = (data.default_boost ?? 0.05).toFixed(3);
+        const boost = formatNumber(data.default_boost ?? 0.05, 2);
         // Populate the add-row selects.
-        fillSelect($("#media-restrict-sat"), data.satellites || [], t("media_restrict.pick_sat"));
+        fillSelect($("#media-restrict-sat"), data.satellites || [], t("media_restrict.choose"), roomName);
         fillSelect(
             $("#media-restrict-source"),
             (data.media || []).map((m) => m.entity_id),
-            t("media_restrict.pick_source"),
+            t("media_restrict.choose"),
         );
         // Currently-playing badge map.
         const playing = {};
@@ -1987,11 +2009,11 @@ function svcStatsLine(st) {
         return `<div class="meta">${escapeHtml(t("svc.stats_none"))}</div>`;
     }
     const parts = [];
-    if (st.p50_ms != null) parts.push(`p50 ${formatMs(st.p50_ms)}`);
-    if (st.p95_ms != null) parts.push(`p95 ${formatMs(st.p95_ms)}`);
+    if (st.p50_ms != null) parts.push(t("svc.stats_typical", { time: formatMs(st.p50_ms, 1) }));
+    if (st.p95_ms != null) parts.push(t("svc.stats_slow", { time: formatMs(st.p95_ms, 1) }));
     const errPct = Math.round((100 * st.errors) / st.n);
     parts.push(t("svc.stats_errors", { pct: errPct }));
-    parts.push(`n=${st.n}`);
+    parts.push(t("svc.stats_count", { n: formatNumber(st.n) }));
     const slow = st.p95_ms != null && st.p95_ms > 3000;
     return `<div class="meta svc-stats${slow || errPct >= 10 ? " warn" : ""}">${escapeHtml(t("svc.stats_label"))}: ${escapeHtml(parts.join(" · "))}</div>`;
 }
@@ -2091,7 +2113,7 @@ function renderSvcTest(out, res, unsaved) {
     if (!res.ok) {
         out.innerHTML =
             `<span class="feedback err">${escapeHtml(t("svc.test_fail"))}</span> ` +
-            escapeHtml(res.error || "");
+            escapeHtml(I18N.serverText(res.error));
         return;
     }
     const parts = [
@@ -2468,9 +2490,9 @@ if (thresholdSuggestBtn) {
             const overlapNote = r.status === "overlap"
                 ? ` ${t("thsuggest.overlap")}` : "";
             out.innerHTML = `${escapeHtml(t("thsuggest.result", {
-                rec: r.recommended.toFixed(3),
-                g95: r.genuine_p95.toFixed(3),
-                i05: r.impostor_p05.toFixed(3),
+                rec: formatNumber(r.recommended, 3),
+                g95: formatNumber(r.genuine_p95, 3),
+                i05: formatNumber(r.impostor_p05, 3),
                 g: r.genuine_count,
                 i: r.impostor_count,
             }))}${escapeHtml(overlapNote)}
@@ -2483,8 +2505,9 @@ if (thresholdSuggestBtn) {
                         body: JSON.stringify({ verify_threshold: r.recommended }),
                     });
                     $("#settings-form").verify_threshold.value = r.recommended.toFixed(3);
-                    out.textContent = t("thsuggest.applied", { rec: r.recommended.toFixed(3) });
-                    setStatus(t("thsuggest.applied", { rec: r.recommended.toFixed(3) }), "ok");
+                    const done = t("thsuggest.applied", { rec: formatNumber(r.recommended, 3) });
+                    out.textContent = done;
+                    setStatus(done, "ok");
                 } catch (err) {
                     setStatus(t("generic.error", { err: err.message }), "err");
                 }
@@ -2508,7 +2531,7 @@ $("#refresh-langs-btn").addEventListener("click", async () => {
         renderLangHint(s);
         setStatus(
             t("refresh.languages", {
-                langs: (s.advertised_languages || []).join(", ") || "(none)",
+                langs: (s.advertised_languages || []).join(", ") || t("hint.lang_empty"),
             }),
             "ok"
         );
@@ -2571,7 +2594,7 @@ function renderAdaptiveThresholds(map) {
     el.innerHTML = names
         .sort()
         .map((n) =>
-            `<span class="badge">${escapeHtml(n)}: ${map[n].toFixed(3)}</span>`)
+            `<span class="badge">${escapeHtml(n)}: ${formatNumber(map[n], 3)}</span>`)
         .join(" ");
 }
 
@@ -2615,7 +2638,7 @@ function updateHintModeHelp(settings) {
     let text = t("hint_mode.hint");
     const effective = settings && settings.effective_transcript_hint_mode;
     if (sel.value === "auto" && effective) {
-        text += " " + t("hint_mode.auto_now", { mode: effective });
+        text += " " + t("hint_mode.auto_now", { mode: t("hint_mode.now_" + effective) });
     }
     help.textContent = text;
 }
@@ -2807,8 +2830,9 @@ $("#mqtt-test-btn").addEventListener("click", async () => {
             feedback.innerHTML = `<span class="feedback ok">${escapeHtml(t("mqtt.test_ok"))}</span>`;
             setStatus(t("mqtt.test_ok"), "ok");
         } else {
-            feedback.innerHTML = `<span class="feedback err">${escapeHtml(t("mqtt.test_fail", { err: res.error }))}</span>`;
-            setStatus(t("mqtt.test_fail", { err: res.error }), "err");
+            const failed = t("mqtt.test_fail", { err: I18N.serverText(res.error) });
+            feedback.innerHTML = `<span class="feedback err">${escapeHtml(failed)}</span>`;
+            setStatus(failed, "err");
         }
     } catch (err) {
         feedback.innerHTML = `<span class="feedback err">${escapeHtml(t("mqtt.test_fail", { err: err.message }))}</span>`;
@@ -2877,8 +2901,9 @@ $("#ha-test-btn").addEventListener("click", async () => {
             feedback.innerHTML = `<span class="feedback ok">${escapeHtml(t("ha.test_ok"))}</span>`;
             setStatus(t("ha.test_ok"), "ok");
         } else {
-            feedback.innerHTML = `<span class="feedback err">${escapeHtml(t("ha.test_fail", { err: res.error }))}</span>`;
-            setStatus(t("ha.test_fail", { err: res.error }), "err");
+            const failed = t("ha.test_fail", { err: I18N.serverText(res.error) });
+            feedback.innerHTML = `<span class="feedback err">${escapeHtml(failed)}</span>`;
+            setStatus(failed, "err");
         }
     } catch (err) {
         feedback.innerHTML = `<span class="feedback err">${escapeHtml(t("ha.test_fail", { err: err.message }))}</span>`;
@@ -2890,78 +2915,36 @@ $("#ha-test-btn").addEventListener("click", async () => {
 
 // --- HA template preview ---------------------------------------------------
 
+// A Home Assistant template over the helpers entered above. The names in
+// {{ }} belong to the template; only its sentences are translated.
 function buildHaTemplate() {
     const form = $("#ha-settings-form");
     if (!form) return "";
-    const speaker = form.ha_input_text_entity.value.trim() || "input_text.current_speaker";
-    const conf = form.ha_confidence_entity.value.trim();
-    const dist = form.ha_distance_entity.value.trim();
-    const nearest = form.ha_nearest_entity.value.trim();
-    const role = form.ha_role_entity.value.trim();
-
-    const isDE = I18N.locale() === "de";
-    const lines = [];
-
-    lines.push(`{# Murdock – ${isDE ? "in den System-Prompt deines HA-Konversationsagenten einfügen" : "paste into your HA conversation agent system prompt"} #}`);
-    lines.push("");
-
-    if (isDE) {
-        lines.push(`{% set speaker = states('${speaker}') %}`);
-        lines.push(`{% if speaker and speaker not in ['unknown', 'unavailable', ''] %}`);
-        lines.push(`Der aktuelle Sprecher ist "{{ speaker }}".`);
-    } else {
-        lines.push(`{% set speaker = states('${speaker}') %}`);
-        lines.push(`{% if speaker and speaker not in ['unknown', 'unavailable', ''] %}`);
-        lines.push(`The current speaker is "{{ speaker }}".`);
-    }
-
-    if (role) {
-        lines.push(`{% set role = states('${role}') %}`);
-        lines.push(`{% if role and role not in ['unknown', 'unavailable', ''] %}`);
-        lines.push(isDE
-            ? `Rolle: {{ role }}.`
-            : `Role: {{ role }}.`);
-        lines.push(`{% endif %}`);
-    }
-
-    if (conf) {
-        lines.push(`{% set conf = states('${conf}') | float(0) %}`);
-        lines.push(`{% if conf > 0 %}`);
-        lines.push(isDE
-            ? `Erkennungs-Sicherheit: {{ (conf * 100) | round(1) }}%.`
-            : `Recognition confidence: {{ (conf * 100) | round(1) }}%.`);
-        lines.push(`{% endif %}`);
-    }
-
-    if (isDE) {
-        lines.push(`{% else %}`);
-        lines.push(`Der Sprecher ist unbekannt.`);
-    } else {
-        lines.push(`{% else %}`);
-        lines.push(`The speaker is unknown.`);
-    }
-
-    if (nearest) {
-        lines.push(`{% set nearest = states('${nearest}') %}`);
-        lines.push(`{% if nearest and nearest not in ['unknown', 'unavailable', ''] %}`);
-        lines.push(isDE
-            ? `Nächster bekannter Sprecher: {{ nearest }}.`
-            : `Closest known speaker: {{ nearest }}.`);
-        lines.push(`{% endif %}`);
-    }
-
-    if (dist) {
-        lines.push(`{% set dist = states('${dist}') | float(-1) %}`);
-        lines.push(`{% if dist >= 0 %}`);
-        lines.push(isDE
-            ? `Distanz: {{ dist | round(3) }} (Schwelle ~0.35, kleiner = ähnlicher).`
-            : `Distance: {{ dist | round(3) }} (threshold ~0.35, lower = more similar).`);
-        lines.push(`{% endif %}`);
-    }
-
-    lines.push(`{% endif %}`);
-
-    return lines.join("\n");
+    const entity = (field) => form[field].value.trim();
+    const filled = (name) => `${name} and ${name} not in ['unknown', 'unavailable', '']`;
+    // Reads one helper and says its sentence if it holds something.
+    const part = (id, name, read, when, key, shown = name) => (id ? [
+        `{% set ${name} = states('${id}')${read} %}`,
+        `{% if ${when} %}`,
+        t(key, { value: `{{ ${shown} }}` }),
+        "{% endif %}",
+    ] : []);
+    const speaker = part(entity("ha_input_text_entity") || "input_text.current_speaker",
+        "speaker", "", filled("speaker"), "ha.tpl_speaker");
+    return [
+        `{# Murdock – ${t("ha.tpl_where")} #}`,
+        "",
+        ...speaker.slice(0, -1),
+        ...part(entity("ha_role_entity"), "role", "", filled("role"), "ha.tpl_role"),
+        ...part(entity("ha_confidence_entity"), "conf", " | float(0)", "conf > 0",
+            "ha.tpl_confidence", "(conf * 100) | round(1)"),
+        "{% else %}",
+        t("ha.tpl_unknown"),
+        ...part(entity("ha_nearest_entity"), "nearest", "", filled("nearest"), "ha.tpl_nearest"),
+        ...part(entity("ha_distance_entity"), "dist", " | float(-1)", "dist >= 0",
+            "ha.tpl_distance", "dist | round(3)"),
+        ...speaker.slice(-1),
+    ].join("\n");
 }
 
 function updateHaTemplatePreview() {
@@ -3079,7 +3062,7 @@ $("#backup-file").addEventListener("change", () => {
     const file = $("#backup-file").files[0];
     const panel = $("#backup-restore-panel");
     if (file) {
-        $("#backup-file-name").textContent = `${file.name} (${(file.size / 1024).toFixed(0)} KB)`;
+        $("#backup-file-name").textContent = `${file.name} (${formatNumber(file.size / 1048576, 1)} MB)`;
         panel.hidden = false;
     } else {
         panel.hidden = true;
@@ -3180,7 +3163,7 @@ function recSubline(e) {
             ? `<span class="${colour}">${escapeHtml(t("rec.group_" + group))}</span>`
             : escapeHtml(recLabel(e));
     }
-    return [who, escapeHtml(roomName(e.satellite_id, e.satellite_name)),
+    return [who, escapeHtml(roomName(e.satellite_id)),
         e.whisper ? escapeHtml(t("rec.whisper")) : ""].filter(Boolean).join(" · ");
 }
 
@@ -3463,7 +3446,7 @@ $("#clear-rec").addEventListener("click", async () => {
 $("#test-rec").addEventListener("click", async () => {
     try {
         const res = await api("/api/recognition/test", { method: "POST" });
-        setStatus(res.message, res.ok ? "ok" : "err");
+        setStatus(res.ok ? t("rec.test_inserted") : I18N.serverText(res.message), res.ok ? "ok" : "err");
         loadRecStats();
     } catch (err) {
         setStatus(t("generic.error", { err: err.message }), "err");
@@ -3574,6 +3557,8 @@ if (qualityRescoreBtn) {
 const WAKE_ROLES = ["required", "fallback", "advisory", "off"];
 let wakeStatus = null;
 const wakeDrafts = {};
+// The rows someone unfolded: they stay open when the page is drawn again.
+const wakeOpen = new Set();
 
 function wakeModels() {
     const out = {};
@@ -3583,6 +3568,26 @@ function wakeModels() {
 
 function wakeKindLabel(kind) {
     return kind === "vsww" ? "vsWakeWord" : kind === "oww" ? "openWakeWord" : kind;
+}
+
+// A wake word as people write it.
+function wakePhrase(id) {
+    const word = ((wakeStatus && wakeStatus.words) || []).find((w) => w.id === id);
+    return (word && word.phrase) || String(id || "?").replace(/_/g, " ");
+}
+
+function wakeFold(key, content, { cls = "fold", attributes = "", open = false } = {}) {
+    return `<details class="${cls}" data-wake-fold="${escapeHtml(key)}" ${attributes}${open || wakeOpen.has(key) ? " open" : ""}>${content}</details>`;
+}
+
+// A row that says what it is and how it stands. The rest shows when tapped.
+function wakeRow(key, title, facts, body, options) {
+    return wakeFold(key, `<summary><span class="entry">
+            <span class="entry-main"><span class="entry-title">${escapeHtml(title)}</span>
+                <span class="entry-sub">${facts.filter(Boolean).join(" · ")}</span></span>
+            <span class="entry-trail">${icon("down")}</span>
+        </span></summary>
+        <div class="fold-body">${body}</div>`, options);
 }
 
 function wakeStageLabel(stage) {
@@ -3625,56 +3630,90 @@ function wakeAddOptions(draft) {
     return opts;
 }
 
-// One check of a wake word: its name and buttons, then its role and values.
-function renderWakeStage(s, i) {
-    const m = s.kind === "model" ? wakeModels()[s.model] || {} : null;
+const wakeField = (label, input) => `<label><span>${escapeHtml(label)}</span>${input}</label>`;
+
+// One check of a wake word: what it is, and what it may do.
+function renderWakeStage(draft, s, i) {
     const button = (action, symbol, label) =>
         `<button type="button" class="icon-btn" data-wake-${action} title="${escapeHtml(label)}" aria-label="${escapeHtml(label)}">${icon(symbol)}</button>`;
-    const field = (label, input, cls = "") =>
-        `<label class="${cls}"><span>${escapeHtml(label)}</span>${input}</label>`;
     const roles = WAKE_ROLES.map((r) =>
         `<option value="${r}"${r === s.role ? " selected" : ""}>${escapeHtml(t("wake.role_" + r))}</option>`).join("");
     const unusable = s.usable === false && s.role !== "off"
         ? `<span class="badge warn">${escapeHtml(t("wake.unusable"))}</span>` : "";
     return `<div class="stage" data-idx="${i}">
         <div class="stage-head"><div><strong>${escapeHtml(wakeStageLabel(s))}</strong> ${unusable}</div>
-            ${i > 0 ? button("up", "up", t("wake.move_up")) : ""}${button("del", "close", t("wake.remove_stage"))}</div>
-        ${field(t("wake.col_role"), `<select data-wake-role>${roles}</select>`, "stage-role")}
-        ${m ? field(t("wake.col_threshold"), `<input type="number" step="0.01" data-wake-thr value="${s.threshold ?? ""}" placeholder="${m.threshold ?? ""}">`)
-            + field(t("wake.col_frames"), `<input type="number" min="1" max="10" data-wake-frames value="${s.frames ?? ""}" placeholder="${m.frames ?? ""}">`) : ""}
+            ${wakeStandInBefore(draft, i) >= 0 ? button("up", "up", t("wake.move_up")) : ""}${button("del", "close", t("wake.remove_stage"))}</div>
+        <select class="stage-role" data-wake-role aria-label="${escapeHtml(t("wake.col_role"))}">${roles}</select>
     </div>`;
 }
 
+// The order matters only among the checks that stand in: the first that can
+// judge does. Which one comes before this one, or -1.
+function wakeStandInBefore(draft, i) {
+    if (draft.stages[i].role !== "fallback") return -1;
+    return draft.stages.slice(0, i).map((s) => s.role).lastIndexOf("fallback");
+}
+
+// What hardly anyone needs to touch.
+function renderWakeFine(draft) {
+    const models = draft.stages.map((s, i) => {
+        if (s.kind !== "model") return "";
+        const m = wakeModels()[s.model] || {};
+        const usual = (value) => value == null ? "" : escapeHtml(value.toLocaleString(I18N.locale()));
+        return `<div class="stage" data-fine="${i}">
+            <div class="stage-head"><div><strong>${escapeHtml(wakeStageLabel(s))}</strong></div></div>
+            ${wakeField(t("wake.col_threshold"), `<input type="number" step="0.01" data-wake-thr value="${s.threshold ?? ""}" placeholder="${usual(m.threshold)}">`)}
+            ${wakeField(t("wake.col_frames"), `<input type="number" min="1" max="10" data-wake-frames value="${s.frames ?? ""}" placeholder="${usual(m.frames)}">`)}
+        </div>`;
+    }).join("");
+    return wakeFold("fine:" + draft.id, `<summary>${escapeHtml(t("wake.fine"))}</summary>
+        ${models}
+        ${wakeField(t("wake.phrase"), `<input type="text" data-wake-phrase value="${escapeHtml(draft.phrase || "")}" maxlength="60">`)}
+        ${wakeField(t("wake.tail"), `<input type="number" min="0" max="1000" step="50" data-wake-tail value="${draft.tail_ms}">`)}
+        <label class="switch"><input type="checkbox" data-wake-collect${draft.collect ? " checked" : ""}><span>${escapeHtml(t("wake.collect"))}</span>
+            <small class="meta">${escapeHtml(t("wake.collect_hint"))}</small></label>`, { cls: "advanced" });
+}
+
+// How a word stands, as saved, and how many checks it has.
+function wakeWordFacts(draft) {
+    const [cls, state] = draft.source === "new" ? ["warn", "wake.source_new"]
+        : draft.checked ? ["ok", "wake.listed"]
+            : draft.listed ? ["", "wake.collected"] : ["warn", "wake.not_listed"];
+    const n = draft.stages.filter((s) => s.role !== "off").length;
+    return [
+        `<span class="${cls}">${escapeHtml(t(state))}</span>`,
+        n && escapeHtml(n === 1 ? t("wake.check_one") : t("wake.check_count", { n })),
+        draft.source === "auto" && escapeHtml(t("wake.source_auto")),
+    ];
+}
+
 function renderWakeWord(draft) {
-    const listed = draft.checked
-        ? `<span class="badge ok">${escapeHtml(t("wake.listed"))}</span>`
-        : draft.listed
-            ? `<span class="badge">${escapeHtml(t("wake.collected"))}</span>`
-            : `<span class="badge warn">${escapeHtml(t("wake.not_listed"))}</span>`;
-    const source = `<span class="badge">${escapeHtml(t("wake.source_" + draft.source))}</span>`;
     const options = wakeAddOptions(draft).map(([v, l]) => `<option value="${escapeHtml(v)}">${escapeHtml(l)}</option>`).join("");
-    return `<div class="list-item" data-wake-word="${escapeHtml(draft.id)}">
-        <div class="row"><h3>${escapeHtml(draft.phrase || draft.id)} <span class="meta">${escapeHtml(draft.id)}</span></h3>${listed} ${source}</div>
-        <div class="row">
-            <label><span>${escapeHtml(t("wake.phrase"))}</span><input type="text" data-wake-phrase value="${escapeHtml(draft.phrase || "")}" maxlength="60"></label>
-            <label><span>${escapeHtml(t("wake.tail"))}</span><input type="number" min="0" max="1000" step="50" data-wake-tail value="${draft.tail_ms}"></label>
-            <label class="switch"><input type="checkbox" data-wake-enabled${draft.enabled ? " checked" : ""}><span>${escapeHtml(t("wake.enabled"))}</span></label>
-            <label class="switch"><input type="checkbox" data-wake-collect${draft.collect ? " checked" : ""}><span>${escapeHtml(t("wake.collect"))}</span>
-                <small class="meta">${escapeHtml(t("wake.collect_hint"))}</small></label>
-        </div>
-        <div>${draft.stages.map(renderWakeStage).join("") || `<p class="meta">${escapeHtml(t("wake.no_stages"))}</p>`}</div>
-        ${options ? `<div class="row"><select data-wake-add aria-label="${escapeHtml(t("wake.add_stage"))}">${options}</select>
-            <button type="button" class="secondary" data-wake-add-btn>${escapeHtml(t("wake.add_stage"))}</button></div>` : ""}
-        <label><span>${escapeHtml(t("wake.rule"))}</span><select data-wake-rule>${["all", "any"].map((rule) =>
-            `<option value="${rule}"${rule === draft.rule ? " selected" : ""}>${escapeHtml(t("wake.rule_" + rule))}</option>`).join("")}</select>
+    const several = draft.stages.filter((s) => s.role === "required").length > 1;
+    const rules = ["all", "any"].map((rule) =>
+        `<option value="${rule}"${rule === draft.rule ? " selected" : ""}>${escapeHtml(t("wake.rule_" + rule))}</option>`).join("");
+    const button = (action, label, cls = "") =>
+        `<button type="button"${cls ? ` class="${cls}"` : ""} data-wake-${action}>${escapeHtml(label)}</button>`;
+    return wakeRow("word:" + draft.id, draft.phrase || draft.id, wakeWordFacts(draft), `
+        <label class="switch"><input type="checkbox" data-wake-enabled${draft.enabled ? " checked" : ""}><span>${escapeHtml(t("wake.enabled"))}</span></label>
+        <div>${draft.stages.map((s, i) => renderWakeStage(draft, s, i)).join("")}</div>
+        <p class="meta">${escapeHtml(t(draft.stages.length ? "wake.roles_hint" : "wake.no_stages"))}</p>
+        <label${several ? "" : " hidden"}><span>${escapeHtml(t("wake.rule"))}</span><select data-wake-rule>${rules}</select>
             <small class="meta">${escapeHtml(t("wake.rule_hint"))}</small></label>
+        ${options ? `<div class="row"><select class="roomy" data-wake-add aria-label="${escapeHtml(t("wake.add_stage"))}">${options}</select>
+            ${button("add-btn", t("wake.add_stage"), "secondary")}</div>` : ""}
+        ${renderWakeFine(draft)}
         <div class="row">
-            <button type="button" data-wake-save>${escapeHtml(t("generic.save"))}</button>
-            ${draft.source === "configured" ? `<button type="button" class="secondary" data-wake-reset>${escapeHtml(t("wake.reset"))}</button>` : ""}
-            ${draft.source !== "new" ? `<button type="button" class="secondary" data-wake-eval>${escapeHtml(t("wake.evaluate"))}</button>` : ""}
+            ${button("save", t("generic.save"))}
+            ${draft.stages.length ? button("eval", t("wake.evaluate"), "secondary") : ""}
+            ${draft.source === "configured" ? button("reset", t("wake.reset"), "secondary") : ""}
         </div>
-        <div class="feedback" data-wake-fb></div>
-    </div>`;
+        <div class="feedback" data-wake-fb></div>`, { attributes: `data-wake-word="${escapeHtml(draft.id)}"` });
+}
+
+function redrawWakeWord(item, draft) {
+    item.outerHTML = renderWakeWord(draft);
+    return $(`[data-wake-word="${CSS.escape(draft.id)}"]`);
 }
 
 function wakeSyncDraft(item) {
@@ -3685,36 +3724,78 @@ function wakeSyncDraft(item) {
     draft.enabled = item.querySelector("[data-wake-enabled]").checked;
     draft.collect = item.querySelector("[data-wake-collect]").checked;
     item.querySelectorAll("[data-idx]").forEach((row) => {
-        const s = draft.stages[parseInt(row.dataset.idx, 10)];
-        s.role = row.querySelector("[data-wake-role]").value;
-        const thr = row.querySelector("[data-wake-thr]");
-        const frames = row.querySelector("[data-wake-frames]");
-        if (thr) s.threshold = thr.value === "" ? null : parseFloat(thr.value);
-        if (frames) s.frames = frames.value === "" ? null : parseInt(frames.value, 10);
+        draft.stages[row.dataset.idx].role = row.querySelector("[data-wake-role]").value;
+    });
+    item.querySelectorAll("[data-fine]").forEach((row) => {
+        const s = draft.stages[row.dataset.fine];
+        const thr = row.querySelector("[data-wake-thr]").value;
+        const frames = row.querySelector("[data-wake-frames]").value;
+        s.threshold = thr === "" ? null : parseFloat(thr);
+        s.frames = frames === "" ? null : parseInt(frames, 10);
     });
     return draft;
 }
 
-function wakeEvalText(result) {
-    const lines = [];
-    Object.entries(result.summary || {}).forEach(([label, s]) => {
-        lines.push(t("wake.eval_line", { label: t("wake.label_" + label), runs: s.runs, accepted: s.accepted, rejected: s.rejected }));
+// The checks of a draft as the API takes them.
+function wakeStagesOut(draft) {
+    return draft.stages.map(({ kind, role, model, source, threshold, frames }) => {
+        const s = { kind, role };
+        if (model) s.model = model;
+        if (source) s.source = source;
+        if (threshold != null && !Number.isNaN(threshold)) s.threshold = threshold;
+        if (frames != null && !Number.isNaN(frames)) s.frames = frames;
+        return s;
     });
-    if (!lines.length) lines.push(t("wake.eval_empty"));
-    const several = Object.keys(result.thresholds || {}).length > 1;
-    Object.entries(result.thresholds || {}).forEach(([id, th]) => {
+}
+
+// What a test on the stored recordings showed, one finding per line.
+function wakeEvalText(result) {
+    const summary = result.summary || {};
+    const lines = ["wake", "false", "unlabelled"].filter((label) => summary[label]).map((label) =>
+        t("wake.eval_line", { label: t("wake.label_" + label), ...summary[label] }));
+    if (!lines.length) return t("wake.eval_empty");
+    if (!summary.wake && !summary.false) lines.push(t("wake.eval_rate"));
+    const thresholds = Object.entries(result.thresholds || {});
+    thresholds.forEach(([id, th]) => {
+        const score = (value) => value.toLocaleString(I18N.locale());
         const parts = [];
         if (th.keeps_every_wake != null) {
-            parts.push(t("wake.eval_threshold", { score: th.keeps_every_wake, caught: th.false_caught_there, of: th.false_labelled }));
+            parts.push(t("wake.eval_threshold", { score: score(th.keeps_every_wake), caught: th.false_caught_there, of: th.false_labelled }));
         } else if (th.wake_unmatched) {
             parts.push(t("wake.eval_unmatched", { n: th.wake_unmatched }));
         }
-        if (th.highest_false != null) parts.push(t("wake.eval_highest_false", { score: th.highest_false }));
+        if (th.highest_false != null) parts.push(t("wake.eval_highest_false", { score: score(th.highest_false) }));
         if (!parts.length) return;
-        const name = several ? wakeStageLabel({ kind: "model", model: id.replace(/^model:/, "") }) + ": " : "";
-        lines.push(name + parts.join(", "));
+        const name = thresholds.length > 1
+            ? wakeStageLabel({ kind: "model", model: id.replace(/^model:/, "") }) + ": " : "";
+        lines.push(name + parts.join(" "));
     });
-    return lines.join(" · ");
+    return lines.join("\n");
+}
+
+// One uploaded model, with a way to put it to work where it is not yet.
+function renderWakeModel(m) {
+    const word = wakeDrafts[m.wake_word] || wakeStatus.words.find((w) => w.id === m.wake_word);
+    const used = word && word.stages.some((s) => s.kind === "model" && s.model === m.id);
+    const facts = [
+        ["wake.fact_threshold", m.threshold == null ? "" : m.threshold.toLocaleString(I18N.locale())],
+        ["wake.col_frames", m.frames],
+        ["wake.fact_sounds", (m.phonemes || []).map((p) => p.join("")).join(", ")],
+        ["wake.fact_error", m.loaded ? "" : I18N.serverText(m.error)],
+        ["wake.fact_id", m.id],
+    ].filter(([, value]) => value).map(([key, value]) =>
+        `<dt>${escapeHtml(t(key))}</dt><dd>${escapeHtml(value)}</dd>`).join("");
+    return wakeRow("model:" + m.id, m.name, [
+        escapeHtml(wakeKindLabel(m.kind)),
+        escapeHtml(t("wake.model_meta", { word: wakePhrase(m.wake_word) })),
+        !m.loaded && `<span class="err">${escapeHtml(t("wake.unusable"))}</span>`,
+    ], `<dl class="facts">${facts}</dl>
+        <div class="row">
+            ${used ? "" : `<button type="button" data-wake-model-use>${escapeHtml(t("wake.use_for", { word: wakePhrase(m.wake_word) }))}</button>`}
+            <button type="button" class="secondary" data-wake-model-eval>${escapeHtml(t("wake.evaluate"))}</button>
+            <button type="button" class="danger" data-wake-model-del>${escapeHtml(t("wake.delete"))}</button>
+        </div>
+        <div class="feedback" data-wake-fb></div>`, { attributes: `data-wake-model="${escapeHtml(m.id)}"` });
 }
 
 function renderWake() {
@@ -3725,27 +3806,16 @@ function renderWake() {
         `<p class="meta">${escapeHtml(t("wake.no_words"))}</p>`;
 
     const models = (wakeStatus && wakeStatus.models) || [];
-    $("#wake-models").innerHTML = models.map((m) => {
-        const state = m.loaded
-            ? `<span class="badge ok">${escapeHtml(t("wake.loaded"))}</span>`
-            : `<span class="badge err">${escapeHtml(m.error || t("wake.not_loaded"))}</span>`;
-        const phon = m.phonemes && m.phonemes.length ? ` · /${escapeHtml(m.phonemes.map((p) => p.join("")).join(", "))}/` : "";
-        return `<div class="list-item" data-wake-model="${escapeHtml(m.id)}">
-            <div class="row"><h3>${escapeHtml(m.name)}</h3><span class="badge">${escapeHtml(wakeKindLabel(m.kind))}</span> ${state}</div>
-            <div class="meta">${escapeHtml(t("wake.model_meta", { word: m.wake_word, threshold: m.threshold ?? "–", frames: m.frames ?? 1 }))}${phon} · ${escapeHtml(m.id)}</div>
-            <div class="row">
-                <button type="button" class="secondary" data-wake-model-use>${escapeHtml(t("wake.use_for", { word: m.wake_word }))}</button>
-                <button type="button" class="secondary" data-wake-model-eval>${escapeHtml(t("wake.evaluate"))}</button>
-                <button type="button" class="danger" data-wake-model-del>${escapeHtml(t("wake.delete"))}</button>
-            </div>
-            <div class="feedback" data-wake-fb></div>
-        </div>`;
-    }).join("") || `<p class="meta">${escapeHtml(t("wake.no_models"))}</p>`;
+    $("#wake-models").innerHTML = models.map(renderWakeModel).join("") ||
+        `<p class="meta">${escapeHtml(t("wake.no_models"))}</p>`;
 
     const front = $("#wake-frontend");
     const needs = models.some((m) => m.kind === "oww") && wakeStatus.frontend && !wakeStatus.frontend.ready;
     front.hidden = !needs;
-    if (needs) front.textContent = t("wake.frontend_missing", { err: wakeStatus.frontend.error || "" });
+    if (needs) {
+        const why = wakeStatus.frontend.error;
+        front.textContent = t("wake.frontend_missing", { err: why ? ` (${why})` : "" });
+    }
 }
 
 async function loadWake() {
@@ -3755,6 +3825,7 @@ async function loadWake() {
     try {
         wakeStatus = await api("/api/wake/cascade");
     } catch (err) {
+        absent.querySelector("p").textContent = err.message;
         absent.hidden = false;
         body.hidden = true;
         return;
@@ -3774,10 +3845,6 @@ async function loadWake() {
 let wakeTraining = null;
 let wakeTrainingTimer = null;
 
-function wakeIsoTime(iso) {
-    return iso ? String(iso).replace("T", " ") : "";
-}
-
 function renderWakeTrainingForm() {
     const form = $("#wake-training-form");
     if (!form || !wakeTraining) return;
@@ -3792,20 +3859,48 @@ function renderWakeTrainingForm() {
         .map((w) => `<option value="${escapeHtml(w)}"></option>`).join("");
     const word = form.querySelector("[name=word]");
     if (!word.value && (wakeTraining.words || []).length) word.value = wakeTraining.words[0];
+    fitWakeTrainingForm();
+}
+
+// Only what the chosen kind of recording needs.
+function fitWakeTrainingForm() {
+    const form = $("#wake-training-form");
+    const kind = form.querySelector("[name=kind]").value;
+    form.querySelector("[name=word]").closest("label").hidden = kind === "background";
+    form.querySelector("[name=count]").closest("label").hidden = kind !== "wake";
 }
 
 function renderWakeTrainingRun(session, run) {
-    const role = run.role === "detected"
-        ? t("wake.training_run_detected", { word: run.wake_word || "?" })
-        : t("wake.training_run_open");
-    const label = run.label
-        ? ` <span class="badge ${run.label === "wake" ? "ok" : "warn"}">${escapeHtml(t("wake.label_" + run.label))}</span>` : "";
-    const verdict = run.verdict ? ` · ${escapeHtml(run.verdict)}` : "";
-    const speech = (run.segments || []).length
-        ? ` · ${escapeHtml(t("wake.training_speech", { n: run.segments.length }))}` : "";
+    const facts = [
+        run.at && formatClock(Date.parse(run.at) / 1000),
+        run.role === "detected"
+            ? t("wake.training_run_detected", { word: run.wake_word || "?" }) : t("wake.training_run_open"),
+        run.verdict === "accepted" && t("wake.run_accepted"),
+        run.verdict === "rejected" && t("wake.run_rejected"),
+        formatMs(run.audio_ms, 1),
+        (run.segments || []).length && t("wake.training_speech", { n: run.segments.length }),
+    ].filter(Boolean).join(" · ");
     const audio = run.audio
         ? `<audio controls preload="none" src="${apiUrl(`/api/wake/training/${encodeURIComponent(session.id)}/audio/${encodeURIComponent(run.audio)}`)}"></audio>` : "";
-    return `<div class="row"><span class="meta">${escapeHtml(wakeIsoTime(run.at).slice(11))} · ${escapeHtml(role)}${label}${verdict} · ${formatMs(run.audio_ms)}${speech}</span> ${audio}</div>`;
+    return `<div class="rec-audio"><p class="meta">${escapeHtml(facts)}</p>${audio}</div>`;
+}
+
+function renderWakeTrainingSession(s) {
+    const cls = s.state === "error" ? "err" : s.active ? "ok" : "";
+    const state = s.state === "done" ? ""
+        : `<span class="${cls}">${escapeHtml(t("wake.training_state_" + s.state))}</span>`;
+    const left = s.active && `<span data-wake-left>${escapeHtml(t("wake.training_left", { s: s.seconds_left }))}</span>`;
+    const runs = s.runs || [];
+    // Open while it is going on, for the button that ends it.
+    return wakeRow("training:" + s.id, t("wake.training_title_" + s.kind, { word: s.word || "?", n: s.count }), [
+        state, left, escapeHtml(roomName(s.satellite_id)), escapeHtml(formatAgo(s.started)),
+        escapeHtml(t("wake.training_runs", { n: runs.length })),
+    ], `${s.error ? `<p class="feedback err">${escapeHtml(t("generic.error", { err: I18N.serverText(s.error) }))}</p>` : ""}
+        ${runs.slice().reverse().map((r) => renderWakeTrainingRun(s, r)).join("")}
+        ${s.active
+            ? `<button type="button" class="secondary" data-wake-training-stop>${escapeHtml(t("wake.training_stop"))}</button>`
+            : `<button type="button" class="danger" data-wake-training-del>${escapeHtml(t("wake.delete"))}</button>`}`,
+    { open: s.active, attributes: `data-wake-training="${escapeHtml(s.id)}" data-satellite="${escapeHtml(s.satellite_id)}"` });
 }
 
 let wakeTrainingShown = null;
@@ -3825,23 +3920,8 @@ function renderWakeTraining() {
         return;
     }
     wakeTrainingShown = shown;
-    list.innerHTML = sessions.map((s) => {
-        const cls = s.state === "error" ? "err" : s.active ? "ok" : "";
-        const state = `<span class="badge ${cls}">${escapeHtml(t("wake.training_state_" + s.state))}</span>`;
-        const left = s.active ? ` <span class="meta" data-wake-left>${escapeHtml(t("wake.training_left", { s: s.seconds_left }))}</span>` : "";
-        const what = s.kind === "wake" ? `${s.word || ""} ×${s.count}` : `${t("wake.training_kind_" + s.kind)}${s.word ? " · " + s.word : ""}`;
-        const runs = (s.runs || []).slice().reverse().map((r) => renderWakeTrainingRun(s, r)).join("");
-        return `<div class="list-item" data-wake-training="${escapeHtml(s.id)}" data-satellite="${escapeHtml(s.satellite_id)}">
-            <div class="row"><h3>${escapeHtml(what)}</h3>${state}${left}</div>
-            <div class="meta">${escapeHtml(wakeIsoTime(s.started_at))} · ${escapeHtml(roomName(s.satellite_id))} · ${escapeHtml(t("wake.training_runs", { n: (s.runs || []).length }))}${s.error ? " · " + escapeHtml(s.error) : ""}</div>
-            ${runs}
-            <div class="row">
-                ${s.active
-                    ? `<button type="button" class="secondary" data-wake-training-stop>${escapeHtml(t("wake.training_stop"))}</button>`
-                    : `<button type="button" class="danger" data-wake-training-del>${escapeHtml(t("wake.delete"))}</button>`}
-            </div>
-        </div>`;
-    }).join("") || `<p class="meta">${escapeHtml(t("wake.training_none"))}</p>`;
+    list.innerHTML = sessions.map(renderWakeTrainingSession).join("") ||
+        `<p class="meta">${escapeHtml(t("wake.training_none"))}</p>`;
 }
 
 async function loadWakeTraining({ form = true } = {}) {
@@ -3876,6 +3956,23 @@ function wakeFeedback(el, kind, text) {
 }
 
 if ($("#wake-card")) {
+    // "toggle" does not bubble, hence the capture.
+    $("#wake-body").addEventListener("toggle", (ev) => {
+        const key = ev.target.dataset.wakeFold;
+        if (!key) return;
+        if (ev.target.open) wakeOpen.add(key);
+        else wakeOpen.delete(key);
+    }, true);
+
+    // The rule and the order show only where the roles make them matter.
+    $("#wake-words").addEventListener("change", (ev) => {
+        if (!ev.target.matches("[data-wake-role]")) return;
+        const item = ev.target.closest("[data-wake-word]");
+        const i = ev.target.closest("[data-idx]").dataset.idx;
+        redrawWakeWord(item, wakeSyncDraft(item))
+            .querySelector(`[data-idx="${i}"] [data-wake-role]`).focus({ preventScroll: true });
+    });
+
     $("#wake-words").addEventListener("click", async (ev) => {
         // The button, also when its symbol was hit.
         const btn = ev.target.closest("button");
@@ -3893,29 +3990,22 @@ if ($("#wake-card")) {
             if (kind === "remote") stage.source = ref;
             if (kind === "voice") stage.role = "advisory";
             draft.stages.push(stage);
-            item.outerHTML = renderWakeWord(draft);
+            redrawWakeWord(item, draft);
         } else if (btn.matches("[data-wake-del]")) {
             const draft = wakeSyncDraft(item);
-            draft.stages.splice(parseInt(row.dataset.idx, 10), 1);
-            item.outerHTML = renderWakeWord(draft);
+            draft.stages.splice(row.dataset.idx, 1);
+            redrawWakeWord(item, draft);
         } else if (btn.matches("[data-wake-up]")) {
             const draft = wakeSyncDraft(item);
-            const i = parseInt(row.dataset.idx, 10);
-            if (i > 0) [draft.stages[i - 1], draft.stages[i]] = [draft.stages[i], draft.stages[i - 1]];
-            item.outerHTML = renderWakeWord(draft);
+            const i = Number(row.dataset.idx);
+            const before = wakeStandInBefore(draft, i);
+            [draft.stages[before], draft.stages[i]] = [draft.stages[i], draft.stages[before]];
+            redrawWakeWord(item, draft);
         } else if (btn.matches("[data-wake-save]")) {
             const draft = wakeSyncDraft(item);
             const body = {
                 phrase: draft.phrase || null, enabled: draft.enabled, collect: draft.collect,
-                tail_ms: draft.tail_ms, rule: draft.rule,
-                stages: draft.stages.map(({ kind, role, model, source, threshold, frames }) => {
-                    const s = { kind, role };
-                    if (model) s.model = model;
-                    if (source) s.source = source;
-                    if (threshold != null && !Number.isNaN(threshold)) s.threshold = threshold;
-                    if (frames != null && !Number.isNaN(frames)) s.frames = frames;
-                    return s;
-                }),
+                tail_ms: draft.tail_ms, rule: draft.rule, stages: wakeStagesOut(draft),
             };
             try {
                 await api(`/api/wake/cascade/${encodeURIComponent(word)}`, {
@@ -3934,11 +4024,15 @@ if ($("#wake-card")) {
                 wakeFeedback(fb, "err", t("generic.error", { err: err.message }));
             }
         } else if (btn.matches("[data-wake-eval]")) {
+            // What the page shows is what is tested, saved or not.
+            const draft = wakeSyncDraft(item);
             wakeFeedback(fb, "", t("wake.evaluating"));
             try {
                 const result = await api("/api/wake/evaluate", {
                     method: "POST", headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ wake_word: word, cascade: true, rule: item.querySelector("[data-wake-rule]").value }),
+                    body: JSON.stringify({
+                        wake_word: word, cascade: true, stages: wakeStagesOut(draft), tail_ms: draft.tail_ms, rule: draft.rule,
+                    }),
                 });
                 wakeFeedback(fb, "ok", wakeEvalText(result));
             } catch (err) {
@@ -3960,12 +4054,13 @@ if ($("#wake-card")) {
             if (!draft.stages.some((s) => s.kind === "model" && s.model === id)) {
                 draft.stages.push({ kind: "model", model: id, role: "advisory", usable: true });
             }
+            wakeOpen.add("word:" + draft.id);
             renderWake();
             const target = $(`[data-wake-word="${CSS.escape(model.wake_word)}"]`);
             if (target) {
                 setFolded(target.closest(".card"), false);
                 wakeFeedback(target.querySelector("[data-wake-fb]"), "warn", t("wake.added_unsaved"));
-                target.scrollIntoView({ behavior: "smooth", block: "center" });
+                target.scrollIntoView({ behavior: "smooth", block: "start" });
             }
         } else if (ev.target.matches("[data-wake-model-eval]")) {
             wakeFeedback(fb, "", t("wake.evaluating"));
@@ -3989,6 +4084,8 @@ if ($("#wake-card")) {
         }
     });
 
+    $("#wake-training-form").addEventListener("change", fitWakeTrainingForm);
+
     $("#wake-training-form").addEventListener("submit", async (ev) => {
         ev.preventDefault();
         const form = ev.target;
@@ -3997,7 +4094,7 @@ if ($("#wake-card")) {
         const body = {
             satellite_id: value("satellite_id"),
             kind: value("kind"),
-            word: value("word") || null,
+            word: (value("kind") !== "background" && value("word")) || null,
             count: parseInt(value("count"), 10) || 5,
             language: I18N.locale() === "de" ? "de" : "en",
         };
@@ -4023,7 +4120,7 @@ if ($("#wake-card")) {
             if (ev.target.matches("[data-wake-training-stop]")) {
                 await api(`/api/wake/training?satellite_id=${encodeURIComponent(item.dataset.satellite)}`, { method: "DELETE" });
             } else if (ev.target.matches("[data-wake-training-del]")) {
-                if (!confirm(t("wake.training_confirm_delete", { id }))) return;
+                if (!confirm(t("wake.training_confirm_delete"))) return;
                 await api(`/api/wake/training/${encodeURIComponent(id)}`, { method: "DELETE" });
             } else {
                 return;
@@ -4040,6 +4137,7 @@ if ($("#wake-card")) {
         if (!id) return;
         const draft = wakeDraftFor(id);
         if (draft.source === "new" && raw) draft.phrase = raw;
+        wakeOpen.add("word:" + id);
         $("#wake-new-id").value = "";
         renderWake();
     });
@@ -4058,10 +4156,11 @@ if ($("#wake-card")) {
         try {
             const result = await api("/api/wake/models", { method: "POST", body: data });
             form.reset();
+            if (result.id) wakeOpen.add("model:" + result.id);
             await loadWake();
             wakeFeedback($("#wake-feedback"), "ok", result.frontend
                 ? t("wake.frontend_uploaded", { name: result.frontend })
-                : t("wake.uploaded", { name: result.name, word: result.wake_word }));
+                : t("wake.uploaded", { name: result.name, word: wakePhrase(result.wake_word) }));
         } catch (err) {
             wakeFeedback(fb, "err", t("generic.error", { err: err.message }));
         }
@@ -4402,6 +4501,22 @@ if (whisperFormEl) {
 }
 
 // ── Enrollment coach ───────────────────────────────────────────────
+// A tip in the language of the page. The server's own English is for one
+// this page does not know yet.
+function coachText(finding) {
+    const d = finding.detail || {};
+    const key = "coach." + finding.code;
+    const number = (value) => value == null ? "?" : formatNumber(value, 3);
+    const text = t(key, {
+        ...d,
+        room: roomName(d.satellite_id),
+        quality: d.quality_mean == null ? "?" : formatPercent(d.quality_mean),
+        distance: number(d.mean_distance), threshold: number(d.threshold),
+        older: number(d.older_mean), recent: number(d.recent_mean),
+    });
+    return text === key ? finding.message : text;
+}
+
 async function loadCoach() {
     const list = $("#coach-list");
     if (!list) return;
@@ -4429,7 +4544,7 @@ async function loadCoach() {
             return `<div class="list-item"><div class="row">
                 <span class="${cls}">${escapeHtml(label)}</span>
                 <strong>${escapeHtml(f.speaker)}</strong>
-            </div><div class="meta">${escapeHtml(f.message)}</div></div>`;
+            </div><div class="meta">${escapeHtml(coachText(f))}</div></div>`;
         })
         .join("");
 }
@@ -4484,8 +4599,8 @@ if (recAudioForm) {
 
 initMicAvailability();
 initFolding();
-// The people first: every page draws somebody's name and colour.
-loadSpeakers().finally(showPage);
+// People and rooms first: every page draws their names.
+Promise.all([loadSpeakers(), loadSatelliteNames()]).finally(showPage);
 loadReviewCount();
 api("/api/health")
     .then((h) => $$("[data-app-version]").forEach((el) => { el.textContent = "Murdock " + h.version; }))

@@ -19,7 +19,7 @@ the required stages refuses) or `any` (one acceptance accepts, and only
 refusals alone refuse). A stage that could not judge is left out either
 way. `POST /api/wake/evaluate` tries a rule on the stored wake words before
 it goes live. In the Web UI: More → Wake words → "When several checks
-decide"; "Test on stored wake words" tries the choice before it is saved.
+decide"; "Test with old recordings" tries the choice before it is saved.
 
 ### A fallback's text in another language is not used
 
@@ -54,18 +54,19 @@ it out, but the transcription engines got it whole. A run that held
 nothing but the chime came back from Parakeet as "Yeah." or "Hold it.",
 and the conversation agent answered that.
 
-- A chime inside the chime window (Settings → "Chime window") is now
-  silenced for every transcription engine: main, fallbacks and shadows. A
-  chime is a loud start followed by a dip; the cut is at the quietest moment
-  before the first word. Without one, nothing is touched. (0.16.0b14
-  silenced everything Silero did not call speech, and so took the first
-  syllable of a command said straight after the wake word, or into a quiet
-  microphone.) On the streaming Wyoming path Murdock holds the
-  window back until it is complete, then sends it on with the chime
-  silenced. A one-shot engine such as Parakeet decodes after the audio
-  ends anyway, so this adds no wait. A streaming engine starts that much
-  later. The recognition log keeps this copy as "upload" next to the
-  microphone's own, so the two can be compared.
+- A chime inside the chime window (More → Voice recognition → "Silence
+  the chime at the start") is now silenced for every transcription
+  engine: main, fallbacks and shadows. A chime is a loud start followed
+  by a dip; the cut is at the quietest moment before the first word.
+  Without one, nothing is touched. (0.16.0b14 silenced everything Silero
+  did not call speech, and so took the first syllable of a command said
+  straight after the wake word, or into a quiet microphone.) On the
+  streaming Wyoming path Murdock holds the window back until it is
+  complete, then sends it on with the chime silenced. A one-shot engine
+  such as Parakeet decodes after the audio ends anyway, so this adds no
+  wait. A streaming engine starts that much later. The recognition log
+  keeps this copy as "upload" next to the microphone's own, so the two
+  can be compared.
 - Silero calls the loudest 64 ms of the Voice PE's chime speech. In the
   chime window a speech segment now counts only if it lasts at least
   0.15 s or runs on past the window, for the speaker check as well, so that
@@ -81,7 +82,7 @@ and the conversation agent answered that.
 A satellite sends the wake word audio only when Murdock lists every wake
 word it has active. A second word (one being trained, with no model yet)
 therefore cost the first one its check. A wake word can now be marked
-"Collect without checking" (Experimental → Wake word check): it is listed
+"Collect without checking" (More → Wake words → Fine-tuning): it is listed
 even when no stage can check it, its wake words are accepted unchecked,
 and their audio is kept for labelling. No voiceprint learns from them.
 Satellites detect a listed word more readily, so expect more false alarms
@@ -89,7 +90,7 @@ from a collected one.
 
 ### Wake word training (experimental)
 
-The wake word card has a training section. Murdock asks Home Assistant
+More → Wake words has "Training recordings". Murdock asks Home Assistant
 (`assist_satellite.start_conversation`) to have a satellite say a prompt
 such as "say Satori five times" and then listen. For the next minute or
 so, that satellite's runs are recordings:
@@ -131,10 +132,33 @@ are at least 44 px high, and the same 64 commands fit on about 5 screens.
   Wake words (before: Experimental → Wake word check), Speech to text,
   Voice recognition, Home Assistant, History and recordings (how many
   recordings to keep, statistics, clear), System and Experimental.
+- **Wake words** lists each word on one line with how it stands. Opened, it
+  shows what each check may do: it decides, stands in, is only recorded, or
+  is off. Thresholds and the like wait under "Fine-tuning". "Test with old
+  recordings" tries what the page shows, before it is saved.
+- Light or dark: the page follows the theme of Home Assistant when it is
+  opened there, and otherwise the device. More → System → Colours fixes one.
 - Nothing is lost: every setting and function is still there.
 
 API: `GET /api/recognition` takes several outcomes, comma-separated
-(`outcome=blocked-tv-noise,blocked-no-match`).
+(`outcome=blocked-tv-noise,blocked-no-match`). `POST /api/wake/evaluate`
+takes `stages` and `tail_ms`, to try them in place of the saved ones.
+
+### Rooms instead of entity ids, plain words instead of jargon
+
+- The Web UI calls a satellite by its room. Murdock asks Home Assistant for
+  the rooms at the start and every ten minutes; where one room has several
+  satellites, the device is added: "Living room (Left)". Without access to
+  Home Assistant the `area` sent over MQTT is used. A `name` sent there still
+  comes first; until now it was the only way to be rid of the entity id.
+- Settings, results and explanations are reworded in both languages, to say
+  what something does: "Block unknown voices" (before: "Require speaker
+  match"), "Comparison" (before: "Shadow").
+- What the server reports, such as a failed connection test, and the tips
+  for better recognition now come in the language of the page. They were
+  English only.
+
+API: `GET /api/satellites/names` says what each satellite is called.
 
 ### Review: say which wake words were meant
 
