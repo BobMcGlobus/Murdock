@@ -270,6 +270,9 @@ class CascadeIn(BaseModel):
     #: Listed even when no stage can check it: accepted unchecked, kept.
     collect: bool = False
     tail_ms: int = Field(default=300, ge=0, le=1000)
+    #: Whether every required stage has to accept, or one is enough.
+    #: Left out, the rule stays as it is.
+    rule: Optional[Literal["all", "any"]] = None
     stages: List[StageIn] = Field(default_factory=list, max_length=8)
 
 
@@ -282,6 +285,8 @@ class EvaluateIn(BaseModel):
     frames: Optional[int] = Field(default=None, ge=1, le=10)
     wake_word: Optional[str] = None
     cascade: bool = False
+    #: A rule to try on the cascade; its own when left out.
+    rule: Optional[Literal["all", "any"]] = None
     label: Optional[Literal["wake", "false"]] = None
     limit: int = Field(default=100, ge=1, le=300)
 
@@ -355,11 +360,13 @@ async def delete_model(model_id: str, ctx: AppContext = Depends(get_context)):
 async def evaluate(body: EvaluateIn, ctx: AppContext = Depends(get_context)):
     """Judge the stored wake words with a model or a cascade, offline."""
     proxy = _proxy(ctx)
+    rule = "all"
     if body.cascade:
         config = proxy.config_for(body.wake_word)
         if config is None:
             raise HTTPException(status_code=404, detail="no cascade for that wake word")
         stages, tail = config["stages"], config.get("tail_ms", 300)
+        rule = body.rule or config.get("rule") or "all"
     elif body.model:
         if body.model not in proxy.models.meta:
             raise HTTPException(status_code=404, detail="no such model")
@@ -375,6 +382,6 @@ async def evaluate(body: EvaluateIn, ctx: AppContext = Depends(get_context)):
         raise HTTPException(status_code=400, detail="name a model, or a wake word's cascade")
     try:
         return await proxy.evaluate(stages, wake_word=body.wake_word, label=body.label,
-                                    limit=body.limit, tail_ms=tail)
+                                    limit=body.limit, tail_ms=tail, rule=rule)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

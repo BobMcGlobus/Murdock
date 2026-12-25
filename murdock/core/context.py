@@ -1278,7 +1278,10 @@ class AppContext:
             uri = cfg.get("uri") or ""
             if not uri:
                 return None
-            return WyomingBackend(uri, language=language, timeout=timeout, name=service.name)
+            return WyomingBackend(
+                uri, language=language, timeout=timeout, name=service.name,
+                tail_silence=service.tail_silence_sec,
+            )
         if service.kind == KIND_OPENAI:
             if not cfg.get("model"):
                 return None

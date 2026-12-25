@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Silence after the last word, for engines that decode in blocks
+
+Kroko decodes in blocks of 1.41 s and never looks at a last one that is
+not full, so the end of a command went missing, or all of a short one. A
+Wyoming service now has `tail_silence_sec` (0-3 s, off by default): that
+much silence follows the audio, on the live stream as well as for
+fallbacks and shadows. It is sent at once, so the answer comes about 0.1 s
+later. 1.5 s suits Kroko. Set through the API for now.
+
+### Wake word check: one model may be enough
+
+A wake word's cascade has a `rule`: `all` (as before, one refusal among
+the required stages refuses) or `any` (one acceptance accepts, and only
+refusals alone refuse). A stage that could not judge is left out either
+way. `POST /api/wake/evaluate` tries a rule on the stored wake words before
+it goes live. Set through the API for now.
+
 ### The chime no longer reaches speech-to-text
 
 A satellite's microphone hears its own wake chime. On a Voice PE that is a

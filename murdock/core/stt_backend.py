@@ -391,6 +391,11 @@ class VoxtralBackend(OpenAICompatibleBackend):
         )
 
 
+def silence_bytes(seconds: float, *, rate: int, width: int, channels: int) -> bytes:
+    """That much digital silence, in whole frames."""
+    return bytes(int(max(0.0, seconds) * rate) * width * channels)
+
+
 async def transcribe_via_wyoming(
     uri: str,
     pcm_audio: bytes,
@@ -400,13 +405,16 @@ async def transcribe_via_wyoming(
     channels: int = 1,
     language: Optional[str] = None,
     timeout: float = 20.0,
+    tail_silence: float = 0.0,
 ) -> str:
     """One-shot transcription of buffered audio over a Wyoming socket.
 
     Used for the local fallback (cloud backend unreachable) and for the
     A/B shadow when the shadow engine is a Wyoming server: open, send
     Transcribe + AudioStart + chunks + AudioStop, wait for the
-    Transcript. Raises :class:`STTBackendError` on failure.
+    Transcript. ``tail_silence`` seconds of silence follow the audio, for
+    an engine that decodes in blocks and drops an unfilled last one.
+    Raises :class:`STTBackendError` on failure.
     """
     from wyoming.asr import (
         Transcribe,
@@ -419,6 +427,9 @@ async def transcribe_via_wyoming(
 
     t0 = time.monotonic()
     chunk_bytes = 4096
+    audio = pcm_audio + silence_bytes(
+        tail_silence, rate=rate, width=width, channels=channels
+    )
 
     async def _run() -> str:
         async with AsyncClient.from_uri(uri) as client:
@@ -426,10 +437,10 @@ async def transcribe_via_wyoming(
             await client.write_event(
                 AudioStart(rate=rate, width=width, channels=channels).event()
             )
-            for i in range(0, len(pcm_audio), chunk_bytes):
+            for i in range(0, len(audio), chunk_bytes):
                 await client.write_event(
                     AudioChunk(
-                        audio=pcm_audio[i:i + chunk_bytes],
+                        audio=audio[i:i + chunk_bytes],
                         rate=rate, width=width, channels=channels,
                     ).event()
                 )
@@ -722,10 +733,12 @@ class WyomingBackend:
         language: Optional[str] = None,
         timeout: float = 20.0,
         name: Optional[str] = None,
+        tail_silence: float = 0.0,
     ) -> None:
         self.uri = uri
         self.language = language
         self.timeout = timeout
+        self.tail_silence = tail_silence
         if name:
             self.name = name
         self.last_timing: dict = {}
@@ -753,6 +766,7 @@ class WyomingBackend:
                 return await transcribe_via_wyoming(
                     self.uri, pcm_audio, rate=rate, width=width, channels=channels,
                     language=language or self.language, timeout=self.timeout,
+                    tail_silence=self.tail_silence,
                 )
             except STTBackendError as exc:
                 elapsed = time.monotonic() - t0
@@ -769,6 +783,7 @@ class WyomingBackend:
                     self.uri, pcm_audio, rate=rate, width=width, channels=channels,
                     language=language or self.language,
                     timeout=max(1.0, self.timeout - elapsed),
+                    tail_silence=self.tail_silence,
                 )
         finally:
             self.last_timing["total_ms"] = round((time.monotonic() - t0) * 1000, 1)

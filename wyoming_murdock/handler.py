@@ -283,6 +283,8 @@ class MurdockHandler(AsyncEventHandler):
         # the chime window is complete (see _forward_upstream), and what
         # in that window is silenced for the transcription engines.
         self._chime_hold: Optional[bytearray] = None
+        # Silence the main service gets after the last word.
+        self._tail_silence_sec = 0.0
         self._chime_spans: Optional[list] = None
 
         # Streaming-Verify (early cutoff) state.
@@ -615,6 +617,8 @@ class MurdockHandler(AsyncEventHandler):
             )
             self._upstream_client = client
             self._upstream_open = True
+            main = self.context.get_main_service()
+            self._tail_silence_sec = main.tail_silence_sec if main else 0.0
             self._upstream_reader_task = asyncio.create_task(
                 self._read_upstream_transcript()
             )
@@ -690,6 +694,23 @@ class MurdockHandler(AsyncEventHandler):
             _LOGGER.exception("[%s] Upstream write failed", self._session_id)
             self._upstream_failed = True
             self._upstream_open = False
+
+    async def _send_tail_silence(self) -> None:
+        """Silence after the last word, when the main service asks for it.
+
+        A streaming engine decodes in blocks (Kroko: 1.41 s) and never looks
+        at a last one that is not full: the end of the command is missing,
+        or all of a short one. The silence goes up at once, so nobody waits
+        for it.
+        """
+        from murdock.core.stt_backend import silence_bytes
+
+        tail = silence_bytes(
+            self._tail_silence_sec, rate=self._audio_rate,
+            width=self._audio_width, channels=self._audio_channels,
+        )
+        for i in range(0, len(tail), 4096):
+            await self._write_upstream(tail[i:i + 4096])
 
     async def _find_chime(self, window: bytes) -> list:
         """What to silence in the chime window, decided once per session."""
@@ -1975,6 +1996,8 @@ class MurdockHandler(AsyncEventHandler):
         if not self._is_voxtral:
             # A run shorter than the chime window is still in the hold.
             await self._release_chime_hold()
+            if raw_audio:
+                await self._send_tail_silence()
             try:
                 if self._upstream_open and self._upstream_client is not None:
                     self._audio_stop_sent = True

@@ -58,6 +58,9 @@ ROLES = (ROLE_REQUIRED, ROLE_FALLBACK, ROLE_ADVISORY, ROLE_OFF)
 KIND_MODEL, KIND_REMOTE, KIND_VOICE = "model", "remote", "voice"
 KINDS = (KIND_MODEL, KIND_REMOTE, KIND_VOICE)
 ACCEPTED, REJECTED = "accepted", "rejected"
+#: Whether every required stage has to accept, or one of them is enough.
+RULE_ALL, RULE_ANY = "all", "any"
+RULES = (RULE_ALL, RULE_ANY)
 #: Results that are not a judgement: they never refuse a wake word.
 SKIPPED, ERROR, TIMEOUT = "skipped", "error", "timeout"
 JUDGED = (ACCEPTED, REJECTED)
@@ -193,15 +196,21 @@ class StageResult:
         return row
 
 
-def decide(results: list[StageResult]) -> tuple[str, Optional[StageResult]]:
+def decide(results: list[StageResult], rule: str = RULE_ALL
+           ) -> tuple[str, Optional[StageResult]]:
     """The cascade's verdict on finished results, and the stage it went by.
 
     One refusal among the required stages refuses. Otherwise a required
-    stage that accepted accepts. With none of them able to judge, the
+    stage that accepted accepts. Under ``RULE_ANY`` it is the other way
+    round: one acceptance accepts, and only refusals alone refuse. With none of them able to judge, the
     fallback stages decide in their order. With nothing judged at all the
     wake word stands, unverified (None as the deciding stage).
     """
     required = [r for r in results if r.role == ROLE_REQUIRED and r.judged]
+    if rule == RULE_ANY:
+        for result in required:
+            if result.verdict == ACCEPTED:
+                return ACCEPTED, result
     for result in required:
         if result.verdict == REJECTED:
             return REJECTED, result
@@ -213,21 +222,22 @@ def decide(results: list[StageResult]) -> tuple[str, Optional[StageResult]]:
     return ACCEPTED, None
 
 
-def decide_early(stages: list[dict], results: dict[str, StageResult]
-                 ) -> Optional[tuple[str, Optional[StageResult]]]:
+def decide_early(stages: list[dict], results: dict[str, StageResult],
+                 rule: str = RULE_ALL) -> Optional[tuple[str, Optional[StageResult]]]:
     """The verdict as soon as no outstanding stage can change it, else None.
 
     ``stages`` in their configured order; ``results`` the finished ones.
     """
     deciding = [s for s in stages if s["role"] in (ROLE_REQUIRED, ROLE_FALLBACK)]
     done = [results[s["id"]] for s in deciding if s["id"] in results]
-    if any(r.role == ROLE_REQUIRED and r.verdict == REJECTED for r in done):
-        return decide(done)
+    certain = ACCEPTED if rule == RULE_ANY else REJECTED
+    if any(r.role == ROLE_REQUIRED and r.verdict == certain for r in done):
+        return decide(done, rule)
     required = [s for s in deciding if s["role"] == ROLE_REQUIRED]
     if any(s["id"] not in results for s in required):
         return None
     if any(results[s["id"]].judged for s in required):
-        return decide(done)
+        return decide(done, rule)
     # No required stage could judge: the fallbacks decide, in order — so a
     # later one's answer waits for every earlier one to have finished.
     for stage in deciding:
@@ -236,8 +246,8 @@ def decide_early(stages: list[dict], results: dict[str, StageResult]
         if stage["id"] not in results:
             return None
         if results[stage["id"]].judged:
-            return decide(done)
-    return decide(done)
+            return decide(done, rule)
+    return decide(done, rule)
 
 
 # ---------------------------------------------------------------------------
@@ -886,11 +896,15 @@ def clean_word_config(word: str, data: dict, *, sources: tuple[str, ...]) -> dic
     if len(stages) > _MAX_STAGES:
         raise ValueError(f"at most {_MAX_STAGES} stages")
     tail = int(data.get("tail_ms", DEFAULT_TAIL_MS))
+    rule = data.get("rule") or RULE_ALL
+    if rule not in RULES:
+        raise ValueError(f"rule must be one of {', '.join(RULES)}")
     return {
         "id": word,
         "phrase": str(data.get("phrase") or word.replace("_", " ")).strip()[:60],
         "enabled": bool(data.get("enabled", True)),
         "tail_ms": max(0, min(MAX_TAIL_MS, tail)),
+        "rule": rule,
         # Listed even when no stage can check it: accepted unchecked, its
         # audio kept (see ``WakeProxy.collects``).
         "collect": bool(data.get("collect", False)),
@@ -950,6 +964,9 @@ __all__ = [
     "OwwFrontend",
     "REJECTED",
     "ROLES",
+    "RULES",
+    "RULE_ALL",
+    "RULE_ANY",
     "SKIPPED",
     "StageResult",
     "TIMEOUT",

@@ -53,10 +53,19 @@ SECRET_KEYS = frozenset({"api_key"})
 
 #: Which config keys each kind understands.
 KIND_FIELDS: Dict[str, tuple] = {
-    KIND_WYOMING: ("uri", "timeout_sec"),
+    KIND_WYOMING: ("uri", "timeout_sec", "tail_silence_sec"),
     KIND_OPENAI: ("base_url", "api_key", "model", "timeout_sec"),
     KIND_VOXTRAL: ("api_key", "model", "timeout_sec"),
     KIND_HA: ("entity_id", "timeout_sec"),
+}
+
+#: Keys that hold a number, and the range it is kept to. Sent empty, they go
+#: back to their default. ``tail_silence_sec`` is silence sent after the
+#: audio: an engine that decodes in blocks never looks at a last block that
+#: is not full, and the end of the command goes missing with it.
+NUMBER_FIELDS: Dict[str, tuple] = {
+    "timeout_sec": (1.0, 120.0),
+    "tail_silence_sec": (0.0, 3.0),
 }
 
 _KEY_MAIN = "stt_main_service"
@@ -103,6 +112,11 @@ class SttService:
     config: dict = field(default_factory=dict)
     created_at: float = 0.0
 
+    @property
+    def tail_silence_sec(self) -> float:
+        """Seconds of silence this service gets after the audio."""
+        return float(self.config.get("tail_silence_sec") or 0.0)
+
     def is_remote(self, ha_base_url: Optional[str] = None) -> bool:
         """Whether reaching this service needs the internet."""
         if self.kind == KIND_VOXTRAL:
@@ -148,10 +162,11 @@ def _clean_config(kind: str, config: dict) -> dict:
         if key not in config:
             continue
         value = config[key]
-        if key == "timeout_sec":
+        if key in NUMBER_FIELDS:
             if value in (None, ""):
                 continue
-            out[key] = max(1.0, min(120.0, float(value)))
+            low, high = NUMBER_FIELDS[key]
+            out[key] = max(low, min(high, float(value)))
             continue
         value = "" if value is None else str(value).strip()
         if key == "uri":
@@ -257,7 +272,7 @@ class SttServiceStore:
                     continue
                 merged[key] = value
             for key in KIND_FIELDS[current.kind]:
-                if key == "timeout_sec" and key in config and config[key] in (None, ""):
+                if key in NUMBER_FIELDS and key in config and config[key] in (None, ""):
                     merged.pop(key, None)
         with self._lock:
             self.conn.execute(

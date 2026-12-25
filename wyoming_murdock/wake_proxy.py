@@ -101,6 +101,7 @@ from .wake_cascade import (
     ROLE_FALLBACK,
     ROLE_OFF,
     ROLE_REQUIRED,
+    RULE_ALL,
     SKIPPED,
     TIMEOUT,
     CascadeConfig,
@@ -1123,6 +1124,9 @@ class WakeProxy:
         for raw in data.get("stages") or []:
             if raw.get("kind") == KIND_MODEL and raw.get("model") not in self.models.meta:
                 raise ValueError(f"no uploaded model {raw.get('model')!r}")
+        if data.get("rule") is None:
+            # A page that does not know the rule must not reset it.
+            data = {**data, "rule": self.cascade.words.get(_normalize(word), {}).get("rule")}
         return self.cascade.set(word, data, sources=SOURCES)
 
     def cascade_status(self) -> dict:
@@ -1134,6 +1138,7 @@ class WakeProxy:
             stages = [{**s, "usable": self._stage_usable(s, word)}
                       for s in config.get("stages", [])]
             words.append({**config, "stages": stages,
+                          "rule": config.get("rule", RULE_ALL),
                           "source": "auto" if config.get("auto") else "configured",
                           "listed": self.listed(config), "checked": self.usable(config)})
         return {
@@ -1611,6 +1616,7 @@ class WakeProxy:
         deadline = record.started + _VERDICT_DEADLINE_SECONDS
         stages = [s for s in run.config["stages"] if s["role"] != ROLE_OFF]
         by_id = {s["id"]: s for s in stages}
+        rule = run.config.get("rule", RULE_ALL)
 
         # Wake word audio that is not a recording is no evidence either way.
         # (No stage loses time to this: each needs the wake word audio too.)
@@ -1631,7 +1637,7 @@ class WakeProxy:
 
         results: dict[str, StageResult] = {}
         pending = {task: sid for sid, task in run.stage_tasks.items()}
-        outcome = decide_early(stages, results)
+        outcome = decide_early(stages, results, rule)
         while outcome is None and pending:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1641,14 +1647,14 @@ class WakeProxy:
             for task in done:
                 sid = pending.pop(task)
                 results[sid] = _task_result(task, by_id[sid])
-            outcome = decide_early(stages, results)
+            outcome = decide_early(stages, results, rule)
         if outcome is None:
             for task, sid in pending.items():
                 stage = by_id[sid]
                 if stage["role"] in (ROLE_REQUIRED, ROLE_FALLBACK):
                     results[sid] = StageResult(id=sid, kind=stage["kind"], role=stage["role"],
                                                verdict=TIMEOUT, reason="no answer in time")
-            outcome = decide([results[s["id"]] for s in stages if s["id"] in results])
+            outcome = decide([results[s["id"]] for s in stages if s["id"] in results], rule)
         verdict, decider = outcome
         record.stages.update(results)
         record.final_verdict = verdict
@@ -2295,7 +2301,7 @@ class WakeProxy:
 
     async def evaluate(self, stages: list[dict], *, wake_word: Optional[str] = None,
                        label: Optional[str] = None, limit: int = 100,
-                       tail_ms: int = DEFAULT_TAIL_MS) -> dict:
+                       tail_ms: int = DEFAULT_TAIL_MS, rule: str = RULE_ALL) -> dict:
         """Judge stored wake words with these stages, as a cascade would: a
         model before it goes live, or a cascade before it decides.
 
@@ -2312,7 +2318,7 @@ class WakeProxy:
         for row, audio in self._stored_runs(wake_word=wake_word, label=label, limit=limit):
             results = [await self._offline_stage(stage, row, audio, tail_ms)
                        for stage in stages]
-            verdict, decider = decide(results)
+            verdict, decider = decide(results, rule)
             rows.append({"at": row.get("at"), "clip": row["clip"], "label": row.get("label"),
                          "wake_word": row.get("wake_word"), "recorded": row.get("verdict"),
                          "verdict": verdict, "decided_by": decider.id if decider else None,
