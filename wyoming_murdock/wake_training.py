@@ -19,6 +19,12 @@ Everything is kept in ``<data_dir>/wake_runs/training``: ``sessions.json``,
 and per session a folder with the whole of every run as a WAV, together
 with where speech was. It stays until it is deleted, because it was
 recorded on purpose.
+
+A person's voice is learnt the same way (``KIND_VOICE``, run by
+``voice_training``): the prompts are questions, and the runs their answers.
+Those are somebody talking about themselves, so they are not kept like the
+rest: they go once the voice samples are chosen, or after
+``VOICE_KEEP_SECONDS``.
 """
 
 from __future__ import annotations
@@ -43,18 +49,28 @@ _LOGGER = logging.getLogger("murdock.wake_training")
 _RATE = 16000
 
 KIND_WAKE, KIND_SIMILAR, KIND_BACKGROUND = "wake", "similar", "background"
+#: The wake word trainings. ``KIND_VOICE`` is no such, but a person's.
 KINDS = (KIND_WAKE, KIND_SIMILAR, KIND_BACKGROUND)
+KIND_VOICE = "voice"
 #: The run the prompt opened (no wake word audio), or one the satellite
 #: started on detecting a wake word during the training.
 ROLE_OPEN, ROLE_DETECTED = "open", "detected"
 STATE_STARTING, STATE_LISTENING, STATE_DONE, STATE_STOPPED, STATE_ERROR = (
     "starting", "listening", "done", "stopped", "error")
+#: A voice training after its questions: the answers are being cut into
+#: samples, wait for somebody to choose, or are being saved.
+STATE_CUTTING, STATE_READY, STATE_SAVING = "cutting", "ready", "saving"
 
 #: How a training run ends. A pause between two repetitions must not end it,
 #: so it waits for 2 s of silence (a command waits for under one). It also
 #: gives up after 10 s without speech, and stops at 25 s, short of the 30 s
 #: a run holds.
 TRAINING_END = EndOfSpeech(silence_seconds=2.0, max_seconds=25.0, no_speech_seconds=10.0)
+#: How an answer to a question ends: people stop to think in the middle of
+#: one, and the next question is better than a long monologue.
+VOICE_END = EndOfSpeech(silence_seconds=2.5, max_seconds=20.0, no_speech_seconds=8.0)
+#: What nobody chose voice samples from is deleted after a week.
+VOICE_KEEP_SECONDS = 7 * 24 * 3600.0
 
 MAX_COUNT = 20
 MIN_SECONDS, MAX_SECONDS = 15.0, 300.0
@@ -95,9 +111,16 @@ def prompt_for(kind: str, word: Optional[str], count: int, language: str = "de")
     return texts[kind].format(word=word or "", count=count)
 
 
-def label_for(kind: str, word: Optional[str], heard: Optional[str]) -> str:
+def end_for(kind: Optional[str]) -> EndOfSpeech:
+    return VOICE_END if kind == KIND_VOICE else TRAINING_END
+
+
+def label_for(kind: str, word: Optional[str], heard: Optional[str]) -> Optional[str]:
     """The label of a wake word the satellite detected during a training:
-    meant only when it is the word being trained."""
+    meant only when it is the word being trained. In the middle of an
+    answer nobody can say: they may have meant it."""
+    if kind == KIND_VOICE:
+        return None
     if kind == KIND_WAKE and word and normalize_wake_word(heard) == normalize_wake_word(word):
         return "wake"
     return "false"
@@ -124,6 +147,16 @@ class TrainingSession:
     state: str = STATE_STARTING
     error: Optional[str] = None
     runs: list[dict] = field(default_factory=list)
+    question: int = 0
+    """Of a voice training: the question it is at."""
+    speech_seconds: float = 0.0
+    """How much speech the answers had so far."""
+    clips: list[dict] = field(default_factory=list)
+    """What the answers were cut into, to choose voice samples from."""
+    sounds_like: Optional[str] = None
+    """Somebody else enrolled, whom the answers sound like."""
+    unlike_profile: bool = False
+    """The person is enrolled, and the answers do not sound like them."""
 
     @property
     def active(self) -> bool:
@@ -176,8 +209,25 @@ class TrainingStore:
             _LOGGER.warning("Unreadable %s: %s", path, exc)
         # A session that was going on when Murdock stopped is over.
         for session in self.sessions:
-            if session.state in (STATE_STARTING, STATE_LISTENING):
+            if session.kind == KIND_VOICE:
+                if session.state == STATE_SAVING:
+                    session.state = STATE_READY
+                elif session.state in (STATE_STARTING, STATE_LISTENING, STATE_CUTTING):
+                    session.state, session.error = STATE_ERROR, "Murdock was restarted"
+            elif session.state in (STATE_STARTING, STATE_LISTENING):
                 session.state = STATE_DONE
+        self.expire()
+
+    def expire(self) -> None:
+        """Delete the voice trainings nobody came back to."""
+        before = time.time() - VOICE_KEEP_SECONDS
+        old = [s for s in self.sessions if s.kind == KIND_VOICE and s.started < before]
+        for session in old:
+            self.sessions.remove(session)
+            self.remove_audio(session.id)
+        if old:
+            _LOGGER.info("Deleted %d voice trainings nobody chose samples from", len(old))
+            self.save()
 
     def snapshot(self) -> tuple[int, str]:
         """``sessions.json`` as it should be now: made where the sessions
@@ -217,10 +267,11 @@ class TrainingStore:
 
     def start(self, satellite_id: str, *, kind: str, word: Optional[str], count: int,
               seconds: float, message: str, speaker: Optional[str] = None) -> TrainingSession:
-        if kind not in KINDS:
+        if kind not in (*KINDS, KIND_VOICE):
             raise ValueError(f"kind must be one of {', '.join(KINDS)}")
-        if kind != KIND_BACKGROUND and not word:
+        if kind not in (KIND_BACKGROUND, KIND_VOICE) and not word:
             raise ValueError("name the wake word to train")
+        self.expire()
         if self.active_for(satellite_id) is not None:
             raise RuntimeError(f"a training is already running on {satellite_id}")
         now = time.time()
@@ -313,21 +364,27 @@ class TrainingStore:
         path = self.root / session_id / name
         return path if path.is_file() else None
 
-    def listing(self, limit: int = 30) -> list[dict]:
-        return [s.to_dict() for s in reversed(self.sessions[-limit:])]
+    def listing(self, limit: int = 30, *, voice: bool = False) -> list[dict]:
+        """The newest sessions first: the wake word trainings, or the
+        people's (``voice``)."""
+        chosen = [s for s in self.sessions if (s.kind == KIND_VOICE) == voice]
+        return [s.to_dict() for s in reversed(chosen[-limit:])]
 
 
 __all__ = [
     "KINDS",
     "KIND_BACKGROUND",
     "KIND_SIMILAR",
+    "KIND_VOICE",
     "KIND_WAKE",
     "ROLE_DETECTED",
     "ROLE_OPEN",
     "TRAINING_END",
     "TrainingSession",
     "TrainingStore",
+    "VOICE_END",
     "default_seconds",
+    "end_for",
     "label_for",
     "prompt_for",
 ]

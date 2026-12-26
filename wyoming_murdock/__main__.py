@@ -143,6 +143,11 @@ async def main() -> None:
             await context.ha.call_service("assist_satellite", "start_conversation", {
                 "entity_id": satellite_id, "start_message": message,
                 "preannounce": True,
+            }, timeout=60.0)
+
+        async def announce(satellite_id: str, message: str) -> None:
+            await context.ha.call_service("assist_satellite", "announce", {
+                "entity_id": satellite_id, "message": message, "preannounce": False,
             })
 
         context.wake_proxy = WakeProxy(
@@ -153,6 +158,7 @@ async def main() -> None:
             detector_factory=detector_factory,
             trimming=context.get_trimming_mode,
             start_conversation=start_conversation,
+            announce=announce,
         )
         # Not in the set awaited below: a proxy that cannot bind (port
         # taken) is logged and leaves the rest of Murdock running.

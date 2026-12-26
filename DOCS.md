@@ -61,10 +61,15 @@ to the addon's `/data` volume. Addon updates don't wipe your speakers.
 
 ## Enrolling speakers
 
-Open the Web UI → **People** → **Teach a voice**, enter a name, tap
-**Start recording**, say a sentence or two and tap **Save voice sample**.
-Repeat 3–5 times with different moods/sentences to train a robust voice
-profile.
+Open the Web UI → **People** → **Teach a voice**, enter a name and choose a
+satellite. It asks a few questions and records the answers, about a minute in
+all. Then listen to the samples and save those that are really this person.
+This needs the option `wake_proxy`. Do it once at each satellite the person
+uses: every microphone sounds different.
+
+Without it, or under **Record in the browser**: tap **Start recording**, say
+a sentence or two and tap **Save voice sample**. Repeat 3–5 times with
+different moods/sentences to train a robust voice profile.
 
 You can also upload pre-recorded audio (WAV, MP3, M4A, OGG, FLAC, WebM)
 if you already have samples lying around.

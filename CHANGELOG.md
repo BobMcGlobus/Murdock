@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Teach a voice at a satellite
+
+A voice profile is best made at the satellite it is for, but that took a
+command at a time. People → Teach a voice now has a satellite do it in about
+a minute: it asks a few open questions, listens to the answers without the
+assistant replying, and stops once there are about 40 seconds of speech.
+Murdock cuts the answers into samples of a few seconds and marks those that
+sound like somebody else, like a person already known, or like two people
+talking. You listen, choose and save; nothing enters a profile before that,
+and all recordings are deleted afterwards (after a week if nobody chooses).
+Three samples make a profile of its own for that satellite. On request the
+wake word follows at the end, five times, to train it on.
+
+It needs the Voice Support app's port (`wake_proxy`) and the connection to
+Home Assistant, because it works like the wake word trainings
+(`/api/voice-training`). Recording in the browser and uploading files are
+still there.
+
 ### Wake words from Kiosk Satellite tablets
 
 Kiosk Satellite does not give Home Assistant the sound of its wake words, so

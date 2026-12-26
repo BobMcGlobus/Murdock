@@ -854,6 +854,54 @@ details.advanced > :last-child {
 .feedback.warn { color: var(--warn); }
 .feedback.err { color: var(--bad); }
 
+/* ── A voice learnt at a satellite ──────────────────────────────────── */
+
+.voice-clip {
+    display: grid;
+    grid-template-columns: var(--tap) minmax(0, 1fr);
+    align-items: center;
+    gap: 6px;
+    padding: 4px var(--pad) 4px 4px;
+}
+
+#voice-wake {
+    display: grid;
+    gap: 14px;
+}
+
+.voice-clip button {
+    width: var(--tap);
+    height: var(--tap);
+}
+
+progress {
+    width: 100%;
+    height: 8px;
+    border: 0;
+    border-radius: 4px;
+    background: var(--raised);
+    overflow: hidden;
+    accent-color: var(--accent);
+}
+
+progress::-webkit-progress-bar { background: var(--raised); }
+progress::-webkit-progress-value { background: var(--accent); transition: width 0.4s; }
+progress::-moz-progress-bar { background: var(--accent); }
+
+button.link {
+    justify-content: flex-start;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--accent-text);
+    font-weight: 500;
+    text-align: left;
+}
+
+@media (hover: hover) {
+    button.link:not(:disabled):hover { background: transparent; text-decoration: underline; }
+}
+
 /* ── Small parts ────────────────────────────────────────────────────── */
 
 .badge {

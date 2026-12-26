@@ -239,6 +239,14 @@ active satellite's room is playing.
 
 ### Enrolling speakers
 
+**Let a satellite ask (about a minute):** People → **Teach a voice**,
+choose the person and the satellite. It asks a few questions and records
+the answers, while the assistant stays silent. Murdock cuts them into
+samples and marks those that sound like somebody else; you listen and save
+the ones that are right. Needs the wake word proxy (`WAKE_PROXY`) and a
+satellite that can start conversations. Tell people that their voice is
+stored.
+
 **Train over your voice satellite (no microphone needed):** just talk to
 your satellite. Every command shows up in the **History**. Open one with
 an unknown voice and say whose it is, somebody you know already or a new

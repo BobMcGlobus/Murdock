@@ -167,12 +167,48 @@
                 <h1 data-i18n="nav.people">People</h1>
                 <button type="button" id="people-enroll-btn"><svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg><span data-i18n="speakers.teach">Teach a voice</span></button>
             </header>
+            <div class="card" id="voice-card" hidden>
+                <h2 data-i18n="voice.title">Teach a voice at a satellite</h2>
+                <p class="meta" data-i18n="voice.hint">The satellite asks a few questions and listens to the answers, about a minute in all. The assistant says nothing meanwhile. Stand where you usually talk to it, and tell the person first that their voice is stored.</p>
+                <form id="voice-form">
+                    <label>
+                        <span data-i18n="speakers.add_to_existing">Who is speaking?</span>
+                        <select name="existing"></select>
+                    </label>
+                    <label id="voice-name">
+                        <span data-i18n="speakers.name">Name</span>
+                        <input type="text" name="speaker" maxlength="60" autocomplete="off" data-i18n-ph="speakers.ph_name" placeholder="e.g. Jonas">
+                    </label>
+                    <label>
+                        <span data-i18n="wake.training_satellite">Satellite</span>
+                        <select name="satellite_id" required></select>
+                    </label>
+                    <div id="voice-wake">
+                        <label class="checkbox">
+                            <input type="checkbox" name="wake">
+                            <span data-i18n="voice.wake">Also say the wake word five times at the end</span>
+                            <small class="meta" data-i18n="voice.wake_hint">Those recordings are kept to train the wake word on.</small>
+                        </label>
+                        <label hidden>
+                            <span data-i18n="wake.training_word">Wake word</span>
+                            <select name="word"></select>
+                        </label>
+                    </div>
+                    <div class="row">
+                        <button type="submit" data-i18n="voice.start">Start the questions</button>
+                        <button type="button" class="secondary" id="voice-close" data-i18n="speakers.cancel">Cancel</button>
+                    </div>
+                </form>
+                <div id="voice-feedback" class="feedback"></div>
+                <button type="button" class="link" id="voice-other" data-i18n="voice.other">Record in the browser or upload a file instead</button>
+            </div>
+            <div id="voice-sessions"></div>
             <div class="card">
                 <div id="speaker-list" class="entries"></div>
             </div>
             <div data-fold="closed">
                     <div class="card" id="enroll-card">
-                        <h2 data-i18n="speakers.enroll_title">Teach a voice</h2>
+                        <h2 data-i18n="speakers.enroll_title">Record or upload a voice sample</h2>
                         <form id="enroll-form">
                             <label>
                                 <span data-i18n="speakers.add_to_existing">Who is speaking?</span>

@@ -43,6 +43,7 @@ VALID_SAMPLE_SOURCES: tuple[str, ...] = (
     "recording",
     "upload",
     "unknown",
+    "satellite",  # answers to questions a satellite asked (voice_training)
     "cli",
     "auto",  # auto-enrolled via aging/re-training
 )
@@ -482,6 +483,87 @@ class SpeakerStore:
             warnings=warnings,
             quality=quality,
         )
+
+    def enroll_many(
+        self,
+        speaker_name: str,
+        samples: List[bytes],
+        *,
+        satellite_id: Optional[str] = None,
+        source: Optional[str] = None,
+    ) -> tuple[Speaker, int]:
+        """Add several samples (16 kHz mono PCM) of normal speech at once;
+        the speaker, created if new, and how many samples they now have.
+
+        :meth:`enroll` embeds everything a person has again for each sample
+        and holds the store meanwhile, so ten in a row would keep commands
+        waiting. Here that happens once, and either all samples are added
+        or none.
+        """
+        speaker_name = (speaker_name or "").strip()
+        if not speaker_name:
+            raise ValueError("Speaker name cannot be empty")
+        if source is not None and source not in VALID_SAMPLE_SOURCES:
+            raise ValueError(
+                f"Invalid source '{source}'. Allowed: {', '.join(VALID_SAMPLE_SOURCES)}"
+            )
+        if not samples:
+            raise ValueError("no samples")
+        rows = []
+        known = self.get_speaker_by_name(speaker_name)
+        with self._lock:
+            centroid = self._get_centroid(known.id) if known else None
+        for pcm in samples:
+            duration = len(pcm) / (16000 * 2)
+            if duration < 1.0:
+                raise ValueError(
+                    f"Sample is only {duration:.1f}s long; need at least 1 second of audio."
+                )
+            quality: Optional[float] = None
+            try:
+                quality = score_sample(
+                    pcm, embedder=self.embedder, vad=self.vad, centroid=centroid,
+                    weights=self._quality_weights,
+                ).composite
+            except Exception as exc:
+                _LOGGER.warning("Quality scoring failed: %s", exc)
+            rows.append((encode_wav(pcm), duration, quality))
+
+        now = time.time()
+        with self._lock:
+            try:
+                row = self.conn.execute(
+                    "SELECT id FROM speakers WHERE name = ?", (speaker_name,)
+                ).fetchone()
+                speaker_id = int(row["id"]) if row is not None else int(self.conn.execute(
+                    "INSERT INTO speakers(name, enrollment_count, created_at, updated_at) "
+                    "VALUES(?, 0, ?, ?)", (speaker_name, now, now),
+                ).lastrowid)
+                for wav, duration, quality in rows:
+                    self.conn.execute(
+                        "INSERT INTO speaker_samples("
+                        "speaker_id, audio, duration_sec, source, created_at, "
+                        "quality_score, satellite_id, style) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                        (speaker_id, wav, duration, source, now, quality, satellite_id,
+                         STYLE_NORMAL),
+                    )
+                centroid, total, sat_centroids = self._compute_centroid(speaker_id)
+                self._write_centroid(speaker_id, centroid)
+                self._write_satellite_centroids(speaker_id, sat_centroids)
+                self._write_style_centroids(speaker_id)
+                self.conn.execute(
+                    "UPDATE speakers SET enrollment_count = ?, updated_at = ? WHERE id = ?",
+                    (total, now, speaker_id),
+                )
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+        _LOGGER.info("Enrolled %d samples for speaker %d (total=%d)",
+                     len(rows), speaker_id, total)
+        speaker = self.get_speaker(speaker_id)
+        assert speaker is not None
+        return speaker, total
 
     # ------------------------------------------------------------------
     # Aging / auto-enrollment

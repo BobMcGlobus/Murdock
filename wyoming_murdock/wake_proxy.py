@@ -123,6 +123,7 @@ from .wake_cascade import (
     normalize_wake_word,
     stage_id,
 )
+from .voice_training import VoiceTraining
 from .wake_training import (
     KINDS as TRAINING_KINDS,
     MAX_COUNT as TRAINING_MAX_COUNT,
@@ -131,9 +132,9 @@ from .wake_training import (
     STATE_ERROR as TRAINING_ERROR,
     STATE_LISTENING as TRAINING_LISTENING,
     STATE_STARTING as TRAINING_STARTING,
-    TRAINING_END,
     TrainingStore,
     default_seconds,
+    end_for,
     label_for,
     prompt_for,
 )
@@ -369,6 +370,8 @@ class RunRecord:
     training_role: Optional[str] = None
     #: Where the endpointer heard speech, ``[start, end]`` in ms of the run.
     segments: list[list[int]] = field(default_factory=list)
+    #: The same while the run goes on, in seconds of the command.
+    speech: list[list[float]] = field(default_factory=list)
     #: The satellite handed this wake word over itself, beside its run; the
     #: checks refuse it, though it went ahead. And on that run: the wake word
     #: that belongs to it.
@@ -731,6 +734,14 @@ class SpeakerTools:
     def speakers(self) -> dict[int, str]:  # pragma: no cover
         raise NotImplementedError
 
+    async def embed(self, audio: bytes) -> np.ndarray:  # pragma: no cover
+        """The voice in this audio, all of which is taken for speech."""
+        raise NotImplementedError
+
+    async def speech(self, audio: bytes) -> list[tuple[float, float]]:  # pragma: no cover
+        """Where in it speech is, in seconds."""
+        raise NotImplementedError
+
     def voice_model(self) -> Optional[Embed]:
         """The speaker model as a plain function (PCM in, embedding out), for
         work already off the event loop: trimming follows who speaks with
@@ -772,6 +783,14 @@ class ContextSpeakerTools(SpeakerTools):
         if len(voiced) < int(_MIN_VOICED_SECONDS * _RATE) * 2:
             return audio
         return voiced
+
+    async def speech(self, audio: bytes) -> list[tuple[float, float]]:
+        if self.context.vad is None:
+            raise RuntimeError("no speech detection model")
+        return (await asyncio.to_thread(self.context.vad.analyze_pcm, audio)).segments
+
+    async def embed(self, audio: bytes) -> np.ndarray:
+        return await self._embed(audio)
 
     async def _embed(self, audio: bytes) -> np.ndarray:
         from .handler import _MODEL_LOCK
@@ -903,6 +922,7 @@ class WakeProxy:
         detector_factory: Optional[Callable[[], tuple[Detector, int]]] = None,
         trimming: Optional[Callable[[], str]] = None,
         start_conversation: Optional[Callable[[str, str], Awaitable[None]]] = None,
+        announce: Optional[Callable[[str, str], Awaitable[None]]] = None,
     ) -> None:
         """``upstream_url`` / ``secondary_url``: the Voice Support apps to
         ask as verifiers, English and German — both optional.
@@ -911,8 +931,10 @@ class WakeProxy:
         ``trimming``: the trimming mode ("off", "observe", "on"), asked at
         every run. ``start_conversation(satellite_id, message)``: has Home
         Assistant say the message on a satellite and listen, for trainings;
-        without it there are none."""
+        without it there are none. ``announce(satellite_id, message)``: has
+        it said without listening afterwards."""
         self._start_conversation = start_conversation
+        self._announce = announce
         self.trimming_mode: Callable[[], str] = trimming or (lambda: TRIM_OFF)
         #: The verifiers configured, by source. Configured is not reachable.
         self.urls: dict[str, str] = {}
@@ -949,6 +971,8 @@ class WakeProxy:
         self.labelling: Optional[tuple[str, float]] = None
         #: Runs in progress, by id(), so a label can reach one before it ends.
         self._live: dict[int, RunRecord] = {}
+        #: People's voices, learnt at a satellite.
+        self.voices = VoiceTraining(self)
         #: Runs started in the last ``_TURN_SECONDS``, oldest first, for
         #: the speech-to-text handler to claim.
         self._recent: list[RunRecord] = []
@@ -1425,6 +1449,7 @@ class WakeProxy:
         # profile: only where there is a wake word, a speaker model, and
         # someone it sounds like. Never in a training, which keeps it all.
         training = record.training is not None
+        session = self.training.get(record.training) if training else None
         mode = self.trimming_mode()
         track = None
         if mode != TRIM_OFF and record.has_wake_word and not training:
@@ -1436,12 +1461,12 @@ class WakeProxy:
             endpointer = await asyncio.to_thread(
                 endpointer_for, self.detector_factory, float(record.silence_seconds),
                 wake, command, track=track, end_on_other_voice=mode == TRIM_ON,
-                settings=TRAINING_END if training else None)
+                settings=end_for(session.kind if session else None) if training else None)
         except Exception as exc:
             _LOGGER.warning("[wake] no endpointing for this run: %s", exc)
             record.endpoint = f"error: {exc}"
             return
-        record.voice = endpointer.voice
+        record.voice, record.speech = endpointer.voice, endpointer.segments
         try:
             await self._follow(run, websocket, endpointer, split_ms)
         finally:

@@ -77,6 +77,8 @@ from murdock.core.recognition_log import (
     OUTCOME_UNKNOWN_FORWARDED,
 )
 
+from .wake_training import KIND_VOICE
+
 _LOGGER = logging.getLogger("murdock.wyoming.handler")
 
 # Embedder is not thread-safe when the underlying ORT session is shared,
@@ -1927,6 +1929,12 @@ class MurdockHandler(AsyncEventHandler):
         turn = self._wake_turn
         return turn.training if turn is not None else None
 
+    def _voice_training(self, session_id: str) -> bool:
+        """Whether that training learns a person's voice."""
+        store = getattr(getattr(self.context, "wake_proxy", None), "training", None)
+        session = store.get(session_id) if store is not None else None
+        return session is not None and session.kind == KIND_VOICE
+
     def _resolve_satellite_id(self) -> None:
         """Fill in the satellite id when HA didn't send one.
 
@@ -2154,6 +2162,10 @@ class MurdockHandler(AsyncEventHandler):
             await self._send_transcript_to_satellite("", label="training")
             self._responded = True
             await self._close_upstream(send_stop=False)
+            if self._voice_training(training):
+                # Somebody answering questions about themselves: only the
+                # training keeps that, until its samples are chosen.
+                self._session_audio = b""
             self._record_event(outcome=OUTCOME_TRAINING, duration_sec=duration, transcript="")
             self._log_total_latency("training")
             return

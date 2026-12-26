@@ -201,7 +201,7 @@ const PAGES = {
     home: loadHome,
     history: loadHistory,
     review: loadReview,
-    people: () => { loadSpeakers(); loadCoach(); },
+    people: () => { loadSpeakers(); loadCoach(); loadVoices(); },
     more: loadMore,
 };
 const wideScreen = window.matchMedia("(min-width: 900px)");
@@ -220,6 +220,7 @@ function showPage() {
     $$(".page").forEach((el) => el.classList.toggle("active", el.id === "page-" + page));
     $$(".nav-item").forEach((el) => markCurrent(el, el.dataset.page === page));
     reviewPlayer.pause();
+    voicePlayer.pause();
     PAGES[page](...rest);
     window.scrollTo(0, followedLink ? 0 : scrolledTo[hash] || 0);
     followedLink = false;
@@ -1312,6 +1313,9 @@ async function loadSpeakers() {
                 }
             })
         );
+        list.querySelectorAll("button[data-teach]").forEach((btn) =>
+            btn.addEventListener("click", () => openVoiceForm(btn.dataset.teach))
+        );
         list.querySelectorAll("button[data-edit]").forEach((btn) =>
             btn.addEventListener("click", () =>
                 toggleEdit(btn, speakers.find((x) => x.id == btn.dataset.edit))
@@ -1348,6 +1352,7 @@ function renderSpeaker(s) {
         <div class="detail-panel" hidden>
             ${role || whisper || haUser ? `<div class="row">${role}${whisper}${haUser}</div>` : ""}
             <div class="row detail-tools">
+                <button type="button" class="secondary small" data-teach="${s.id}">${escapeHtml(t("speakers.teach"))}</button>
                 <button type="button" class="secondary small" data-view="${s.id}">${escapeHtml(t("speakers.view_samples"))}</button>
                 <button type="button" class="secondary small" data-edit="${s.id}">${escapeHtml(t("speakers.edit"))}</button>
                 <button type="button" class="secondary small" data-rescore="${s.id}">${escapeHtml(t("quality.rescore_one"))}</button>
@@ -3935,6 +3940,228 @@ async function createSenderKey(satelliteId) {
     await loadWakeSenders();
 }
 
+// --- Learning a voice at a satellite -------------------------------------------
+//
+// A satellite asks somebody questions (/api/voice-training). What they said is
+// then cut into samples, which wait here for somebody to listen and choose.
+
+let voices = null;                  // null: this Murdock cannot do it
+let voicesTimer = null;
+let voicesShown = "";
+const voiceChosen = new Map();      // by training: the clips chosen, once touched
+const voicePlayer = new Audio();
+const VOICE_PROFILE_SAMPLES = 3;    // as many make a profile for that satellite
+
+async function loadVoices() {
+    voices = await api("/api/voice-training").catch(() => null);
+    showVoices();
+    const busy = ((voices && voices.sessions) || []).some((s) => s.active || s.state === "cutting" || s.state === "saving");
+    clearTimeout(voicesTimer);
+    if (busy && route.page === "people") voicesTimer = setTimeout(loadVoices, 1000);
+}
+
+function openVoiceForm(speakerId = "") {
+    if (!voices || !voices.available) {
+        openEnrollCard();
+        return;
+    }
+    const form = $("#voice-form"), card = $("#voice-card");
+    const options = (list, chosen) => list.map(([value, text]) =>
+        `<option value="${escapeHtml(value)}"${value === chosen ? " selected" : ""}>${escapeHtml(text)}</option>`).join("");
+    form.existing.innerHTML = options([["", t("speakers.new_speaker")],
+        ...CACHED_SPEAKERS.map((s) => [String(s.id), s.name])], String(speakerId));
+    form.satellite_id.innerHTML = options(voices.satellites.length
+        ? voices.satellites.map((s) => [s, roomName(s)])
+        : [["", t("wake.training_no_satellites")]], form.satellite_id.value);
+    form.word.innerHTML = options(voices.words.map((w) => [w, w]), form.word.value);
+    $("#voice-wake").hidden = !voices.words.length;
+    wakeFeedback($("#voice-feedback"), "", "");
+    fitVoiceForm();
+    card.hidden = false;
+    card.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function fitVoiceForm() {
+    const form = $("#voice-form");
+    $("#voice-name").hidden = !!form.existing.value;
+    form.speaker.required = !form.existing.value;
+    form.word.closest("label").hidden = !form.wake.checked;
+}
+
+function voiceClipWhy(clip) {
+    if (clip.why === "known_voice") return t("voice.why_known", { name: clip.sounds_like });
+    if (clip.why === "two_voices") return t("voice.why_mixed");
+    return clip.why ? t("voice.why_other") : "";
+}
+
+function voiceChoice(session) {
+    return voiceChosen.get(session.id)
+        || new Set(session.clips.filter((c) => c.ok).map((c) => c.name));
+}
+
+function voiceAsking(s) {
+    const enough = voices.enough_seconds;
+    const text = s.state === "cutting" || s.state === "saving" ? t("voice.cutting")
+        : s.stopping ? t("voice.stopping")
+        : s.question ? t(s.listening ? "voice.listening" : "voice.asking", { n: s.question, sec: formatNumber(s.speech_seconds), enough: formatNumber(enough) })
+        : t("voice.starting");
+    return `<progress max="${enough}" value="${Math.min(enough, s.speech_seconds)}" aria-label="${escapeHtml(t("voice.progress"))}"></progress>
+        <p class="meta" role="status">${escapeHtml(text)}</p>
+        ${s.active && !s.stopping ? `<button type="button" class="secondary" data-voice-stop>${escapeHtml(t("voice.stop"))}</button>` : ""}`;
+}
+
+function voiceSamples(s) {
+    const chosen = voiceChoice(s);
+    const notes = [
+        s.sounds_like && t("voice.sounds_like", { name: s.sounds_like }),
+        s.unlike_profile && t("voice.unlike", { name: s.speaker }),
+    ].filter(Boolean);
+    return `<p class="meta">${escapeHtml(t("voice.choose"))}</p>
+        ${notes.map((n) => `<p class="feedback warn">${escapeHtml(n)}</p>`).join("")}
+        <div class="entries">${s.clips.map((c, i) => `<div class="voice-clip">
+            <button type="button" class="icon-btn" data-voice-play="${escapeHtml(c.name)}" aria-label="${escapeHtml(t("voice.play", { n: i + 1 }))}">${icon("play")}</button>
+            <label class="checkbox">
+                <input type="checkbox" data-voice-clip="${escapeHtml(c.name)}"${chosen.has(c.name) ? " checked" : ""}>
+                <span>${escapeHtml(t("voice.clip", { n: i + 1, sec: formatNumber(c.seconds) }))}</span>
+                ${c.why ? `<small class="feedback warn">${escapeHtml(voiceClipWhy(c))}</small>` : ""}
+            </label>
+        </div>`).join("")}</div>
+        <p class="meta" data-voice-few></p>
+        <div class="row">
+            <button type="button" data-voice-save></button>
+            <button type="button" class="danger" data-voice-drop>${escapeHtml(t("voice.discard"))}</button>
+        </div>`;
+}
+
+function showVoiceChoice(card, session) {
+    const n = voiceChoice(session).size;
+    const save = card.querySelector("[data-voice-save]");
+    save.textContent = n === 1 ? t("voice.save_one") : t("voice.save", { n });
+    save.disabled = !n;
+    card.querySelector("[data-voice-few]").textContent =
+        n && n < VOICE_PROFILE_SAMPLES ? t("voice.few", { n: VOICE_PROFILE_SAMPLES }) : "";
+}
+
+function showVoices() {
+    const list = $("#voice-sessions");
+    const sessions = (voices && voices.sessions) || [];
+    // Drawn again only when something changed: samples may be playing.
+    const shown = JSON.stringify([I18N.locale(), sessions.map((s) => [s.id, s.state, s.question,
+        s.speech_seconds, s.listening, s.stopping, s.error, s.clips.length, roomName(s.satellite_id)])]);
+    if (shown === voicesShown) return;
+    voicesShown = shown;
+    voicePlayer.pause();
+    list.innerHTML = sessions.map((s) => {
+        const body = s.state === "ready" ? voiceSamples(s)
+            : s.active || s.state === "cutting" || s.state === "saving" ? voiceAsking(s)
+            : `<p class="feedback err">${escapeHtml(s.error ? I18N.serverText(s.error) : t("wake.training_state_error"))}</p>
+                <div class="row"><button type="button" class="secondary" data-voice-drop>${escapeHtml(t("voice.remove"))}</button></div>`;
+        return `<div class="card" data-voice="${escapeHtml(s.id)}">
+            <h2>${escapeHtml(t("voice.of", { name: s.speaker, room: roomName(s.satellite_id) }))}</h2>${body}</div>`;
+    }).join("");
+    sessions.filter((s) => s.state === "ready").forEach((s) =>
+        showVoiceChoice(list.querySelector(`[data-voice="${CSS.escape(s.id)}"]`), s));
+}
+
+function showVoicePlaying() {
+    $$("[data-voice-play]").forEach((btn) => {
+        const playing = !voicePlayer.paused && voicePlayer.dataset.clip === btn.dataset.voicePlay;
+        btn.innerHTML = icon(playing ? "pause" : "play");
+    });
+}
+["play", "pause", "ended"].forEach((type) => voicePlayer.addEventListener(type, showVoicePlaying));
+
+$("#voice-form").addEventListener("change", fitVoiceForm);
+$("#voice-close").addEventListener("click", () => { $("#voice-card").hidden = true; });
+$("#voice-other").addEventListener("click", () => {
+    $("#voice-card").hidden = true;
+    openEnrollCard();
+});
+
+$("#voice-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const form = ev.target, button = form.querySelector("[type=submit]");
+    const known = CACHED_SPEAKERS.find((s) => String(s.id) === form.existing.value);
+    button.disabled = true;
+    try {
+        await api("/api/voice-training", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                satellite_id: form.satellite_id.value,
+                speaker: known ? known.name : form.speaker.value.trim(),
+                word: form.wake.checked && voices.words.length ? form.word.value : null,
+                language: I18N.locale() === "de" ? "de" : "en",
+            }),
+        });
+        form.reset();
+        $("#voice-card").hidden = true;
+        await loadVoices();
+        $("#voice-sessions").scrollIntoView({ behavior: "smooth", block: "start" });
+    } catch (err) {
+        wakeFeedback($("#voice-feedback"), "err", t("generic.error", { err: err.message }));
+    } finally {
+        button.disabled = false;
+    }
+});
+
+$("#voice-sessions").addEventListener("change", (ev) => {
+    const name = ev.target.dataset.voiceClip;
+    if (!name) return;
+    const card = ev.target.closest("[data-voice]");
+    const session = voices.sessions.find((s) => s.id === card.dataset.voice);
+    const chosen = new Set(voiceChoice(session));
+    if (ev.target.checked) chosen.add(name);
+    else chosen.delete(name);
+    voiceChosen.set(session.id, chosen);
+    showVoiceChoice(card, session);
+});
+
+$("#voice-sessions").addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("button");
+    if (!btn) return;
+    const session = voices.sessions.find((s) => s.id === btn.closest("[data-voice]").dataset.voice);
+    const url = `/api/voice-training/${encodeURIComponent(session.id)}`;
+    if (btn.dataset.voicePlay) {
+        const clip = btn.dataset.voicePlay;
+        if (!voicePlayer.paused && voicePlayer.dataset.clip === clip) {
+            voicePlayer.pause();
+            return;
+        }
+        voicePlayer.dataset.clip = clip;
+        voicePlayer.src = apiUrl(`${url}/audio/${encodeURIComponent(clip)}`);
+        voicePlayer.play().catch(() => {});
+        return;
+    }
+    btn.disabled = true;
+    try {
+        if (btn.matches("[data-voice-stop]")) {
+            await api(`${url}/stop`, { method: "POST" });
+        } else if (btn.matches("[data-voice-save]")) {
+            voicePlayer.pause();
+            btn.textContent = t("speakers.saving");
+            const saved = await api(`${url}/save`, {
+                method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ clips: [...voiceChoice(session)] }),
+            });
+            voiceChosen.delete(session.id);
+            setStatus(t("speakers.enrolled_ok", { name: saved.speaker_name, samples: samplesText(saved.total_samples) }), "ok");
+            loadSpeakers();
+            loadCoach();
+        } else {
+            if (session.state === "ready" && !confirm(t("voice.confirm_discard"))) return;
+            await api(url, { method: "DELETE" });
+            voiceChosen.delete(session.id);
+        }
+        await loadVoices();
+    } catch (err) {
+        setStatus(t("generic.error", { err: err.message }), "err");
+        voicesShown = "";
+        await loadVoices();
+    } finally {
+        btn.disabled = false;
+    }
+});
+
 // --- Wake word training -----------------------------------------------------
 //
 // A satellite says a prompt and listens; its runs meanwhile are recordings
@@ -4355,11 +4582,13 @@ function initFolding() {
     });
 }
 
-$("#people-enroll-btn").addEventListener("click", () => {
+function openEnrollCard() {
     const card = $("#enroll-card");
     setFolded(card, false);
     card.scrollIntoView({ behavior: "smooth", block: "start" });
-});
+}
+
+$("#people-enroll-btn").addEventListener("click", () => openVoiceForm());
 
 // -- Bias-prompt vocabulary editor ---------------------------------
 //
