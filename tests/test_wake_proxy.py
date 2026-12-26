@@ -768,6 +768,7 @@ def test_a_missed_wake_word_labels_the_last_refusal(tmp_path):
     proxy = _proxy(tmp_path, en=_App(("rejected", "confusable"), "accepted"), tools=_Tools())
     with TestClient(proxy.build_app()) as client:
         _drive(client)
+        _settle(client, proxy)
         _drive(client)
         _settle(client, proxy)
     labelled = proxy.label_last("wake", "rejected")
