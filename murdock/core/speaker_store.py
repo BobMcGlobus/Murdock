@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import sqlite3
 import struct
@@ -18,6 +19,10 @@ from .sample_quality import QualityBreakdown, score_sample, speaker_training_qua
 from .vad import SileroVAD, VADResult
 
 _LOGGER = logging.getLogger("murdock.speaker_store")
+
+#: Embeddings of stored samples kept in memory, under 1 KB each. Far more than
+#: a household has samples; only so that replaced ones do not pile up for ever.
+_MAX_CACHED_EMBEDDINGS = 2000
 
 
 def _embedding_to_blob(embedding: np.ndarray) -> bytes:
@@ -143,6 +148,7 @@ class SpeakerStore:
         self.min_enrollment_speech_ratio = min_enrollment_speech_ratio
         self._lock = RLock()
         self._quality_weights: Optional[Dict[str, float]] = None  # None = defaults
+        self._sample_embeddings: Dict[bytes, np.ndarray] = {}  # by the recording's hash
 
     # ------------------------------------------------------------------
     # Speaker CRUD
@@ -593,17 +599,22 @@ class SpeakerStore:
         embedding: np.ndarray,
         audio_16k: bytes,
         duration_sec: float,
-        max_auto_samples: int = 20,
+        max_auto_samples: int = 5,
         satellite_id: Optional[str] = None,
     ) -> bool:
         """Add a fresh embedding as an 'auto' sample to an existing speaker.
 
-        Smart replacement: if at the cap, only replace the worst-scoring
-        auto sample when the new sample scores higher.  Recomputes the
-        centroid so subsequent verifications benefit from the updated
-        profile.  The sample counts as normal speech, so whispered audio
+        ``max_auto_samples`` counts per satellite; those of an unknown one
+        count together. At the cap, the new sample replaces the worst-scoring
+        auto sample of the same satellite, if it scores higher. One comes, one
+        goes: a satellite with more than the cap keeps its number.
+
+        Recomputes the centroid so subsequent verifications benefit from the
+        updated profile.  The sample counts as normal speech, so whispered audio
         must not get here.  Returns True if a sample was actually added.
         """
+        if max_auto_samples < 1:
+            return False
         now = time.time()
         wav_bytes = encode_wav(audio_16k)
 
@@ -627,9 +638,9 @@ class SpeakerStore:
         with self._lock:
             auto_samples = self.conn.execute(
                 "SELECT id, quality_score FROM speaker_samples "
-                "WHERE speaker_id = ? AND source = 'auto' "
+                "WHERE speaker_id = ? AND source = 'auto' AND satellite_id IS ? "
                 "ORDER BY created_at ASC",
-                (speaker_id,),
+                (speaker_id, satellite_id),
             ).fetchall()
 
             if len(auto_samples) >= max_auto_samples:
@@ -649,20 +660,12 @@ class SpeakerStore:
                             speaker_id, new_quality,
                         )
                         return False
-                    self.conn.execute(
-                        "DELETE FROM speaker_samples WHERE id = ?",
-                        (worst_id,),
-                    )
                 else:
-                    # No quality score — fall back to oldest-delete
-                    excess = len(auto_samples) - max_auto_samples + 1
-                    if excess > 0:
-                        ids_to_delete = [r["id"] for r in auto_samples[:excess]]
-                        self.conn.execute(
-                            f"DELETE FROM speaker_samples WHERE id IN "
-                            f"({','.join('?' * len(ids_to_delete))})",
-                            ids_to_delete,
-                        )
+                    # No quality score — the oldest goes
+                    worst_id = auto_samples[0]["id"]
+                self.conn.execute(
+                    "DELETE FROM speaker_samples WHERE id = ?", (worst_id,),
+                )
 
             self.conn.execute(
                 "INSERT INTO speaker_samples("
@@ -684,7 +687,7 @@ class SpeakerStore:
 
         _LOGGER.info(
             "Auto-enrolled fresh embedding for speaker_id=%d "
-            "(%.2fs, quality=%.3f, total=%d, auto_cap=%d)",
+            "(%.2fs, quality=%.3f, total=%d, cap per satellite=%d)",
             speaker_id, duration_sec, new_quality or 0.0,
             sample_count, max_auto_samples,
         )
@@ -1100,6 +1103,23 @@ class SpeakerStore:
 
         return distances, labels, per_speaker
 
+    def _sample_embedding(self, wav: bytes) -> np.ndarray:
+        """The embedding of a stored sample, computed once per recording.
+
+        Every learned command rebuilds the centroids from all samples, and
+        verification waits for the lock meanwhile.
+        """
+        from .audio import decode_wav, to_mono_16k_pcm
+        key = hashlib.blake2b(wav, digest_size=16).digest()
+        emb = self._sample_embeddings.get(key)
+        if emb is None:
+            pcm, rate, width, channels = decode_wav(wav)
+            emb = self.embedder.embed_pcm(to_mono_16k_pcm(pcm, rate, width, channels))
+            if len(self._sample_embeddings) >= _MAX_CACHED_EMBEDDINGS:
+                self._sample_embeddings.clear()
+            self._sample_embeddings[key] = emb
+        return emb
+
     def _compute_centroid(
         self, speaker_id: int
     ) -> tuple[np.ndarray, int, Dict[str, np.ndarray]]:
@@ -1120,11 +1140,8 @@ class SpeakerStore:
         whisper_embeddings: List[np.ndarray] = []
         per_sat: Dict[str, List[np.ndarray]] = {}
         for row in rows:
-            from .audio import decode_wav, to_mono_16k_pcm
-            pcm, rate, width, channels = decode_wav(bytes(row["audio"]))
-            pcm = to_mono_16k_pcm(pcm, rate, width, channels)
             try:
-                emb = self.embedder.embed_pcm(pcm)
+                emb = self._sample_embedding(bytes(row["audio"]))
             except ValueError as exc:
                 _LOGGER.warning("Skipping sample during centroid rebuild: %s", exc)
                 continue

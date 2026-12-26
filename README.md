@@ -71,8 +71,9 @@ cluster, and tag the sample later.
   the margin. Rejected audio still lands in the unknown postbox for
   one-click training. Default off.
 - **Auto-enroll with smart replacement** — high-confidence matches add
-  fresh embeddings to the profile, replacing the lowest-quality sample
-  when the cap is reached so the profile ages with the user's voice.
+  fresh embeddings to the profile, up to five per person and satellite.
+  After that a new one replaces the lowest-quality sample of the same
+  satellite, if it is better, so the profile ages with the user's voice.
 
 ### Quality & tuning
 - **Confidence calibration (Platt scaling)** — maps the raw cosine

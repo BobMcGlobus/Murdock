@@ -2775,7 +2775,7 @@ class MurdockHandler(AsyncEventHandler):
                 embedding = await loop.run_in_executor(
                     None, self.context.embedder.embed_pcm, verify_audio,
                 )
-            await asyncio.to_thread(
+            learned = await asyncio.to_thread(
                 self.context.speakers.auto_enroll_embedding,
                 speaker_id,
                 embedding,
@@ -2784,10 +2784,16 @@ class MurdockHandler(AsyncEventHandler):
                 self.context.settings.auto_enroll_max_samples,
                 self._satellite_id,
             )
-            _LOGGER.info(
-                "[%s] Auto-enrolled for %s (d=%.4f, min=%.3f)",
-                sid, speaker_name, distance, min_d,
-            )
+            if learned:
+                _LOGGER.info(
+                    "[%s] Auto-enrolled for %s (d=%.4f, min=%.3f)",
+                    sid, speaker_name, distance, min_d,
+                )
+            else:
+                _LOGGER.info(
+                    "[%s] Not learned from: %s has better samples of this satellite",
+                    sid, speaker_name,
+                )
         except Exception:
             _LOGGER.debug(
                 "[%s] Auto-enroll failed for %s", sid, speaker_name,

@@ -20,6 +20,23 @@ the strangers. The history says when a match rests on the lead. Such commands
 are not learned from, make no early match and do not raise the suggested
 threshold.
 
+### Learning from commands at every satellite
+
+The samples learned from recognised commands had 20 places per person, shared
+by all satellites. Once the satellites used most had filled them, the others
+learned nothing any more, while the log still said "Auto-enrolled". Now every
+satellite has five places of its own, and a new sample only competes with those
+of the same satellite. Samples learned before stay. The log says when a command
+was not learned from.
+
+On stored recordings, as pretended commands of 2 seconds in simulated rooms,
+this helps where a person has no voiceprint of the room yet: 11 % instead of
+7 % were recognised, 29 % instead of 19 % with the clear lead. After a voice
+training at the satellite it brought nothing more. Three to five places did as
+much as 20. The recordings of a profile are now embedded once per start
+instead of for every command learned from: with 63 of them 13 ms instead of 3 s
+on a PC, during which the next command had to wait.
+
 ### Teach a voice at a satellite
 
 A voice profile is best made at the satellite it is for, but that took a

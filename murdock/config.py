@@ -91,7 +91,10 @@ class Settings(BaseSettings):
     # Too close (< min) means we gain no new information; too far (> max)
     # risks contaminating the profile with borderline embeddings.
     auto_enroll_min_distance: float = Field(default=0.15)
-    auto_enroll_max_samples: int = Field(default=20)
+    # Per person and satellite. Shared by all of them, the places went to the
+    # satellites used most and none was left for the others. More than a few
+    # bring nothing: measured, 3 to 5 did as much as 20.
+    auto_enroll_max_samples: int = Field(default=5)
     # When True AND the speaker store is empty, skip verification entirely and
     # forward every utterance to the upstream STT. Default OFF: the proxy
     # stays strict so deleting all speakers doesn't silently open the gate.
