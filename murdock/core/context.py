@@ -629,6 +629,15 @@ class AppContext:
             self.db, "enable_satellite_profiles", "true" if enabled else "false"
         )
 
+    def get_enable_lead_match(self) -> bool:
+        override = get_setting(self.db, "enable_lead_match")
+        if override is not None:
+            return override.lower() in ("1", "true", "yes", "on")
+        return self.settings.enable_lead_match
+
+    def set_enable_lead_match(self, enabled: bool) -> None:
+        set_setting(self.db, "enable_lead_match", "true" if enabled else "false")
+
     # ------------------------------------------------------------------
     # Early reject (opt-in TV/radio killer)
     # ------------------------------------------------------------------

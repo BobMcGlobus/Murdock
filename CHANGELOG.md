@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Short commands recognised by a clear lead
+
+A short command sits further from its speaker's voiceprint than a long
+sentence, so it often misses the threshold by a little, although nobody else
+is anywhere near. The new switch "Recognise short commands by a clear lead"
+(More → Voice recognition, `enable_lead_match`, off by default) accepts up to
+0.10 more when the voice is at least 0.15 closer to this person than to
+anybody else. That takes three people with a voice profile. Where a person has
+a voiceprint of the satellite, the general voiceprints have to show a lead of
+0.10 as well: the room's sound alone makes strangers resemble its owner.
+
+On stored recordings cut to 2 seconds, in simulated rooms, this recognised
+41 % instead of 22 % of the commands and accepted 1.3 % instead of 1.1 % of
+the strangers. The history says when a match rests on the lead. Such commands
+are not learned from, make no early match and do not raise the suggested
+threshold.
+
 ### Teach a voice at a satellite
 
 A voice profile is best made at the satellite it is for, but that took a
@@ -13,7 +30,8 @@ sound like somebody else, like a person already known, or like two people
 talking. You listen, choose and save; nothing enters a profile before that,
 and all recordings are deleted afterwards (after a week if nobody chooses).
 Three samples make a profile of its own for that satellite. On request the
-wake word follows at the end, five times, to train it on.
+wake word follows at the end, five times, to train it on. Home Assistant ends
+an answer after 15 seconds, so the satellite says that first.
 
 It needs the Voice Support app's port (`wake_proxy`) and the connection to
 Home Assistant, because it works like the wake word trainings

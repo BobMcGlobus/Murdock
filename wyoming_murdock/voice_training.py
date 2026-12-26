@@ -57,7 +57,8 @@ _SILENT_QUESTIONS = 2
 """This many unanswered in a row: nobody is there any more."""
 
 #: How long after the question the satellite may take to listen, how long an
-#: answer can take in all (``VOICE_END`` ends it at 20 s), and how long
+#: answer can take in all (Home Assistant ends it at 15 s, which the first
+#: question announces, ``VOICE_END`` at 20 s), and how long
 #: nothing may follow it before the next question: a wake word heard in the
 #: middle of an answer ends that run and starts another.
 _START_SECONDS = 10.0
@@ -73,6 +74,7 @@ QUESTIONS = {
     "de": (
         "Hallo {name}. Ich möchte deine Stimme kennenlernen und stelle dir ein paar Fragen. "
         "Antworte einfach in ein paar Sätzen, so wie du immer redest. "
+        "Nach 15 Sekunden kommt jeweils die nächste Frage. "
         "Was hast du heute schon gemacht?",
         "Danke. Was isst du am liebsten, und wie macht man das?",
         "Erzähl mir von deinem letzten Urlaub oder Ausflug.",
@@ -85,6 +87,7 @@ QUESTIONS = {
     "en": (
         "Hello {name}. I would like to get to know your voice, so I'll ask you a few "
         "questions. Just answer in a few sentences, the way you always talk. "
+        "After 15 seconds the next question follows. "
         "What have you done today?",
         "Thank you. What do you like to eat most, and how is it made?",
         "Tell me about your last holiday or trip.",

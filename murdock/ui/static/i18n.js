@@ -246,7 +246,7 @@ const I18N = (() => {
 
             // -- A voice learnt at a satellite --
             "voice.title": "Teach a voice at a satellite",
-            "voice.hint": "The satellite asks a few questions and listens to the answers, about a minute in all. The assistant says nothing meanwhile. Stand where you usually talk to it, and tell the person first that their voice is stored.",
+            "voice.hint": "The satellite asks a few questions and listens to the answers, about a minute in all. The assistant says nothing meanwhile. An answer ends after 15 seconds at the latest, even in the middle of a sentence; that does no harm. Stand where you usually talk to it, and tell the person first that their voice is stored.",
             "voice.wake": "Also say the wake word five times at the end",
             "voice.wake_hint": "Those recordings are kept to train the wake word on.",
             "voice.start": "Start the questions",
@@ -422,6 +422,7 @@ const I18N = (() => {
             "rec.quote": "“{text}”",
             "rec.why_match": "The voice matches {name}'s profile.",
             "rec.why_match_close": "The voice only just matches {name}'s profile. More voice samples would make this safer.",
+            "rec.why_match_lead": "On its own the voice was not quite similar enough, but it is clearly closer to {name} than to anybody else.",
             "rec.why_unknown-forwarded": "No voice Murdock knows was similar enough. The command went ahead anyway.",
             "rec.why_uncertain-forwarded": "Two people sounded too much alike. The command went ahead without a name.",
             "rec.why_blocked-no-match": "No voice Murdock knows was similar enough, so the command was blocked.",
@@ -502,6 +503,8 @@ const I18N = (() => {
             "settings.threshold": "Recognition threshold (smaller = stricter)",
             "settings.margin_gate": "Minimum lead over the second most similar voice",
             "settings.margin_gate_hint": "Keeps similar voices from being mixed up: if the second most similar person is closer behind than this, the result is “Not sure” instead of a name. 0 turns it off. With similar voices in the household, try 0.05 to 0.10.",
+            "settings.lead_match": "Recognise short commands by a clear lead",
+            "settings.lead_match_hint": "Short commands often miss the threshold just barely. With this on, up to 0.10 more is allowed if the voice is clearly closer to this person than to anybody else. Needs at least three people with a voice profile. If you block unknown voices, this lets in a little more.",
             "settings.skip_leading": "Silence the chime at the start (seconds)",
             "settings.skip_hint": "Right after the wake word, the microphone also hears the device's own chime. For this long, a chime is silenced before the sound goes to speech-to-text, and the voice check counts only speech. Usually 1.0; 0 turns it off.",
             "settings.unknown_logging": "Keep recordings of unknown voices",
@@ -1231,7 +1234,7 @@ const I18N = (() => {
 
             // -- Am Satelliten angelernte Stimme --
             "voice.title": "Stimme am Satelliten anlernen",
-            "voice.hint": "Der Satellit stellt ein paar Fragen und hört sich die Antworten an, insgesamt etwa eine Minute. Der Assistent sagt dabei nichts. Stell dich dorthin, wo du sonst auch mit ihm sprichst, und sag der Person vorher, dass ihre Stimme gespeichert wird.",
+            "voice.hint": "Der Satellit stellt ein paar Fragen und hört sich die Antworten an, insgesamt etwa eine Minute. Der Assistent sagt dabei nichts. Nach spätestens 15 Sekunden ist eine Antwort zu Ende, auch mitten im Satz; das schadet nicht. Stell dich dorthin, wo du sonst auch mit ihm sprichst, und sag der Person vorher, dass ihre Stimme gespeichert wird.",
             "voice.wake": "Zum Schluss auch fünfmal das Aktivierungswort sagen",
             "voice.wake_hint": "Diese Aufnahmen bleiben für das Training des Aktivierungsworts erhalten.",
             "voice.start": "Fragen starten",
@@ -1407,6 +1410,7 @@ const I18N = (() => {
             "rec.quote": "„{text}“",
             "rec.why_match": "Die Stimme passt zum Profil von {name}.",
             "rec.why_match_close": "Die Stimme passt nur knapp zum Profil von {name}. Weitere Sprachproben machen das sicherer.",
+            "rec.why_match_lead": "Für sich genommen war die Stimme nicht ganz ähnlich genug, sie liegt aber klar näher an {name} als an allen anderen.",
             "rec.why_unknown-forwarded": "Keine bekannte Stimme war ähnlich genug. Der Befehl ging trotzdem weiter.",
             "rec.why_uncertain-forwarded": "Zwei Stimmen lagen zu dicht beieinander. Der Befehl ging ohne Namen weiter.",
             "rec.why_blocked-no-match": "Keine bekannte Stimme war ähnlich genug, deshalb wurde der Befehl blockiert.",
@@ -1487,6 +1491,8 @@ const I18N = (() => {
             "settings.threshold": "Erkennungsschwelle (kleiner = strenger)",
             "settings.margin_gate": "Mindestvorsprung vor der zweitähnlichsten Stimme",
             "settings.margin_gate_hint": "Damit ähnliche Stimmen nicht verwechselt werden: Liegt die zweitähnlichste Person knapper dahinter als dieser Wert, heißt das Ergebnis „Nicht eindeutig“ statt eines Namens. 0 schaltet es ab. Bei ähnlichen Stimmen im Haushalt 0,05 bis 0,10 probieren.",
+            "settings.lead_match": "Kurze Befehle am klaren Vorsprung erkennen",
+            "settings.lead_match_hint": "Kurze Befehle verfehlen die Schwelle oft nur knapp. Hiermit ist bis zu 0,10 mehr erlaubt, wenn die Stimme klar näher an dieser Person liegt als an allen anderen. Dafür brauchen mindestens drei Personen ein Stimmprofil. Wer unbekannte Stimmen blockiert, lässt damit etwas mehr durch.",
             "settings.skip_leading": "Signalton am Anfang ausblenden (Sekunden)",
             "settings.skip_hint": "Direkt nach dem Aktivierungswort hört das Mikrofon auch den Signalton des Geräts. So lange wird ein Signalton stummgeschaltet, bevor der Ton zur Spracherkennung geht, und bei der Stimmerkennung zählt nur Sprache. Üblich ist 1,0; 0 schaltet es ab.",
             "settings.unknown_logging": "Aufnahmen unbekannter Stimmen aufheben",

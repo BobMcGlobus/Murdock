@@ -173,6 +173,11 @@ class Settings(BaseSettings):
     # satellite with fewer mics / no beamforming).
     enable_satellite_profiles: bool = Field(default=True)
 
+    # Accept a voice a little over its threshold when it is clearly closer
+    # than anybody else's (LEAD_REACH in speaker_store). Off by default: with
+    # "block unknown voices" it decides who may give commands.
+    enable_lead_match: bool = Field(default=False)
+
     # Adaptive per-speaker thresholds derived from each speaker's own
     # genuine/impostor distributions at calibration time, bounded to a
     # small band around the global threshold. Recomputed on every

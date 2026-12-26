@@ -99,6 +99,11 @@ cluster, and tag the sample later.
   calibration refit), bounded to ±0.08 around the global threshold so a
   small enrollment can nudge but never fling the gate open. Per-satellite
   overrides keep applying as a delta on top.
+- **Match by a clear lead (opt-in)** — a voice up to 0.10 over the
+  threshold still counts when it is at least 0.15 closer to one person
+  than to anybody else. Made for short commands, which sit further from
+  the voiceprint. Needs three enrolled people; not used for early
+  matches or auto-enroll. Default off.
 - **Media-restriction matrix** — per (satellite × media source), set how
   much that source tightens the threshold while it's playing: the
   living-room TV restricts the living-room satellite strongly, a bedroom
@@ -241,11 +246,11 @@ active satellite's room is playing.
 
 **Let a satellite ask (about a minute):** People → **Teach a voice**,
 choose the person and the satellite. It asks a few questions and records
-the answers, while the assistant stays silent. Murdock cuts them into
-samples and marks those that sound like somebody else; you listen and save
-the ones that are right. Needs the wake word proxy (`WAKE_PROXY`) and a
-satellite that can start conversations. Tell people that their voice is
-stored.
+the answers (15 seconds each at most), while the assistant stays silent.
+Murdock cuts them into samples and marks those that sound like somebody
+else; you listen and save the ones that are right. Needs the wake word proxy
+(`WAKE_PROXY`) and a satellite that can start conversations. Tell people that
+their voice is stored.
 
 **Train over your voice satellite (no microphone needed):** just talk to
 your satellite. Every command shows up in the **History**. Open one with

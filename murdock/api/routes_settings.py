@@ -26,6 +26,8 @@ class SettingsOut(BaseModel):
     # Margin gate (plan §21): min distance between best and second-best
     # speaker before a match counts; 0 = off.
     margin_gate: float = 0.0
+    # Accept a voice a little over the threshold when it leads clearly.
+    enable_lead_match: bool = False
     # Canonicalization: map misheard spans onto real entity names.
     enable_canonicalizer: bool = False
     # Whisper detection (experimental).
@@ -140,6 +142,7 @@ class SettingsPatch(BaseModel):
     extraction_min_region_sec: Optional[float] = Field(default=None, ge=0.0, le=5.0)
     enable_calibration: Optional[bool] = None
     enable_satellite_profiles: Optional[bool] = None
+    enable_lead_match: Optional[bool] = None
     enable_adaptive_thresholds: Optional[bool] = None
     enable_early_reject: Optional[bool] = None
     early_reject_margin: Optional[float] = Field(default=None, ge=0.05, le=1.0)
@@ -229,6 +232,7 @@ def _build_settings_out(ctx: AppContext) -> SettingsOut:
         calibration_n_impostor=ctx.get_calibrator().n_impostor,
         calibration_fitted_at=ctx.get_calibrator().fitted_at,
         enable_satellite_profiles=ctx.get_enable_satellite_profiles(),
+        enable_lead_match=ctx.get_enable_lead_match(),
         enable_adaptive_thresholds=ctx.get_enable_adaptive_thresholds(),
         adaptive_thresholds=ctx.get_adaptive_thresholds(),
         enable_early_reject=ctx.get_enable_early_reject(),
@@ -342,6 +346,8 @@ async def patch_settings(
         ctx.set_enable_calibration(body.enable_calibration)
     if body.enable_satellite_profiles is not None:
         ctx.set_enable_satellite_profiles(body.enable_satellite_profiles)
+    if body.enable_lead_match is not None:
+        ctx.set_enable_lead_match(body.enable_lead_match)
     if body.enable_adaptive_thresholds is not None:
         ctx.set_enable_adaptive_thresholds(body.enable_adaptive_thresholds)
     if body.enable_early_reject is not None:
@@ -530,11 +536,17 @@ async def threshold_recommendation(
 
     cutoff = _time.time() - hours * 3600.0
     rows = ctx.db.execute(
-        "SELECT outcome, distance FROM recognition_events "
+        "SELECT outcome, distance, threshold FROM recognition_events "
         "WHERE distance IS NOT NULL AND created_at > ?",
         (cutoff,),
     ).fetchall()
-    genuine = [float(r["distance"]) for r in rows if r["outcome"] == OUTCOME_MATCH]
+    # Matches over their threshold rest on the lead (``enable_lead_match``).
+    # Counted here, each would raise the suggestion and with it the next one.
+    genuine = [
+        float(r["distance"]) for r in rows
+        if r["outcome"] == OUTCOME_MATCH
+        and (r["threshold"] is None or r["distance"] <= r["threshold"])
+    ]
     impostor = [
         float(r["distance"]) for r in rows
         if r["outcome"] in (OUTCOME_BLOCKED_NO_MATCH, OUTCOME_UNKNOWN_FORWARDED)

@@ -67,6 +67,10 @@ all. Then listen to the samples and save those that are really this person.
 This needs the option `wake_proxy`. Do it once at each satellite the person
 uses: every microphone sounds different.
 
+If short commands are still not recognised, try **More** → **Voice
+recognition** → **Recognise short commands by a clear lead**. It needs three
+people with a voice profile.
+
 Without it, or under **Record in the browser**: tap **Start recording**, say
 a sentence or two and tap **Save voice sample**. Repeat 3–5 times with
 different moods/sentences to train a robust voice profile.

@@ -71,12 +71,29 @@ class VerificationResult:
     # True when the winning distance came from a per-satellite sub-centroid
     # rather than the speaker's global centroid.
     used_satellite_profile: bool = False
+    # True when the distance alone was over ``threshold`` and the match
+    # rests on the lead over everybody else (see ``LEAD_REACH``).
+    by_lead: bool = False
 
 
 # Minimum same-satellite samples before a sub-centroid is built. Below
 # this the per-mic average is noisier than the global centroid it would
 # replace.
 SATELLITE_PROFILE_MIN_SAMPLES = 3
+
+# A short command sits further from its speaker's voiceprint than a long
+# sentence, while the distance to everybody else hardly changes. So a voice up
+# to LEAD_REACH over its threshold still counts when it is at least LEAD_MIN
+# closer than the next person.
+#
+# A voiceprint of this very satellite, which often only one person has, also
+# pulls strangers in that room towards its owner. That is why the general
+# voiceprints alone have to agree (LEAD_MIN_GENERAL), and why it takes
+# LEAD_MIN_SPEAKERS people: being closer than one other person says little.
+LEAD_REACH = 0.10
+LEAD_MIN = 0.15
+LEAD_MIN_GENERAL = 0.10
+LEAD_MIN_SPEAKERS = 3
 
 # Speaking styles a sample can be enrolled under. "normal" is everything
 # that came before styles existed, so untagged rows read as normal.
@@ -705,6 +722,7 @@ class SpeakerStore:
         global_threshold: Optional[float] = None,
         tighten: float = 0.0,
         whisper: bool = False,
+        accept_lead: bool = False,
     ) -> VerificationResult:
         """Score an embedding against the enrolled speakers.
 
@@ -732,6 +750,10 @@ class SpeakerStore:
           that gap. The threshold is *not* relaxed — without a whisper
           profile the result stays "unknown", which is what stops this
           from becoming a way past the gate.
+        * ``accept_lead`` — also accept a voice a little over its threshold
+          when it is clearly closer than anybody else's (``LEAD_REACH``).
+          ``threshold`` in the result stays the strict one, ``by_lead``
+          says that the match needed this.
         """
         base = threshold if threshold is not None else self.threshold
         glob = global_threshold if global_threshold is not None else base
@@ -815,6 +837,16 @@ class SpeakerStore:
         effective_threshold = max(0.0, effective_threshold - tighten)
 
         is_match = best_dist <= effective_threshold
+        by_lead = False
+        if accept_lead and not is_match and len(candidates) >= LEAD_MIN_SPEAKERS:
+            general = {int(r["speaker_id"]): float(r["distance"]) for r in rows}
+            own = general.pop(int(best_row["speaker_id"]))
+            by_lead = (
+                best_dist <= effective_threshold + LEAD_REACH
+                and candidates[1][0] - best_dist >= LEAD_MIN
+                and min(general.values()) - own >= LEAD_MIN_GENERAL
+            )
+            is_match = by_lead
 
         return VerificationResult(
             is_match=is_match,
@@ -824,6 +856,7 @@ class SpeakerStore:
             threshold=effective_threshold,
             all_distances=all_distances,
             used_satellite_profile=bool(best_sub),
+            by_lead=by_lead,
         )
 
     # ------------------------------------------------------------------

@@ -1640,6 +1640,9 @@ async function loadSettings() {
                 (s.extraction_min_region_sec ?? 0.6).toFixed(1);
         }
         // Per-satellite voice profiles (new field — backwards-compatible)
+        if (form.enable_lead_match) {
+            form.enable_lead_match.checked = !!s.enable_lead_match;
+        }
         if (form.enable_satellite_profiles) {
             form.enable_satellite_profiles.checked = !!s.enable_satellite_profiles;
         }
@@ -2503,6 +2506,9 @@ $("#settings-form").addEventListener("submit", async (e) => {
     if (form.enable_extraction) {
         body.enable_extraction = form.enable_extraction.checked;
     }
+    if (form.enable_lead_match) {
+        body.enable_lead_match = form.enable_lead_match.checked;
+    }
     if (form.enable_satellite_profiles) {
         body.enable_satellite_profiles = form.enable_satellite_profiles.checked;
     }
@@ -3243,8 +3249,10 @@ function renderRecognitionRow(e) {
 function recReason(e) {
     const known = e.distance != null && e.threshold != null;
     const reason = e.outcome === "match"
-        // Less than a sixth of the allowed distance left: it could have failed.
-        ? t(known && e.threshold - e.distance < e.threshold / 6 ? "rec.why_match_close" : "rec.why_match",
+        // Over the threshold and still a match: the lead decided. Less than a
+        // sixth of the allowed distance left: it could have failed.
+        ? t(known && e.distance > e.threshold ? "rec.why_match_lead"
+            : known && e.threshold - e.distance < e.threshold / 6 ? "rec.why_match_close" : "rec.why_match",
             { name: e.matched_speaker || "?" })
         : t("rec.why_" + e.outcome);
     const nearest = e.outcome !== "match" && e.matched_speaker

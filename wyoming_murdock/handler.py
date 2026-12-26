@@ -1996,6 +1996,8 @@ class MurdockHandler(AsyncEventHandler):
         try:
             if self._satellite_id and self.context.get_enable_satellite_profiles():
                 kwargs["satellite_id"] = self._satellite_id
+            if self.context.get_enable_lead_match():
+                kwargs["accept_lead"] = True
             if self.context.get_enable_adaptive_thresholds():
                 adaptive = self.context.get_adaptive_thresholds()
                 if adaptive:
@@ -2442,7 +2444,8 @@ class MurdockHandler(AsyncEventHandler):
                 "[%s] MATCH: %s (d=%.4f, th=%.3f, verify=%.0fms%s)",
                 sid, result.matched_speaker, result.distance,
                 result.threshold, verify_ms,
-                ", via sat-profile" if result.used_satellite_profile else "",
+                (", via sat-profile" if result.used_satellite_profile else "")
+                + (f", by a lead of {margin:.2f}" if result.by_lead else ""),
             )
             spk = self.context.speakers.get_speaker(result.matched_speaker_id)
             transcript = await self._get_transcript(audio_16k)

@@ -169,7 +169,7 @@
             </header>
             <div class="card" id="voice-card" hidden>
                 <h2 data-i18n="voice.title">Teach a voice at a satellite</h2>
-                <p class="meta" data-i18n="voice.hint">The satellite asks a few questions and listens to the answers, about a minute in all. The assistant says nothing meanwhile. Stand where you usually talk to it, and tell the person first that their voice is stored.</p>
+                <p class="meta" data-i18n="voice.hint">The satellite asks a few questions and listens to the answers, about a minute in all. The assistant says nothing meanwhile. An answer ends after 15 seconds at the latest, even in the middle of a sentence; that does no harm. Stand where you usually talk to it, and tell the person first that their voice is stored.</p>
                 <form id="voice-form">
                     <label>
                         <span data-i18n="speakers.add_to_existing">Who is speaking?</span>
@@ -724,6 +724,11 @@
                                     <span data-i18n="settings.margin_gate">Minimum lead over the second most similar voice</span>
                                     <input type="number" step="0.01" min="0" max="1" name="margin_gate">
                                     <small class="meta" data-i18n="settings.margin_gate_hint">Keeps similar voices from being mixed up: if the second most similar person is closer behind than this, the result is “Not sure” instead of a name. 0 turns it off. With similar voices in the household, try 0.05 to 0.10.</small>
+                                </label>
+                                <label class="switch">
+                                    <input type="checkbox" name="enable_lead_match">
+                                    <span data-i18n="settings.lead_match">Recognise short commands by a clear lead</span>
+                                    <small class="meta" data-i18n="settings.lead_match_hint">Short commands often miss the threshold just barely. With this on, up to 0.10 more is allowed if the voice is clearly closer to this person than to anybody else. Needs at least three people with a voice profile. If you block unknown voices, this lets in a little more.</small>
                                 </label>
                                 <label class="switch">
                                     <input type="checkbox" name="require_speaker_match">
