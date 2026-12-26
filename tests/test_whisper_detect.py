@@ -155,6 +155,21 @@ def test_whispering_is_still_caught_through_the_same_noise(noise):
     assert f.is_whisper, f"score {f.score:.2f} at noise {noise}"
 
 
+@pytest.mark.parametrize("noise", [0.006, 0.015, 0.03])
+def test_a_room_on_its_own_does_not_stand_out(noise):
+    """It scores as a whisper, having no voicing, but nobody said anything."""
+    room = _room_tone(noise, 2.5)
+    assert analyze(room).is_whisper and not analyze(room).stands_out
+    # Nor while a microphone's automatic gain turns it up after the chime.
+    turned_up = room * 10 ** (np.linspace(-24, 0, room.size) / 20)
+    assert not analyze(turned_up).stands_out
+
+
+@pytest.mark.parametrize("noise", [0.001, 0.006])
+def test_a_whisper_stands_out_from_the_room(noise):
+    assert analyze(_utterance(whispered(), noise)).stands_out
+
+
 def test_a_quiet_whisper_in_a_loud_room_is_still_judged():
     """Never return 'not whispering' when the truth is 'could not tell'.
 

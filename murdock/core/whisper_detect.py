@@ -57,6 +57,13 @@ _SILENCE_RMS = 0.004
 _NOISE_PERCENTILE = 20
 _NOISE_MARGIN = 2.5
 
+# A room has no voicing either, so one that is loud enough scores as a
+# whisper. But a fan hums on, and a microphone's automatic gain turns the
+# room up again only slowly after a loud chime. What stands out from it is a
+# level that doubles within a third of a second, as from pause to syllable.
+_NEAR_FRAMES = 20
+_STANDS_OUT = 2.0
+
 # Decision bar for :attr:`WhisperFeatures.is_whisper`. Tuned so ordinary
 # speech sits far below and a genuine whisper clears it; adjustable per
 # install because microphones and rooms differ wildly.
@@ -74,10 +81,16 @@ class WhisperFeatures:
     rms: float
     voiced_ratio: float   # share of frames with real periodicity
     threshold: float = DEFAULT_THRESHOLD
+    contrast: float = 0.0  # loudest moment over the quietest one near it
 
     @property
     def is_whisper(self) -> bool:
         return self.score >= self.threshold
+
+    @property
+    def stands_out(self) -> bool:
+        """Whether there is more in the clip than the room's own noise."""
+        return self.contrast >= _STANDS_OUT
 
 
 def _frames(audio: np.ndarray) -> np.ndarray:
@@ -119,6 +132,20 @@ def _tilt(frame: np.ndarray) -> float:
     if low + high <= 1e-12:
         return 0.0
     return high / (low + high)
+
+
+def _contrast(rms_per_frame: np.ndarray, noise_floor: float) -> float:
+    """How far the loudest moment stands out from the quietest one near it.
+
+    Averaged over a tenth of a second, as single frames of plain noise
+    differ too, and never measured against less than the room tone.
+    """
+    level = np.sqrt(np.convolve(rms_per_frame ** 2, np.ones(5) / 5, "valid"))
+    near = np.lib.stride_tricks.sliding_window_view(
+        level, min(_NEAR_FRAMES, level.size)
+    )
+    quiet = np.maximum(near.min(axis=1), max(noise_floor, 1e-6))
+    return float((near.max(axis=1) / quiet).max())
 
 
 def _combine(
@@ -198,6 +225,7 @@ def analyze(
         rms=float(rms_per_frame[loud].mean()),
         voiced_ratio=voiced_ratio,
         threshold=threshold,
+        contrast=_contrast(rms_per_frame, noise_floor),
     )
 
 
