@@ -86,6 +86,18 @@ def test_voiceprint_of_the_room_cannot_make_the_lead_alone(tmp_path):
     assert (result.is_match, result.by_lead, result.used_satellite_profile) == (True, True, True)
 
 
+def test_reach_does_not_add_to_an_adaptive_threshold(tmp_path):
+    adaptive = {"speaker_thresholds": {"anna": 0.43}, "global_threshold": THRESHOLD}
+    far = _store(tmp_path / "a", anna=0.47, ben=0.80, cleo=0.90)
+    assert _ask(far, **adaptive).is_match is False
+    near = _ask(_store(tmp_path / "b", anna=0.44, ben=0.80, cleo=0.90), **adaptive)
+    assert (near.is_match, near.by_lead) == (True, True)
+    assert near.threshold == pytest.approx(0.43)
+    # Nor does a stricter one of their own take the reach away.
+    strict = {"speaker_thresholds": {"anna": 0.30}, "global_threshold": THRESHOLD}
+    assert _ask(_store(tmp_path / "c", anna=0.44, ben=0.80, cleo=0.90), **strict).by_lead
+
+
 def test_music_in_the_room_moves_the_outer_limit_too(tmp_path):
     store = _store(tmp_path, anna=0.42, ben=0.70, cleo=0.80)
     assert _ask(store, tighten=0.02).is_match is True

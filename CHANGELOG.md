@@ -9,7 +9,8 @@ sentence, so it often misses the threshold by a little, although nobody else
 is anywhere near. The new switch "Recognise short commands by a clear lead"
 (More → Voice recognition, `enable_lead_match`, off by default) accepts up to
 0.10 more when the voice is at least 0.15 closer to this person than to
-anybody else. That takes three people with a voice profile. Where a person has
+anybody else. The 0.10 count from the general threshold, not from a person's
+own adaptive one. That takes three people with a voice profile. Where a person has
 a voiceprint of the satellite, the general voiceprints have to show a lead of
 0.10 as well: the room's sound alone makes strangers resemble its owner.
 

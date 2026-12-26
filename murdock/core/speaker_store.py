@@ -83,8 +83,9 @@ SATELLITE_PROFILE_MIN_SAMPLES = 3
 
 # A short command sits further from its speaker's voiceprint than a long
 # sentence, while the distance to everybody else hardly changes. So a voice up
-# to LEAD_REACH over its threshold still counts when it is at least LEAD_MIN
-# closer than the next person.
+# to LEAD_REACH over the threshold still counts when it is at least LEAD_MIN
+# closer than the next person. That is the threshold for everybody: an adaptive
+# one may already be wider, and the two must not add up.
 #
 # A voiceprint of this very satellite, which often only one person has, also
 # pulls strangers in that room towards its owner. That is why the general
@@ -842,7 +843,7 @@ class SpeakerStore:
             general = {int(r["speaker_id"]): float(r["distance"]) for r in rows}
             own = general.pop(int(best_row["speaker_id"]))
             by_lead = (
-                best_dist <= effective_threshold + LEAD_REACH
+                best_dist <= max(0.0, base - tighten) + LEAD_REACH
                 and candidates[1][0] - best_dist >= LEAD_MIN
                 and min(general.values()) - own >= LEAD_MIN_GENERAL
             )
