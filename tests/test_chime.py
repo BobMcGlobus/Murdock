@@ -10,6 +10,7 @@ import asyncio
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from wyoming.audio import AudioChunk, AudioStart
 
 from murdock.config import Settings
@@ -35,6 +36,8 @@ from test_transcript_audio import (
     _setup,
     _tone,
 )
+from test_whisper_detect import _room_tone, voiced
+from test_whisper_profiles import _chime, _command, _DeafToWhispers
 from wyoming_murdock.handler import MurdockHandler
 
 _RATE = 16000
@@ -295,6 +298,45 @@ def test_a_look_before_the_window_is_complete_decides_nothing(tmp_path):
         return await handler._find_chime(window)
 
     assert asyncio.run(go()) == find_chime(window, _Segments())
+
+
+def _listening_for_whispers(handler):
+    handler.context.vad = _DeafToWhispers()
+    handler.context.set_enable_whisper_detection(True)
+
+
+@pytest.mark.parametrize("chime", [_chime(), b""], ids=["after a chime", "no chime"])
+def test_a_whispered_command_reaches_the_engine_from_its_start(tmp_path, chime):
+    # Without a chime it is itself what looks like one: loud, then a dip.
+    handler, upstream = _streaming(tmp_path, window=1.0)
+    _listening_for_whispers(handler)
+    command = _command(whispered=True)
+    _stream(handler, chime + command)
+    sent = b"".join(a for _, a in upstream.writes)
+    assert len(sent) == len(chime + command) and sent.endswith(command)
+    assert np.abs(_samples(sent)).max() < 2500  # no chime but its last echo
+
+
+def test_a_buffered_engine_hears_it_from_its_start_too(tmp_path):
+    s = _setup(tmp_path, extraction=False)
+    del s.handler.context.detect_whisper
+    _listening_for_whispers(s.handler)
+    s.embedder.embed_pcm = lambda pcm: np.array([1.0])
+    command = _command(whispered=True)
+    _run(s.handler, _chime() + command)
+    [heard] = s.engine.audio
+    assert heard.endswith(command) and np.abs(_samples(heard)).max() < 2500
+
+
+def test_a_noisy_room_before_the_first_word_stays_silenced(tmp_path):
+    # It scores as a whisper, but nobody has said anything yet.
+    handler, upstream = _streaming(tmp_path, window=1.0)
+    _listening_for_whispers(handler)
+    sound = np.concatenate([np.zeros(int(0.45 * _RATE)), voiced(amp=0.2, seconds=1.0)])
+    sound = 32767 * (sound + _room_tone(0.008, sound.size / _RATE))
+    _stream(handler, _chime() + sound.astype("<i2").tobytes())
+    sent = _samples(b"".join(a for _, a in upstream.writes))
+    assert not sent[:int(0.8 * _RATE)].any() and sent[int(0.85 * _RATE):].any()
 
 
 def test_a_stream_in_another_format_goes_up_as_it_is(tmp_path):

@@ -765,6 +765,10 @@ class MurdockHandler(AsyncEventHandler):
                 )
                 if sound is not None and sound.voiced_ratio < _CHIME_VOICED:
                     over = 0
+                # The span runs on to the first word Silero hears, over the
+                # start of a whispered command. That start is not chime.
+                if spans and await self._whispered(window[over:spans[-1][1]]):
+                    spans = [(0, over)] if over else []
             except Exception:
                 _LOGGER.debug(
                     "[%s] VAD on the chime window failed", self._session_id,

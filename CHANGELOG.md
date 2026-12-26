@@ -224,6 +224,11 @@ take the label back.
   was assigned. Murdock now measures after the chime, and the voice check
   hears the whispered command from its start. Only with "Detect whispered
   commands" on.
+- The chime is silenced for speech-to-text up to the first word Silero
+  hears. Silero barely hears a whisper, so the start of a whispered command
+  was silenced as well. Without a chime, a loud whispered first word was
+  taken for one. Now only the chime is silenced, and the command arrives
+  from its start. Only with "Detect whispered commands" on.
 
 ## 0.15.0
 
