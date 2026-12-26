@@ -371,6 +371,18 @@ def ctc_match_confidence(ids: list[int], confs: list[float], target: list[int],
     return best
 
 
+def _fired_before_end(values: np.ndarray, threshold: float) -> Optional[int]:
+    """How many ms before the end of the audio a model went off, the way a
+    satellite running it would have; None if it did not. Of several times the
+    last one, and a dip of less than half a second is not a second time."""
+    over = np.flatnonzero(np.asarray(values) >= threshold)
+    if not len(over):
+        return None
+    again = np.flatnonzero(np.diff(over) > 5)
+    first = over[again[-1] + 1] if len(again) else over[0]
+    return int(len(values) - 1 - first) * (_STEP_SAMPLES * 1000 // _RATE)
+
+
 def _consecutive_level(values: np.ndarray, frames: int) -> float:
     """The highest threshold at which ``frames`` values in a row clear it."""
     if len(values) < frames or frames < 1:
@@ -501,7 +513,8 @@ class VsWakeWordModel:
             candidate = ModelScore(
                 accepted=fired, score=_finite(level),
                 peak=_finite(float(np.max(c)) if len(c) else -math.inf),
-                threshold=thr, frames=hits, detail={"windows": len(c)},
+                threshold=thr, frames=hits,
+                detail={"windows": len(c), "before_end_ms": _fired_before_end(c, thr)},
             )
             if best is None or (candidate.accepted, candidate.score or -1e9) > (
                     best.accepted, best.score or -1e9):
@@ -577,16 +590,19 @@ class OpenWakeWordModel:
         level = _consecutive_level(scores, hits)
         return ModelScore(accepted=level >= thr, score=_finite(level),
                           peak=_finite(float(np.max(scores))), threshold=thr,
-                          frames=hits, detail={"windows": len(scores)})
+                          frames=hits, detail={
+                              "windows": len(scores),
+                              "before_end_ms": _fired_before_end(scores, thr)})
 
 
 def analysis_window(pcm: bytes, wake_word_audio_ms: int,
-                    tail_ms: int = DEFAULT_TAIL_MS) -> np.ndarray:
-    """The samples a model judges: up to ``SEARCH_MS`` before the detection
+                    tail_ms: int = DEFAULT_TAIL_MS,
+                    search_ms: int = SEARCH_MS) -> np.ndarray:
+    """The samples a model judges: up to ``search_ms`` before the detection
     and ``tail_ms`` after it."""
     samples = np.frombuffer(pcm[: len(pcm) - len(pcm) % 2], dtype="<i2")
     end = min(len(samples), (wake_word_audio_ms + tail_ms) * _RATE // 1000)
-    start = max(0, wake_word_audio_ms * _RATE // 1000 - SEARCH_MS * _RATE // 1000)
+    start = max(0, wake_word_audio_ms * _RATE // 1000 - search_ms * _RATE // 1000)
     return samples[start:end]
 
 

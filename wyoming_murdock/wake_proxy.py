@@ -34,7 +34,11 @@ Which runs are checked:
   for any of its words, so a second word being trained (Arcadia beside
   Satori) must be listed for the first to be checked at all;
 * everything else — a button press, a wake word nobody checks — is only
-  endpointed.
+  endpointed;
+* a satellite that sends no wake word audio with its runs may hand it over
+  itself (``wake_senders``, ``hear``). Home Assistant asks for no verdict
+  then, so the run goes on either way: a refusal is only noted, or, if that
+  satellite is set to it, the command is dropped before it is transcribed.
 
 A **training** (``wake_training``) makes a satellite's runs for a while
 recordings on purpose: wake words, near misses or background, labelled,
@@ -91,6 +95,7 @@ from murdock.core.trimming import (
 from murdock.core.wake_dataset import WakeDataset
 
 from .endpointer import GAIN_WINDOW_MS, WAKE_SECONDS, Detector, endpointer_for
+from .wake_senders import WakeSenders, serve_beside
 from .wake_cascade import (
     ACCEPTED,
     DEFAULT_TAIL_MS,
@@ -98,6 +103,7 @@ from .wake_cascade import (
     KIND_MODEL,
     KIND_REMOTE,
     KIND_VOICE,
+    MAX_TAIL_MS,
     MODEL_OWW,
     REJECTED,
     ROLE_ADVISORY,
@@ -105,6 +111,7 @@ from .wake_cascade import (
     ROLE_OFF,
     ROLE_REQUIRED,
     RULE_ALL,
+    SEARCH_MS,
     SKIPPED,
     TIMEOUT,
     CascadeConfig,
@@ -187,6 +194,11 @@ _MIN_WAKE_AUDIO_MS = 300
 #: Wake word audio that never comes louder than this is not a recording of
 #: anything (a satellite sending its buffer as zeros): it is accepted.
 _SILENT_PEAK = 64
+#: A wake word handed over by the satellite itself comes this long after or
+#: before its run at most.
+_BESIDE_SECONDS = 3.0
+#: How much is kept of it before the wake word's end.
+_SENT_WAKE_MS = 2000
 #: A wake word the models refused, said by a voice this near to a known one
 #: (looser than the voiceprint's own threshold) while a model was at least
 #: this far on the way: noted as "a known voice would have accepted it", and
@@ -357,6 +369,14 @@ class RunRecord:
     training_role: Optional[str] = None
     #: Where the endpointer heard speech, ``[start, end]`` in ms of the run.
     segments: list[list[int]] = field(default_factory=list)
+    #: The satellite handed this wake word over itself, beside its run; the
+    #: checks refuse it, though it went ahead. And on that run: the wake word
+    #: that belongs to it.
+    sent: bool = False
+    would_refuse: bool = False
+    heard: Optional["RunRecord"] = field(default=None, repr=False, compare=False)
+    #: The recording this wake word was stored as.
+    clip: Optional[str] = None
 
     def on_ha_text(self, text: str) -> Optional[dict]:
         try:
@@ -472,6 +492,13 @@ class WakeTurn:
         """The training session the run belongs to: then nothing is
         transcribed."""
         return self.run.training if self.run is not None else None
+
+    @property
+    def refused(self) -> bool:
+        """The satellite's wake word came separately and was refused: too
+        late for Home Assistant, in time to drop the command."""
+        heard = self.run.heard if self.run is not None else None
+        return heard is not None and heard.final_verdict == REJECTED
 
     @property
     def voice_offset_seconds(self) -> float:
@@ -902,6 +929,7 @@ class WakeProxy:
         self.cascade = CascadeConfig(self.runs_dir / "cascade.json" if self.runs_dir else None)
         self.training = TrainingStore(self.runs_dir / "training" if self.runs_dir else None)
         self.dataset = WakeDataset(self.runs_dir / "dataset" if self.runs_dir else None)
+        self.senders = WakeSenders(self.runs_dir / "senders.json" if self.runs_dir else None)
         self.models = models if models is not None else ModelStore(
             Path(data_dir) / "wake_models" if data_dir else None)
         self.records: list[dict] = []          # newest last, since start
@@ -924,6 +952,8 @@ class WakeProxy:
         #: Runs started in the last ``_TURN_SECONDS``, oldest first, for
         #: the speech-to-text handler to claim.
         self._recent: list[RunRecord] = []
+        #: Wake words handed over before their run was here, by satellite.
+        self._ahead: dict[str, RunRecord] = {}
         self._load_info()
 
     # -- the verifiers' /info --------------------------------------------------
@@ -1469,6 +1499,10 @@ class WakeProxy:
     def _remember(self, record: RunRecord) -> None:
         self._prune_recent(time.monotonic())
         self._recent.append(record)
+        ahead = self._ahead.pop(record.satellite_id or "", None)
+        if ahead is not None and not record.has_wake_word \
+                and record.started - ahead.started <= _BESIDE_SECONDS:
+            record.heard = ahead
 
     def _prune_recent(self, now: float) -> None:
         self._recent = [r for r in self._recent if now - r.started <= _TURN_SECONDS]
@@ -1521,6 +1555,97 @@ class WakeProxy:
             wake_audio=chosen.pre_roll() if chosen.has_wake_word else b"", link=link,
             stt_start_ms=stt_start_ms, run=chosen,
         )
+
+    # -- wake words a satellite hands over itself --------------------------------
+    def hear(self, satellite_id: str, phrase: str, audio: bytes, wake_ms: int) -> None:
+        """Take a wake word that a satellite sent beside its run, up to
+        ``wake_ms`` into the audio, and check it like any other."""
+        record = RunRecord(satellite_id=satellite_id, wake_word_phrase=phrase,
+                           wake_word_audio_ms=wake_ms, sent=True)
+        record.on_audio(audio)
+        beside = next((r for r in reversed(self._recent) if r.satellite_id == satellite_id
+                       and record.started - r.started <= _BESIDE_SECONDS), None)
+        if beside is None:
+            self._ahead[satellite_id] = record
+        elif not beside.has_wake_word and beside.heard is None:
+            beside.heard = record
+        task = asyncio.create_task(self._judge_sent(record))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def _judge_sent(self, record: RunRecord) -> None:
+        self._mark_training(record)
+        config = self.config_for(record.wake_word_phrase)
+        verdict, decider = ACCEPTED, None
+        samples = np.frombuffer(record.audio, dtype="<i2").astype(np.int32)
+        if int(np.max(np.abs(samples))) < _SILENT_PEAK:
+            record.mode, record.reason = MODE_UNVERIFIED, "silent wake word audio"
+            record.authority = "unverified"
+        elif self.usable(config):
+            record.mode = MODE_CASCADE
+            stages = [s for s in config["stages"] if s["role"] != ROLE_OFF]
+            record.stage_order = [s["id"] for s in stages]
+            # A voice is compared once it is known where the wake word is.
+            for voices in (False, True):
+                some = [s for s in stages if (s["kind"] == KIND_VOICE) == voices]
+                row = {"wake_word": record.wake_word_phrase,
+                       "wake_word_audio_ms": record.wake_word_audio_ms}
+                results = await asyncio.gather(*(
+                    self._offline_stage(s, row, bytes(record.audio), MAX_TAIL_MS,
+                                        search_ms=record.wake_word_audio_ms) for s in some))
+                for result in results:
+                    result.ms = (time.monotonic() - record.started) * 1000
+                    record.stages[result.id] = result
+                if not voices:
+                    self._cut_to_wake_word(record)
+            verdict, decider = decide([record.stages[sid] for sid in record.stage_order],
+                                      config.get("rule", RULE_ALL))
+            record.authority = decider.id if decider else "unverified"
+        else:
+            record.mode = record.authority = MODE_COLLECT
+            record.reason = "collected, not checked"
+        record.boundary_ms = record.wake_word_audio_ms
+        if verdict == REJECTED:
+            record.reason = _why_refused(decider)
+            record.would_refuse = not self.senders.refuses(record.satellite_id)
+        record.final_verdict = ACCEPTED if record.would_refuse else verdict
+        self._finish(record, None)
+
+    @staticmethod
+    def _cut_to_wake_word(record: RunRecord) -> None:
+        """The satellite's report came late by who knows how much. Where a
+        model went off is where the satellite did: put the mark there, and
+        keep as much before it as other satellites send."""
+        found = [r.detail["before_end_ms"] for r in record.stages.values()
+                 if r.verdict == ACCEPTED and r.detail.get("before_end_ms") is not None]
+        end_ms = len(record.audio) // _BYTES_PER_MS
+        if not found or end_ms - min(found) < _MIN_WAKE_AUDIO_MS:
+            return
+        # Of several models the last: the wake word is over by then.
+        wake_ms = end_ms - min(found)
+        start_ms = max(0, wake_ms - _SENT_WAKE_MS)
+        del record.audio[:start_ms * _BYTES_PER_MS]
+        record.wake_word_audio_ms = wake_ms - start_ms
+
+    def sender_status(self) -> dict:
+        """The satellites with a key and when each last sent something, and
+        those that could be given one: not a satellite whose wake words
+        come through Home Assistant."""
+        last: dict[str, dict] = {}
+        need_none = set()
+        for row in self.history():
+            if row.get("sent"):
+                last[row["satellite_id"]] = row
+            elif row.get("wake_word_audio_ms"):
+                need_none.add(row.get("satellite_id"))
+        senders = self.senders.listing()
+        for sender in senders:
+            row = last.get(sender["satellite_id"]) or {}
+            sender.update(last_at=_epoch(row.get("at")), last_word=row.get("wake_word"))
+        known = {s["satellite_id"] for s in senders}
+        return {"senders": senders,
+                "satellites": [s for s in self.training_satellites()
+                               if s not in known and s not in need_none]}
 
     async def _open_remote_stages(self, run: _Run, start: dict) -> list[asyncio.Task]:
         """Connect the Voice Support apps this run's cascade asks."""
@@ -1674,8 +1799,7 @@ class WakeProxy:
         record.boundary_ms = (decider.boundary_ms if decider and decider.boundary_ms
                               else record.wake_word_audio_ms)
         if verdict == REJECTED and decider is not None:
-            record.reason = decider.reason or (
-                f"{decider.id}: {decider.score}" if decider.score is not None else decider.id)
+            record.reason = _why_refused(decider)
         await self._send_verdict(run, websocket, verdict)
 
     async def _send_verdict(self, run: _Run, websocket: WebSocket, verdict: str) -> None:
@@ -1783,7 +1907,7 @@ class WakeProxy:
                 record.label = LABEL_WAKE   # an enrolment is meant wake words
         # Off the loop: writing the files and pruning the old ones is disk
         # work, and another run may be streaming meanwhile.
-        clip_name = await asyncio.to_thread(self._store_clip, record)
+        clip_name = record.clip = await asyncio.to_thread(self._store_clip, record)
         trim_audio = await asyncio.to_thread(self._store_trim_audio, record, clip_name)
         training_audio = await asyncio.to_thread(self._store_training_audio, record) \
             if record.training else None
@@ -1805,7 +1929,8 @@ class WakeProxy:
                         wake_view = SpeakerView(error=str(exc) or type(exc).__name__)
             # A voiceprint is of one wake word: a collected word, which
             # nothing checks, could be another (or none) and teaches nothing.
-            if embedding is not None and record.mode != MODE_COLLECT:
+            # One sent by itself has no command here to tell whose it is.
+            if embedding is not None and record.mode != MODE_COLLECT and not record.sent:
                 learnt, command_view = await self._learn(record, embedding, clip_name)
 
         voice_would = self._voice_would_accept(record, wake_view)
@@ -1855,6 +1980,9 @@ class WakeProxy:
             "voice_would_accept": voice_would,
             "learnt": learnt,
             "clip": clip_name,
+            "sent": record.sent,
+            "would_refuse": record.would_refuse,
+            "heard_clip": record.heard.clip if record.heard is not None else None,
             "trim_audio": trim_audio,
             "segments": record.segments,
             "training": record.training,
@@ -2424,7 +2552,7 @@ class WakeProxy:
                 "results": rows}
 
     async def _offline_stage(self, stage: dict, row: dict, audio: bytes,
-                             tail_ms: int) -> StageResult:
+                             tail_ms: int, search_ms: int = SEARCH_MS) -> StageResult:
         result = StageResult(id=stage["id"], kind=stage["kind"], role=stage["role"])
         wake_ms = int(row.get("wake_word_audio_ms") or 1500)
         word = _normalize(row.get("wake_word"))
@@ -2435,7 +2563,7 @@ class WakeProxy:
                     result.verdict = ERROR
                     result.reason = self.models.errors.get(stage.get("model")) or "no such model"
                 else:
-                    window = analysis_window(audio, wake_ms, tail_ms)
+                    window = analysis_window(audio, wake_ms, tail_ms, search_ms)
                     _model_result(result, await asyncio.to_thread(
                         model.score, window, stage.get("threshold"), stage.get("frames")))
             elif stage["kind"] == KIND_REMOTE:
@@ -2605,6 +2733,17 @@ def _model_result(result: StageResult, score) -> None:
     result.verdict = ACCEPTED if score.accepted else REJECTED
     result.score, result.threshold = score.score, score.threshold
     result.detail = {"peak": score.peak, "frames": score.frames}
+    if score.detail.get("before_end_ms") is not None:
+        result.detail["before_end_ms"] = score.detail["before_end_ms"]
+
+
+def _why_refused(decider: StageResult) -> str:
+    return decider.reason or (
+        f"{decider.id}: {decider.score}" if decider.score is not None else decider.id)
+
+
+def _epoch(at: Optional[str]) -> Optional[float]:
+    return datetime.fromisoformat(at).timestamp() if at else None
 
 
 def _remote_result(result: StageResult, event: Optional[dict]) -> None:
@@ -2780,7 +2919,7 @@ async def run_wake_proxy(proxy: WakeProxy, host: str, port: int) -> None:
     refresher = asyncio.create_task(proxy.keep_info_fresh())
     try:
         await proxy.keep_judged()
-        await server.serve()
+        await serve_beside(server, port)
     finally:
         refresher.cancel()
 

@@ -435,6 +435,29 @@
                                 <div id="wake-training" class="entries"></div>
                             </div>
                             <div class="card">
+                                <h2 data-i18n="wake.senders">Kiosk Satellite tablets</h2>
+                                <p class="meta" data-i18n="wake.senders_hint">
+                                    Home Assistant does not pass on the wake word of
+                                    these tablets. With the Murdock plugin, a tablet
+                                    sends it itself. Create a key for each tablet and
+                                    enter it in the plugin.
+                                </p>
+                                <p class="meta" id="wake-senders-port"></p>
+                                <form id="wake-senders-form" class="row">
+                                    <select class="roomy" name="satellite_id" data-i18n-aria="wake.training_satellite" aria-label="Satellite"></select>
+                                    <button type="submit" class="secondary" data-i18n="wake.senders_add">Create key</button>
+                                </form>
+                                <div id="wake-senders-key" hidden>
+                                    <p id="wake-senders-key-for"></p>
+                                    <div class="row">
+                                        <input type="text" readonly autocomplete="off" spellcheck="false" data-i18n-aria="wake.senders_key" aria-label="Key">
+                                        <button type="button" class="secondary" data-i18n="auth.copy">Copy</button>
+                                    </div>
+                                </div>
+                                <div id="wake-senders-feedback" class="feedback"></div>
+                                <div id="wake-senders" class="entries"></div>
+                            </div>
+                            <div class="card">
                                 <h2 data-i18n="wake.models">Uploaded models</h2>
                                 <div id="wake-frontend" class="meta warn" hidden></div>
                                 <div id="wake-models" class="entries"></div>

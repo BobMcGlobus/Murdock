@@ -43,6 +43,8 @@ OUTCOME_EMPTY = "empty"
 OUTCOME_CANCELLED = "cancelled"
 # The wake word fired and nobody said anything.
 OUTCOME_NO_SPEECH = "no-speech"
+# The checks refused the wake word, but the satellite had started already.
+OUTCOME_FALSE_WAKE = "false-wake"
 # A wake word training's recording: nothing transcribed, nothing answered.
 OUTCOME_TRAINING = "training"
 

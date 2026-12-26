@@ -3181,7 +3181,7 @@ const REC_GROUPS = {
     blocked: ["blocked-no-match", "blocked-uncertain", "blocked-tv-noise",
         "blocked-early-reject", "blocked-no-speakers", "blocked-embed-failed"],
     other: ["passthrough-short", "passthrough-no-speakers", "cancelled",
-        "no-speech", "training", "empty"],
+        "no-speech", "false-wake", "training", "empty"],
 };
 const REC_PAGE = 100;
 const REC_MAX = 1000;
@@ -3203,7 +3203,7 @@ function recAvatar(e, cls = "") {
     if (group === "match" && e.matched_speaker) return personAvatar(e.matched_speaker, cls);
     if (group === "blocked") return `<span class="avatar blocked ${cls}" aria-hidden="true">${icon("block")}</span>`;
     if (group === "unknown" || group === "unsure") return `<span class="avatar unknown ${cls}" aria-hidden="true">?</span>`;
-    const quiet = { cancelled: icon("close"), "no-speech": icon("wave"), training: icon("wave"), empty: icon("wave") };
+    const quiet = { cancelled: icon("close"), "no-speech": icon("wave"), "false-wake": icon("wave"), training: icon("wave"), empty: icon("wave") };
     return `<span class="avatar quiet ${cls}" aria-hidden="true">${quiet[e.outcome] || "?"}</span>`;
 }
 
@@ -3890,6 +3890,49 @@ async function loadWake() {
     Object.keys(wakeDrafts).forEach((k) => delete wakeDrafts[k]);
     renderWake();
     loadWakeTraining();
+    loadWakeSenders();
+}
+
+// --- Satellites that send their wake word themselves (/api/wake/senders) -----
+
+async function loadWakeSenders() {
+    const list = $("#wake-senders");
+    if (!list) return;
+    let data;
+    try {
+        data = await api("/api/wake/senders");
+    } catch (err) {
+        wakeFeedback($("#wake-senders-feedback"), "err", t("generic.error", { err: err.message }));
+        return;
+    }
+    $("#wake-senders-port").textContent = t("wake.senders_port", { port: data.port });
+    const form = $("#wake-senders-form");
+    form.hidden = !data.satellites.length;
+    form.querySelector("select").innerHTML = data.satellites
+        .map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(roomName(s))}</option>`).join("");
+    list.innerHTML = data.senders.map((s) => wakeRow("sender:" + s.satellite_id, roomName(s.satellite_id), [
+        s.last_at
+            ? escapeHtml(t("wake.senders_last", { word: s.last_word, ago: formatAgo(s.last_at) }))
+            : `<span class="warn">${escapeHtml(t("wake.senders_never"))}</span>`,
+        s.refuse && escapeHtml(t("wake.senders_refusing")),
+    ], `<label class="switch"><input type="checkbox" data-sender-refuse${s.refuse ? " checked" : ""}><span>${escapeHtml(t("wake.senders_refuse"))}</span></label>
+        <small class="meta">${escapeHtml(t("wake.senders_refuse_hint"))}</small>
+        <div class="row">
+            <button type="button" class="secondary" data-sender-key>${escapeHtml(t("wake.senders_new_key"))}</button>
+            <button type="button" class="danger" data-sender-remove>${escapeHtml(t("wake.delete"))}</button>
+        </div>`, { attributes: `data-sender="${escapeHtml(s.satellite_id)}"` })).join("");
+}
+
+async function createSenderKey(satelliteId) {
+    const made = await api("/api/wake/senders", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ satellite_id: satelliteId }),
+    });
+    const box = $("#wake-senders-key");
+    $("#wake-senders-key-for").textContent = t("wake.senders_key_for", { name: roomName(made.satellite_id) });
+    box.querySelector("input").value = made.key;
+    box.hidden = false;
+    box.scrollIntoView({ block: "nearest" });
+    await loadWakeSenders();
 }
 
 // --- Wake word training -----------------------------------------------------
@@ -4183,6 +4226,48 @@ if ($("#wake-card")) {
             await loadWakeTraining({ form: false });
         } catch (err) {
             wakeFeedback(fb, "err", t("generic.error", { err: err.message }));
+        }
+    });
+
+    const senderFailed = (err) =>
+        wakeFeedback($("#wake-senders-feedback"), "err", t("generic.error", { err: err.message }));
+
+    $("#wake-senders-form").addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        createSenderKey(ev.target.querySelector("select").value).catch(senderFailed);
+    });
+
+    $("#wake-senders-key button").addEventListener("click", () => {
+        copyText($("#wake-senders-key input").value, $("#wake-senders-feedback"));
+    });
+
+    $("#wake-senders").addEventListener("change", async (ev) => {
+        if (!ev.target.matches("[data-sender-refuse]")) return;
+        const id = ev.target.closest("[data-sender]").dataset.sender;
+        try {
+            await api(`/api/wake/senders/${encodeURIComponent(id)}`, {
+                method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ refuse: ev.target.checked }),
+            });
+        } catch (err) {
+            senderFailed(err);
+        }
+        loadWakeSenders();
+    });
+
+    $("#wake-senders").addEventListener("click", async (ev) => {
+        const item = ev.target.closest("[data-sender]");
+        const id = item && item.dataset.sender;
+        try {
+            if (ev.target.matches("[data-sender-key]")) {
+                if (confirm(t("wake.senders_confirm_key"))) await createSenderKey(id);
+            } else if (ev.target.matches("[data-sender-remove]")) {
+                if (!confirm(t("wake.senders_confirm_remove", { name: roomName(id) }))) return;
+                await api(`/api/wake/senders/${encodeURIComponent(id)}`, { method: "DELETE" });
+                $("#wake-senders-key").hidden = true;
+                await loadWakeSenders();
+            }
+        } catch (err) {
+            senderFailed(err);
         }
     });
 

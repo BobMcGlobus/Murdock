@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "apiVersion": 1,
+  "id": "murdock-wake-words",
+  "name": "Murdock wake words",
+  "version": "0.1.0",
+  "minAndroidSdk": 24,
+  "minAppVersion": "2026.12.28",
+  "entryClass": "io.github.bobmcglobus.murdock.WakeWordPlugin",
+  "description": "Sends the sound of each detected wake word to Murdock on your own network, which checks it and keeps it to train on. Home Assistant does not get this sound from Kiosk Satellite. Nothing else is recorded or sent.",
+  "author": "BobMcGlobus",
+  "license": "MIT",
+  "capabilities": ["microphone", "host.read"],
+  "settings": [
+    {
+      "key": "address",
+      "title": "Murdock's address",
+      "description": "Usually the address of Home Assistant with port 10901, such as homeassistant.local:10901.",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "key",
+      "title": "Key of this device",
+      "description": "From Murdock: More > Wake words > Kiosk Satellite tablets.",
+      "type": "secret",
+      "default": ""
+    }
+  ],
+  "commands": []
+}

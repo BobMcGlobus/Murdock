@@ -15,6 +15,8 @@ from typing import Callable, Container, Iterable, Optional
 UNCHECKED = "unchecked"
 #: Refused, though a model came close and the voice is near a known one.
 VOICE = "voice"
+#: Refused, but it had gone ahead already.
+WENT_AHEAD = "went_ahead"
 #: Its checks did not agree.
 DISAGREE = "disagree"
 #: A score so near its threshold that it could have gone the other way.
@@ -54,6 +56,8 @@ def doubt(row: dict) -> Optional[str]:
     judged = _judged(row)
     if not judged:
         return UNCHECKED
+    if row.get("would_refuse"):
+        return WENT_AHEAD
     if row.get("voice_would_accept"):
         return VOICE
     if len({s["verdict"] for s in judged}) > 1:
@@ -78,10 +82,14 @@ def _seconds(row: dict) -> float:
 def _commands(rows: Iterable[dict], events: Iterable[dict]) -> dict[Optional[str], dict]:
     """What was said in each run, by its recording. The log does not say which
     run a command came from: it is taken to be the last one on the same
-    satellite before it, with a wake word or without."""
+    satellite before it, with a wake word or without. A run whose wake word
+    came separately stands for that recording."""
     runs: dict[Optional[str], list[tuple[float, Optional[str]]]] = {}
     for row in rows:
-        runs.setdefault(row.get("satellite_id"), []).append((_seconds(row), row.get("clip")))
+        runs.setdefault(row.get("satellite_id"), []).append(
+            (_seconds(row), row.get("clip") or row.get("heard_clip")))
+    for known in runs.values():
+        known.sort(key=lambda run: run[0])
     out: dict[Optional[str], dict] = {}
     for event in events:
         before = runs.get(event["satellite_id"], [])

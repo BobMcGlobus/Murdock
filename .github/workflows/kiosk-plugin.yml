@@ -1,0 +1,65 @@
+name: Kiosk Satellite plugin
+
+# Tests kiosk_plugin/ and builds the ZIP a tablet installs. It is attached to
+# the run as an artifact, not released.
+on:
+  push:
+    paths:
+      - "kiosk_plugin/**"
+      - ".github/workflows/kiosk-plugin.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kiosk-plugin-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  build:
+    name: Test and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Kiosk Satellite plugin SDK
+        uses: actions/checkout@v5
+        with:
+          repository: jxlarrea/kiosk-satellite-plugins
+          ref: de4b274e830516f9f4f5226d8ae07795422dee06
+          path: kiosk-sdk
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Android platform and build tools
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Test
+        run: |
+          mkdir -p "$RUNNER_TEMP/classes"
+          android="$ANDROID_HOME/platforms/android-35/android.jar"
+          javac -encoding UTF-8 -Xlint:all,-options,-deprecation -cp "$android" -d "$RUNNER_TEMP/classes" \
+            $(find kiosk-sdk/sdk/src kiosk_plugin/src kiosk_plugin/tests -name '*.java')
+          java -ea -cp "$RUNNER_TEMP/classes:$android" \
+            io.github.bobmcglobus.murdock.WakeWordPluginTest
+
+      - name: Build
+        run: python3 kiosk-sdk/tools/build.py kiosk_plugin --android-platform 35
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: murdock-wake-words
+          path: |
+            kiosk_plugin/dist/*.zip
+            kiosk_plugin/dist/*.zip.sha256
+          if-no-files-found: error

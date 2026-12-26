@@ -47,6 +47,9 @@ class Settings(BaseSettings):
     # and endpoints every run itself — no other app needed.
     wake_proxy: bool = Field(default=False)
     wake_proxy_port: int = Field(default=10900)
+    # Where satellites that Home Assistant gets no wake word audio from can
+    # send it themselves, each with its own key (wyoming_murdock/wake_senders).
+    wake_sender_port: int = Field(default=10901)
     # Optional verifiers asked as cascade stages where they are reachable:
     # the official app (e.g. http://core-voice-support:10900) and its German
     # build (voice_support_de/). Either one set also turns the proxy on.

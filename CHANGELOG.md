@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Wake words from Kiosk Satellite tablets
+
+Kiosk Satellite does not give Home Assistant the sound of its wake words, so
+Murdock could neither check them nor keep them to train on. The plugin in
+`kiosk_plugin/` sends that sound to Murdock itself, on a port of its own
+(10901, closed until you open it under Network) that takes nothing else and
+only with a key. Each tablet gets its key in the Web UI: More → Wake words →
+Kiosk Satellite tablets. The tablet reports a wake word up to a few seconds
+late, so Murdock looks for it in the recording. It then runs the word's
+checks, and shows the recording on the Review page if they refused it.
+
+The tablet listens before Murdock has decided. A refusal is therefore only
+noted, unless "Stop false alarms" is on for that tablet: then the command is
+not transcribed and nothing is answered (outcome `false-wake`). Experimental
+(`/api/wake/senders`).
+
+### A port in use no longer stops Murdock
+
+If port 10900 of the Voice Support app was taken, all of Murdock ended with
+it at the start. It now says so in the log and runs without that port.
+
 ### Judged wake words are kept to train on
 
 Murdock deletes all but the newest 300 wake word recordings, and those that

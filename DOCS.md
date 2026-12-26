@@ -121,6 +121,12 @@ background, and records what it hears: whole, labelled, and never
 answered. Murdock calls `assist_satellite.start_conversation` for it,
 through the add-on's own access to Home Assistant.
 
+Kiosk Satellite tablets send Home Assistant no wake word audio. With the
+[plugin for them](https://github.com/BobMcGlobus/Murdock/tree/main/kiosk_plugin)
+they send it to Murdock themselves, on port 10901, each with its own key
+from "Kiosk Satellite tablets" on the same page. Their false alarms are
+only noted, unless you turn on "Stop false alarms" for a tablet.
+
 The **Review** page asks about the wake words Murdock was unsure of. Listen,
 then tap "Was meant" or "False alarm". If the word cannot be heard, it was
 a false alarm. "Test with old recordings" (More → Wake words → the word) then

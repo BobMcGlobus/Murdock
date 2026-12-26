@@ -64,6 +64,7 @@ from murdock.core.recognition_log import (
     OUTCOME_BLOCKED_NO_SPEAKERS,
     OUTCOME_BLOCKED_TV_NOISE,
     OUTCOME_CANCELLED,
+    OUTCOME_FALSE_WAKE,
     OUTCOME_NO_SPEECH,
     OUTCOME_BLOCKED_UNCERTAIN,
     OUTCOME_EMPTY,
@@ -2075,6 +2076,17 @@ class MurdockHandler(AsyncEventHandler):
             await self._close_upstream(send_stop=False)
             self._record_event(outcome=OUTCOME_TRAINING, duration_sec=duration, transcript="")
             self._log_total_latency("training")
+            return
+
+        # The satellite sent its wake word separately, after it had started
+        # to listen, and the checks refused it.
+        if self._wake_turn is not None and self._wake_turn.refused and not self._cancelled:
+            _LOGGER.info("[%s] FALSE WAKE WORD — dropping the turn", sid)
+            await self._send_transcript_to_satellite("", label="false-wake")
+            self._responded = True
+            await self._close_upstream(send_stop=False)
+            self._record_event(outcome=OUTCOME_FALSE_WAKE, duration_sec=duration, transcript="")
+            self._log_total_latency("false-wake")
             return
 
         # Early reject already decided this session: STT was cut off

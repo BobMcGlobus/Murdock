@@ -46,10 +46,14 @@ ports:
   # Voice Support app (experimental). Home Assistant reaches it on the
   # internal network; it needs no port on the host.
   "10900/tcp": null
+  # Wake words that Kiosk Satellite tablets send themselves, each with its
+  # own key (kiosk_plugin/). Open it only if you use that.
+  "10901/tcp": null
 ports_description:
   "10350/tcp": "Wyoming protocol (satellites connect here)"
   "8099/tcp": "Web UI (use ingress instead if possible)"
   "10900/tcp": "Voice Support app: wake word check and command end (experimental)"
+  "10901/tcp": "Wake words from Kiosk Satellite tablets (Murdock plugin, experimental)"
 # Allow the addon to reach HA's WebSocket/API so it can push recognition
 # state changes. Using the addon's injected SUPERVISOR_TOKEN is better
 # than asking the user to paste a long-lived token — but we keep both

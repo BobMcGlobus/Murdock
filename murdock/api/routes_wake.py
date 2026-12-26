@@ -69,6 +69,14 @@ class QuietIn(BaseModel):
     on: bool
 
 
+class SenderIn(BaseModel):
+    satellite_id: str = Field(pattern=r"^assist_satellite\.[a-z0-9_]{1,100}$")
+
+
+class SenderSettingsIn(BaseModel):
+    refuse: bool
+
+
 class ReplayIn(BaseModel):
     source: Literal["en", "de"] = "de"
     label: Optional[Literal["wake", "false"]] = None
@@ -230,6 +238,35 @@ async def set_quiet(body: QuietIn, ctx: AppContext = Depends(get_context)):
     on again. That also happens by itself when nothing was played or judged
     for ``minutes``."""
     return await _quiet(ctx, ctx.quiet.start() if body.on else ctx.quiet.stop())
+
+
+@router.get("/senders")
+async def senders(ctx: AppContext = Depends(get_context)):
+    """Satellites that send their wake words themselves (``wake_senders``)."""
+    return {**await asyncio.to_thread(_proxy(ctx).sender_status),
+            "port": ctx.settings.wake_sender_port}
+
+
+@router.post("/senders")
+async def add_sender(body: SenderIn, ctx: AppContext = Depends(get_context)):
+    """A key for a satellite, told only this once; it replaces an earlier one."""
+    return {"satellite_id": body.satellite_id,
+            "key": _proxy(ctx).senders.add(body.satellite_id)}
+
+
+@router.patch("/senders/{satellite_id}")
+async def change_sender(satellite_id: str, body: SenderSettingsIn,
+                        ctx: AppContext = Depends(get_context)):
+    if not _proxy(ctx).senders.set_refuse(satellite_id, body.refuse):
+        raise HTTPException(status_code=404, detail="no such satellite")
+    return {"satellite_id": satellite_id, "refuse": body.refuse}
+
+
+@router.delete("/senders/{satellite_id}")
+async def remove_sender(satellite_id: str, ctx: AppContext = Depends(get_context)):
+    if not _proxy(ctx).senders.remove(satellite_id):
+        raise HTTPException(status_code=404, detail="no such satellite")
+    return {"removed": satellite_id}
 
 
 @router.get("/dataset")
