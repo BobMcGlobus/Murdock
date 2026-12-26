@@ -1282,14 +1282,17 @@ class MurdockHandler(AsyncEventHandler):
 
         The window keeps the satellite's chime out of the embedding. Speech
         inside it stays, because it is transcribed and has to be verified.
-        Without a VAD the window is cut entirely, as before.
+        Silero barely hears a whisper, so of a whispered command only the
+        chime goes. Without a VAD the window is cut entirely, as before.
         """
         skip_bytes = int(self.context.get_skip_leading_seconds() * 16000) * 2
         if skip_bytes <= 0 or skip_bytes >= len(audio_16k):
             return audio_16k
         head = audio_16k[:skip_bytes]
         speech = b""
-        if self.context.vad is not None:
+        if self._whisper and self.context.vad is not None:
+            speech = await self._after_chime(head)
+        elif self.context.vad is not None:
             try:
                 segments = await asyncio.to_thread(
                     speech_in_window, head, self.context.vad
@@ -2207,7 +2210,7 @@ class MurdockHandler(AsyncEventHandler):
         # liveness heuristic rejects as playback. Without checking first,
         # Murdock would discard the very utterances it should notice.
         whisper_features = await asyncio.to_thread(
-            self.context.detect_whisper, audio_16k
+            self.context.detect_whisper, await self._after_chime(audio_16k)
         )
         if whisper_features is not None:
             # Keep the score even below the bar: "0.55, just under" is the

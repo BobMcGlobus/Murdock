@@ -218,6 +218,12 @@ take the label back.
   Murdock did not look for one, so a longer command was cut off there. Now
   it looks both times, after the chime, and the steady noise of a room does
   not count as a whisper. Only with "Detect whispered commands" on.
+- The wake chime, a loud and clean tone, hid the whisper after it. A short
+  whispered command then counted as a normal voice: it was not compared
+  with the person's whispered samples, and joined the normal ones when it
+  was assigned. Murdock now measures after the chime, and the voice check
+  hears the whispered command from its start. Only with "Detect whispered
+  commands" on.
 
 ## 0.15.0
 

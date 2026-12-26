@@ -13,6 +13,7 @@ Two properties matter more than the feature itself:
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -27,6 +28,7 @@ from murdock.core.speaker_store import (
 )
 from murdock.core.unknown_store import UnknownStore
 from test_transcript_audio import _run, _setup
+from test_whisper_detect import _room_tone, voiced
 
 
 class _StyleEmbedder:
@@ -271,17 +273,46 @@ class _SoundEmbedder(_StyleEmbedder):
         return vec
 
 
-def _sound(whispered: bool, level: int) -> bytes:
-    t = np.arange(int(2.5 * 16000)) / 16000
+def _sound(whispered: bool, level: int, seconds: float = 2.5) -> bytes:
+    t = np.arange(int(seconds * 16000)) / 16000
     if whispered:
+        # In syllables: steady noise is a room with nobody in it.
         wave = np.random.default_rng(7).uniform(-1, 1, t.size)
+        wave *= 0.6 + 0.4 * np.sin(2 * np.pi * 3 * t)
     else:
         wave = np.sign(np.sin(2 * np.pi * 130 * t))
     return (level * wave).astype("<i2").tobytes()
 
 
-def _command(whispered: bool) -> bytes:
-    return _sound(whispered, level=2000)
+def _command(whispered: bool, seconds: float = 2.5) -> bytes:
+    return _sound(whispered, level=2000, seconds=seconds)
+
+
+#: The shorter a command, the more a chime next to it weighs.
+_SHORT = 1.0
+
+
+def _chime() -> bytes:
+    """A satellite's own, as its microphone hears it: a loud tone, a pause."""
+    t = np.arange(int(0.4 * 16000)) / 16000
+    wave = np.sin(2 * np.pi * 2000 * t) * np.exp(-12 * t) * (t < 0.3)
+    return (25000 * wave).astype("<i2").tobytes()
+
+
+class _DeafToWhispers:
+    """A VAD that hears a voice, but neither a whisper nor a chime: what it
+    listens for is loud enough and mostly below 1 kHz."""
+
+    def analyze_pcm(self, pcm: bytes):
+        s = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
+        power = np.abs(np.fft.rfft(s[:s.size // 512 * 512].reshape(-1, 512))) ** 2
+        voice = power[:, 1:32].sum(axis=1) > np.maximum(0.5 * power.sum(axis=1), 1e8)
+        edges = np.flatnonzero(np.diff(np.r_[False, voice, False])) * 0.032
+        segments = list(zip(edges[::2], edges[1::2]))
+        return SimpleNamespace(
+            segments=segments, speech_seconds=sum(e - s for s, e in segments),
+            peak_probability=float(voice.any()),
+        )
 
 
 def _teach(store, name: str, style: str) -> int:
@@ -308,17 +339,54 @@ def _handler(tmp_path, **kw):
 
 @pytest.mark.parametrize("enrolled", [["Mia"], []], ids=["not recognised", "nobody enrolled"])
 @pytest.mark.parametrize("style", [STYLE_WHISPER, STYLE_NORMAL])
-def test_an_unknown_command_is_assigned_the_way_it_was_spoken(tmp_path, enrolled, style):
+@pytest.mark.parametrize("chime", [b"", _chime()], ids=["no chime", "after a chime"])
+def test_an_unknown_command_is_assigned_the_way_it_was_spoken(tmp_path, chime, enrolled, style):
     handler = _handler(tmp_path)
     ctx = handler.context
+    ctx.vad = _DeafToWhispers()
     # Mia is only known by the other way of speaking, so she is never matched.
     for name in enrolled:
         _teach(ctx.speakers, name, STYLE_NORMAL if style == STYLE_WHISPER else STYLE_WHISPER)
-    _run(handler, _command(style == STYLE_WHISPER))
+    _run(handler, chime + _command(style == STYLE_WHISPER, _SHORT))
 
     [heard] = ctx.unknown.list_samples()
     jonas = asyncio.run(assign_unknown(heard.id, AssignBody(speaker_name="Jonas"), ctx=ctx))
     assert [s["style"] for s in ctx.speakers.list_samples(jonas["speaker_id"])] == [style]
+
+
+def test_a_whisper_after_the_chime_is_checked_against_the_whisper_profile(tmp_path):
+    handler = _handler(tmp_path)
+    ctx = handler.context
+    ctx.vad = _DeafToWhispers()
+    _teach(ctx.speakers, "Jonas", STYLE_NORMAL)
+    _teach(ctx.speakers, "Jonas", STYLE_WHISPER)
+    embed, checked = ctx.embedder.embed_pcm, []
+    ctx.embedder.embed_pcm = lambda pcm: checked.append(pcm) or embed(pcm)
+
+    command = _command(whispered=True, seconds=_SHORT)
+    _run(handler, _chime() + command)
+    [event] = ctx.recognition.list_events()
+    assert (event.matched_speaker, event.whisper) == ("Jonas", True)
+    # All of the command, though its start is in the chime window, and
+    # nothing of the chime but its last echo.
+    [heard] = checked
+    assert heard.endswith(command)
+    assert np.abs(np.frombuffer(heard, dtype="<i2")).max() < 2500
+
+
+@pytest.mark.parametrize("room", [0.001, 0.004, 0.008, 0.015])
+def test_a_voice_after_the_chime_is_no_whisper_in_any_room(tmp_path, room):
+    """With silence in place of the chime, that would pass for the room, and
+    the noise in every pause for a whisper."""
+    handler = _handler(tmp_path)
+    ctx = handler.context
+    ctx.vad = _DeafToWhispers()
+    pause = np.zeros(8000)
+    command = np.concatenate([pause, voiced(amp=6 * room, seconds=1.2), pause])
+    command = 32767 * (command + _room_tone(room, command.size / 16000))
+    _run(handler, _chime() + command.astype("<i2").tobytes())
+    [event] = ctx.recognition.list_events()
+    assert event.whisper is False and event.whisper_score < 0.3
 
 
 def test_nothing_is_learned_from_a_recognised_whisper(tmp_path):

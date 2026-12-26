@@ -433,7 +433,7 @@ def test_the_speaker_check_drops_the_blip_too():
     head = _pcm(_tone(CHIME, 0.3))
     rest = _pcm(_tone(JONAS, 1.5))
     fake = SimpleNamespace(
-        _session_id="s",
+        _session_id="s", _whisper=False,
         context=SimpleNamespace(
             vad=_SileroLike(),
             get_skip_leading_seconds=lambda: 0.3,
@@ -442,3 +442,6 @@ def test_the_speaker_check_drops_the_blip_too():
     )
     verify = asyncio.run(MurdockHandler._drop_chime(fake, head + rest))
     assert verify == rest
+    # Without a VAD the window goes entirely, whispered or not.
+    fake.context.vad, fake._whisper = None, True
+    assert asyncio.run(MurdockHandler._drop_chime(fake, head + rest)) == rest
