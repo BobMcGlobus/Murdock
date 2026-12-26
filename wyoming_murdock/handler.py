@@ -165,6 +165,11 @@ _DELIVERY_WARN_PCT = 80.0
 #: from the satellite.
 _SILENCE_ABORT_MIN_DELIVERY = 0.7
 
+#: To look for a whisper after the chime, the chime is looked for in at least
+#: this much of the command. The chime window can be set shorter than the
+#: chime is, and what is left of a chime hides the whisper.
+_CHIME_SEARCH_SECONDS = 1.0
+
 #: How much of a chime has a pitch, at least. Invented ones came to 0.52 and
 #: more, mostly to over 0.9, whispered words to 0.19 at most.
 _CHIME_VOICED = 0.35
@@ -807,7 +812,8 @@ class MurdockHandler(AsyncEventHandler):
         if not audio_16k or self._trimmed or self._skip_bytes <= 0:
             return audio_16k
         # Not _find_chime: the log shows what that silences as sent.
-        _, over = await self._judge_window(audio_16k[:self._skip_bytes])
+        window = max(self._skip_bytes, window_bytes(_CHIME_SEARCH_SECONDS))
+        _, over = await self._judge_window(audio_16k[:window])
         return audio_16k[over:]
 
     async def _whispered(self, audio_16k: bytes) -> bool:
@@ -1100,6 +1106,7 @@ class MurdockHandler(AsyncEventHandler):
                 audio_snapshot, self._audio_rate,
                 self._audio_width, self._audio_channels,
             )
+            whole_16k = audio_16k
             skip_seconds = self.context.get_skip_leading_seconds()
             if skip_seconds > 0:
                 skip_bytes = int(skip_seconds * 16000 * 2)
@@ -1147,7 +1154,7 @@ class MurdockHandler(AsyncEventHandler):
             # would silently kill exactly the utterances the whisper
             # feature exists to notice, so check before dropping.
             whisper_probe = await asyncio.to_thread(
-                self.context.detect_whisper, audio_16k
+                self.context.detect_whisper, await self._after_chime(whole_16k)
             )
             if whisper_probe is not None:
                 self._whisper_score = round(whisper_probe.score, 4)
@@ -1292,10 +1299,10 @@ class MurdockHandler(AsyncEventHandler):
         skip_bytes = int(self.context.get_skip_leading_seconds() * 16000) * 2
         if skip_bytes <= 0 or skip_bytes >= len(audio_16k):
             return audio_16k
-        head = audio_16k[:skip_bytes]
+        head, rest = audio_16k[:skip_bytes], audio_16k[skip_bytes:]
         speech = b""
         if self._whisper and self.context.vad is not None:
-            speech = await self._after_chime(head)
+            speech, rest = await self._after_chime(audio_16k), b""
         elif self.context.vad is not None:
             try:
                 segments = await asyncio.to_thread(
@@ -1308,7 +1315,7 @@ class MurdockHandler(AsyncEventHandler):
                 head[int(start * 16000) * 2:int(end * 16000) * 2]
                 for start, end in segments
             )
-        verify_audio = speech + audio_16k[skip_bytes:]
+        verify_audio = speech + rest
         if len(verify_audio) < int(self.context.settings.min_verify_seconds * 16000) * 2:
             return audio_16k
         return verify_audio

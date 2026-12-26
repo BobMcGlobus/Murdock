@@ -221,7 +221,8 @@ take the label back.
 - The wake chime, a loud and clean tone, hid the whisper after it. A short
   whispered command then counted as a normal voice: it was not compared
   with the person's whispered samples, and joined the normal ones when it
-  was assigned. Murdock now measures after the chime, and the voice check
+  was assigned. Murdock now measures after the chime, even if "Silence the
+  chime at the start" is set shorter than the chime is, and the voice check
   hears the whispered command from its start. Only with "Detect whispered
   commands" on.
 - The chime is silenced for speech-to-text up to the first word Silero

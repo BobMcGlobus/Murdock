@@ -94,13 +94,14 @@ def _answer(tmp_path, command, **kw):
     return text
 
 
-def _whole_run(tmp_path, command, *, chime=True, room=0.001, guess=0.05):
+def _whole_run(tmp_path, command, *, chime=True, window=1.0, room=0.001, guess=0.05):
     """A chime and then ``command``, from a satellite in a room with this much
     noise. The VAD hears no speech in any of it."""
     s = _setup(tmp_path, extraction=False)
     ctx = s.handler.context
     del ctx.detect_whisper
     ctx.set_enable_whisper_detection(True)
+    ctx.set_skip_leading_seconds(window)
     ctx.vad = SimpleNamespace(
         analyze_pcm=lambda pcm: SimpleNamespace(
             segments=[], speech_seconds=0.0, peak_probability=guess
@@ -129,8 +130,9 @@ _LENGTHS = pytest.mark.parametrize("seconds", [0.8, 4.0])
 
 
 @_LENGTHS
-def test_a_whisper_after_the_chime_is_answered(tmp_path, seconds):
-    assert _answer(tmp_path, whispered(seconds=seconds)) == "Licht an"
+@pytest.mark.parametrize("window", [1.0, 0.1], ids=["usual window", "shorter than the chime"])
+def test_a_whisper_after_the_chime_is_answered(tmp_path, window, seconds):
+    assert _answer(tmp_path, whispered(seconds=seconds), window=window) == "Licht an"
 
 
 @_LENGTHS

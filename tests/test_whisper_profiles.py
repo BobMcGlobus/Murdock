@@ -17,9 +17,11 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from wyoming.audio import AudioChunk, AudioStart, AudioStop
 
 from murdock.api.routes_unknown import AssignBody, assign_unknown
 from murdock.core.db import open_db
+from murdock.core.recognition_log import OUTCOME_BLOCKED_EARLY_REJECT
 from murdock.core.speaker_store import (
     STYLE_NORMAL,
     STYLE_WHISPER,
@@ -354,9 +356,16 @@ def test_an_unknown_command_is_assigned_the_way_it_was_spoken(tmp_path, chime, e
     assert [s["style"] for s in ctx.speakers.list_samples(jonas["speaker_id"])] == [style]
 
 
-def test_a_whisper_after_the_chime_is_checked_against_the_whisper_profile(tmp_path):
+#: The chime window can be set shorter than the chime, which is no reason to
+#: look for a whisper next to what is left of it.
+_WINDOWS = pytest.mark.parametrize("window", [1.0, 0.1], ids=["usual window", "shorter than the chime"])
+
+
+@_WINDOWS
+def test_a_whisper_after_the_chime_is_checked_against_the_whisper_profile(tmp_path, window):
     handler = _handler(tmp_path)
     ctx = handler.context
+    ctx.set_skip_leading_seconds(window)
     ctx.vad = _DeafToWhispers()
     _teach(ctx.speakers, "Jonas", STYLE_NORMAL)
     _teach(ctx.speakers, "Jonas", STYLE_WHISPER)
@@ -372,6 +381,36 @@ def test_a_whisper_after_the_chime_is_checked_against_the_whisper_profile(tmp_pa
     [heard] = checked
     assert heard.endswith(command)
     assert np.abs(np.frombuffer(heard, dtype="<i2")).max() < 2500
+
+
+@_WINDOWS
+@pytest.mark.parametrize("whispered", [True, False])
+def test_a_whisper_after_the_chime_is_not_rejected_early(
+    tmp_path, monkeypatch, whispered, window
+):
+    # The lock stays with the first event loop that had to wait for it.
+    monkeypatch.setattr("wyoming_murdock.handler._MODEL_LOCK", asyncio.Lock())
+    handler = _handler(tmp_path)
+    ctx = handler.context
+    ctx.vad = _DeafToWhispers()
+    ctx.set_skip_leading_seconds(window)
+    ctx.set_enable_early_reject(True)
+    # Whoever speaks, it is not how Jonas is known.
+    _teach(ctx.speakers, "Jonas", STYLE_NORMAL if whispered else STYLE_WHISPER)
+    pcm = _chime() + _sound(whispered, level=500)
+
+    async def go():
+        await handler.handle_event(AudioStart(rate=16000, width=2, channels=1).event())
+        for i in range(0, len(pcm), 2048):
+            await handler.handle_event(
+                AudioChunk(rate=16000, width=2, channels=1, audio=pcm[i:i + 2048]).event()
+            )
+        await handler._reject_probe_task
+        await handler.handle_event(AudioStop().event())
+
+    asyncio.run(go())
+    [event] = ctx.recognition.list_events()
+    assert (event.outcome == OUTCOME_BLOCKED_EARLY_REJECT) is not whispered
 
 
 @pytest.mark.parametrize("room", [0.001, 0.004, 0.008, 0.015])
