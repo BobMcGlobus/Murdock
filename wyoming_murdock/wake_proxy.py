@@ -88,6 +88,8 @@ from murdock.core.trimming import (
     VoiceTrack,
 )
 
+from murdock.core.wake_dataset import WakeDataset
+
 from .endpointer import GAIN_WINDOW_MS, WAKE_SECONDS, Detector, endpointer_for
 from .wake_cascade import (
     ACCEPTED,
@@ -899,6 +901,7 @@ class WakeProxy:
         self.prints = WakePrints(self.runs_dir / "prints.json" if self.runs_dir else None)
         self.cascade = CascadeConfig(self.runs_dir / "cascade.json" if self.runs_dir else None)
         self.training = TrainingStore(self.runs_dir / "training" if self.runs_dir else None)
+        self.dataset = WakeDataset(self.runs_dir / "dataset" if self.runs_dir else None)
         self.models = models if models is not None else ModelStore(
             Path(data_dir) / "wake_models" if data_dir else None)
         self.records: list[dict] = []          # newest last, since start
@@ -1861,6 +1864,8 @@ class WakeProxy:
         self.records.append(row)
         del self.records[:-_KEEP_RUNS]
         self._append_jsonl(row)
+        if record.label and clip_name:
+            await asyncio.to_thread(self.dataset.update, row, self.runs_dir / clip_name)
         if record.training and self.training.add_run(record.training, {
                 "at": record.started_at, "role": record.training_role,
                 "wake_word": record.wake_word_phrase, "mode": record.mode,
@@ -2073,11 +2078,23 @@ class WakeProxy:
                 self.prints.remove_clip(row.get("clip"))
         if changed:
             self._write_history(rows)
-        keys ={(r.get("at"), r.get("clip")) for r in changed}
+        for row in changed:
+            if row.get("clip") and self.runs_dir is not None:
+                self.dataset.update(row, self.runs_dir / row["clip"])
+        keys = {(r.get("at"), r.get("clip")) for r in changed}
         for row in self.records:
             if (row.get("at"), row.get("clip")) in keys:
                 row["label"] = label
         return changed
+
+    async def keep_judged(self) -> None:
+        """Keep the recordings judged before there was a place for them, as
+        far as they are still there."""
+        if self.runs_dir is None:
+            return
+        added = await asyncio.to_thread(self.dataset.collect, self.history(), self.runs_dir)
+        if added:
+            _LOGGER.info("Kept %d judged wake word recording(s) for training", added)
 
     def label_range(self, label: Optional[str], start: str, end: str) -> int:
         """Label (or, with None, unlabel) the recorded wake words in [start, end]."""
@@ -2762,6 +2779,7 @@ async def run_wake_proxy(proxy: WakeProxy, host: str, port: int) -> None:
         proxy.prints.settings.get("authority"), len(proxy.models.meta))
     refresher = asyncio.create_task(proxy.keep_info_fresh())
     try:
+        await proxy.keep_judged()
         await server.serve()
     finally:
         refresher.cancel()

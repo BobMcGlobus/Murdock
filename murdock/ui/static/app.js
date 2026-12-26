@@ -431,11 +431,61 @@ async function loadReview() {
         reviewQueue = runs.filter((run) => !later.has(run.clip));
         showReviewCount(open);
         showReview();
+        loadReviewQuiet();
+        loadReviewKept();
     } catch (err) {
         reviewQueue = [];
         showReviewNote(`<p>${escapeHtml(err.status === 404 ? t("review.off") : t("generic.error", { err: err.message }))}</p>
             <div class="entries">${linkRow({ href: "#more/wake", lead: "wave", title: t("more.wake") })}</div>`);
     }
+}
+
+// Played on a phone, a wake word sets off every satellite in earshot.
+function showReviewQuiet(now) {
+    const bar = $("#review-quiet"), button = $("#review-quiet-toggle");
+    bar.hidden = !now || !(now.on || now.hearing.length);
+    if (bar.hidden) return;
+    const hearing = now.hearing.join(", ");
+    bar.classList.toggle("on", now.on);
+    $("#review-quiet-text").textContent = !now.on ? t("review.quiet_off", { names: hearing })
+        : `${t("review.quiet_on", { n: now.minutes })}${hearing ? ` ${t("review.quiet_left", { names: hearing })}` : ""}`;
+    button.innerHTML = icon(now.on ? "undo" : "mute") + escapeHtml(t(now.on ? "review.quiet_stop" : "review.quiet_start"));
+    button.dataset.on = now.on ? "" : "1";
+    button.disabled = false;
+}
+
+// Without Home Assistant there is nothing to switch, and no button.
+async function loadReviewQuiet() {
+    showReviewQuiet(await api("/api/wake/quiet").catch(() => null));
+}
+
+async function switchReviewQuiet() {
+    const button = $("#review-quiet-toggle");
+    button.disabled = true;
+    try {
+        showReviewQuiet(await api("/api/wake/quiet", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ on: !!button.dataset.on }),
+        }));
+    } catch (err) {
+        button.disabled = false;
+        setStatus(t("review.quiet_failed", { err: err.message }), "err");
+    }
+}
+
+async function loadReviewKept() {
+    const kept = await api("/api/wake/dataset").catch(() => null);
+    $("#review-kept").hidden = !kept || !kept.words.length;
+    if ($("#review-kept").hidden) return;
+    $("#review-kept-counts").innerHTML = kept.words.map((w) =>
+        escapeHtml(t("review.kept_word", { word: wakeWordName(w.wake_word), wake: w.wake, false: w.false }))).join("<br>");
+    $("#review-kept-download span").textContent = t("review.kept_download", { size: formatNumber(kept.bytes / 1048576, 1) });
+}
+
+// "okay_nabu" as a person writes it.
+function wakeWordName(word) {
+    return word.split("_").map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(" ");
 }
 
 function reviewDoubt(run) {
@@ -614,6 +664,7 @@ function saveReview(run, label) {
                 body: JSON.stringify({ label }),
             });
             showReviewCount(open);
+            loadReviewKept();
         } catch (err) {
             setStatus(t("review.not_saved", { err: err.message }), "err");
             reviewJudged = reviewJudged.filter((j) => j.run !== run);
@@ -660,6 +711,8 @@ $("#page-review").addEventListener("click", (ev) => {
     // Clicked with a mouse, it must not swallow the next press of the space bar.
     if (ev.detail) button.blur();
     if (button.dataset.judge) judgeReview(button.dataset.judge);
+    else if (button.id === "review-quiet-toggle") switchReviewQuiet();
+    else if (button.id === "review-kept-download") window.location.href = apiUrl("/api/wake/dataset/download");
     else if (button.id === "review-play") toggleReviewSound();
     else if (button.id === "review-later") postponeReview();
     else if (button.id === "review-undo" || button.matches("[data-review-undo]")) undoReview();

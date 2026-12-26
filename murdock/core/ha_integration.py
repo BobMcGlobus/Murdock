@@ -28,6 +28,19 @@ _SATELLITES = """\
 {%- endfor -%}
 {{ ns.found | to_json }}"""
 
+# Every voice satellite and its device's switches, to find the one that turns
+# off the microphone. A phone (VoIP) does not listen until somebody calls.
+_SATELLITE_SWITCHES = """\
+{%- set ns = namespace(found=[]) -%}
+{%- for s in states.assist_satellite if s.entity_id not in integration_entities("voip") -%}
+{%- set sw = namespace(all={}) -%}
+{%- for e in device_entities(device_id(s.entity_id) or "") if e.startswith("switch.") -%}
+{%- set sw.all = dict(sw.all, **{e: states(e)}) -%}
+{%- endfor -%}
+{%- set ns.found = ns.found + [{"id": s.entity_id, "state": s.state, "switches": sw.all}] -%}
+{%- endfor -%}
+{{ ns.found | to_json }}"""
+
 
 class HomeAssistantClient:
     """Minimal HA client for setting input_text values and firing events."""
@@ -312,6 +325,20 @@ class HomeAssistantClient:
             }
         except Exception as exc:
             _LOGGER.debug("Could not ask Home Assistant for its satellites: %s", exc)
+            return None
+
+    async def satellite_switches(self) -> Optional[list[dict]]:
+        """Every voice satellite: ``id``, ``state`` and the state of each
+        switch its device has. None when Home Assistant gives no answer."""
+        if not self.configured:
+            return None
+        try:
+            response = await self._get_client().post(
+                "/api/template", json={"template": _SATELLITE_SWITCHES})
+            response.raise_for_status()
+            return response.json()
+        except Exception as exc:
+            _LOGGER.debug("Could not ask Home Assistant for the satellites' switches: %s", exc)
             return None
 
     async def call_service(self, domain: str, service: str, data: dict,

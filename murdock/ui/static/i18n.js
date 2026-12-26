@@ -59,6 +59,16 @@ const I18N = (() => {
             "home.step_first_recognition_hint": "Say the wake word, then a command. It then shows up in the history.",
 
             // -- Review --
+            "review.quiet_off": "Listening while you play: {names}.",
+            "review.quiet_on": "Satellites muted. After {n} minutes without playing or judging, they listen again.",
+            "review.quiet_left": "Still listening: {names}.",
+            "review.quiet_start": "Mute satellites",
+            "review.quiet_stop": "Let them listen",
+            "review.quiet_failed": "The satellites could not be switched: {err}",
+            "review.kept": "Training data",
+            "review.kept_hint": "Every recording you judge is kept to train the wake words on, and never deleted by itself.",
+            "review.kept_word": "{word} · meant: {wake} · false alarms: {false}",
+            "review.kept_download": "Download ({size}\u00a0MB)",
             "review.none": "Nothing to review",
             "review.none_hint": "When Murdock is unsure about a wake word, it turns up here.",
             "review.left": "{n} to go",
@@ -978,6 +988,16 @@ const I18N = (() => {
             "home.step_first_recognition_hint": "Sag das Aktivierungswort und dann einen Befehl. Er steht danach im Verlauf.",
 
             // -- Review --
+            "review.quiet_off": "Beim Abspielen hören mit: {names}.",
+            "review.quiet_on": "Satelliten sind stumm. Nach {n} Minuten Pause hier hören sie von selbst wieder zu.",
+            "review.quiet_left": "Hört weiter mit: {names}.",
+            "review.quiet_start": "Stummschalten",
+            "review.quiet_stop": "Wieder zuhören",
+            "review.quiet_failed": "Die Satelliten ließen sich nicht umschalten: {err}",
+            "review.kept": "Trainingsdaten",
+            "review.kept_hint": "Jede Aufnahme, die du beurteilst, bleibt für das Training der Aktivierungswörter erhalten und wird nicht automatisch gelöscht.",
+            "review.kept_word": "{word} · gemeint: {wake} · Fehlalarme: {false}",
+            "review.kept_download": "Herunterladen ({size}\u00a0MB)",
             "review.none": "Nichts zu prüfen",
             "review.none_hint": "Ist sich Murdock bei einem Aktivierungswort unsicher, erscheint es hier.",
             "review.left": "noch {n}",

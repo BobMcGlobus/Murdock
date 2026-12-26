@@ -19,6 +19,7 @@ from .db import get_setting, open_db, set_setting
 from .embeddings import CAMPPlusEmbedder
 from .ha_integration import HomeAssistantClient
 from .mqtt_integration import MQTTClient
+from .quiet import QuietSatellites
 from .recognition_log import RecognitionLog
 from .speaker_store import SpeakerStore
 from .unknown_store import UnknownStore
@@ -84,6 +85,17 @@ class AppContext:
     # Running per-satellite speech-level baseline, so "quiet" means
     # quiet *for this room* rather than below some fixed number.
     _voice_style: "Optional[object]" = None
+    # Microphones switched off while somebody listens to wake words.
+    quiet: "Optional[QuietSatellites]" = None
+
+    def __post_init__(self) -> None:
+        if self.quiet is None:
+            self.quiet = QuietSatellites(
+                self.ha,
+                load=lambda: json.loads(get_setting(self.db, "quiet_satellites") or "[]"),
+                save=lambda switches: set_setting(
+                    self.db, "quiet_satellites", json.dumps(switches)),
+            )
 
     # ------------------------------------------------------------------
     # Runtime-configurable settings (persisted in the settings table)

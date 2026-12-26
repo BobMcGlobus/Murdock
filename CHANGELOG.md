@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Judged wake words are kept to train on
+
+Murdock deletes all but the newest 300 wake word recordings, and those that
+somebody had judged went with them. Every recording labelled "was meant" or
+"false alarm" is now copied to `wake_runs/dataset/<wake word>/positive` or
+`/negative` in the data folder and stays there; changing the answer moves it,
+taking it back removes it. What was judged before the update and is still
+there is taken over at the first start. The Review page shows how many there
+are and downloads them as a ZIP whose `labels.jsonl` tells for each where in
+the recording the satellite went off, on which satellite and when, and what
+the models made of it (`GET /api/wake/dataset` and
+`/api/wake/dataset/download`).
+
+### Mute the satellites while reviewing
+
+Playing a recorded wake word set off every satellite in earshot. The Review
+page now has a button that turns off their microphones, with the mute switch
+each has in Home Assistant (Voice PE, Kiosk Satellite, Satellite1), and names
+the ones that have none. Only what the button muted is switched on again:
+with the button, or by itself after 15 minutes without a recording played or
+judged, also across a restart (`GET`/`PUT /api/wake/quiet`).
+
 ### Silence after the last word, for engines that decode in blocks
 
 Kroko decodes in blocks of 1.41 s and never looks at a last one that is

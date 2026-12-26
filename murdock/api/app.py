@@ -45,8 +45,11 @@ def create_app(context: AppContext, auth: Optional[ApiAuth] = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         rooms = asyncio.create_task(_keep_rooms_current(context))
+        # Satellites an earlier run left with their microphone off.
+        context.quiet.touch()
         yield
         rooms.cancel()
+        context.quiet.close()
 
     app = FastAPI(
         title="Murdock",

@@ -7,11 +7,15 @@ Behind the web API's authentication like every other route.
 from __future__ import annotations
 
 import asyncio
+import tempfile
+import time
+from pathlib import Path
 from typing import List, Literal, Optional, Union
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 from murdock.core.context import AppContext
 from murdock.core.trimming import HOP_SECONDS, WINDOW_SECONDS
@@ -59,6 +63,10 @@ class LabelLastIn(BaseModel):
 
 class JudgeIn(BaseModel):
     label: Optional[Literal["wake", "false"]] = None
+
+
+class QuietIn(BaseModel):
+    on: bool
 
 
 class ReplayIn(BaseModel):
@@ -182,6 +190,7 @@ async def review_audio(clip: str, ctx: AppContext = Depends(get_context)):
     path = _clips(_proxy(ctx)).get(clip)
     if path is None:
         raise HTTPException(status_code=404, detail="no such recording")
+    ctx.quiet.touch()
     return FileResponse(path, media_type="audio/wav", filename=clip,
                         content_disposition_type="inline")
 
@@ -195,7 +204,55 @@ async def judge(clip: str, body: JudgeIn, ctx: AppContext = Depends(get_context)
     # can hear a wake word in the same one, one of them hardly audible.
     if not proxy._relabel(body.label, lambda row: row.get("clip") == clip):
         raise HTTPException(status_code=404, detail="no such wake word")
+    ctx.quiet.touch()
     return {"open": len(open_runs(proxy.history(), _clips(proxy)))}
+
+
+async def _quiet(ctx: AppContext, asked) -> dict:
+    try:
+        now = await asked
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc) or type(exc).__name__) from exc
+    return {**now, **{which: [ctx.satellite_label(s) for s in now[which]]
+                      for which in ("silent", "hearing")}}
+
+
+@router.get("/quiet")
+async def quiet(ctx: AppContext = Depends(get_context)):
+    """Which satellites have their microphone off, so that wake words can be
+    played without setting them off, and which would still hear them."""
+    return await _quiet(ctx, ctx.quiet.status())
+
+
+@router.put("/quiet")
+async def set_quiet(body: QuietIn, ctx: AppContext = Depends(get_context)):
+    """Switch the satellites' microphones off, or those switched off this way
+    on again. That also happens by itself when nothing was played or judged
+    for ``minutes``."""
+    return await _quiet(ctx, ctx.quiet.start() if body.on else ctx.quiet.stop())
+
+
+@router.get("/dataset")
+async def dataset(ctx: AppContext = Depends(get_context)):
+    """How many judged recordings are kept for training, by wake word."""
+    return await asyncio.to_thread(_proxy(ctx).dataset.summary)
+
+
+@router.get("/dataset/download")
+async def download_dataset(ctx: AppContext = Depends(get_context)):
+    """The judged recordings as a ZIP: ``<wake word>/positive`` and
+    ``/negative``, and a ``labels.jsonl`` that says more about each."""
+    kept = _proxy(ctx).dataset
+
+    def pack() -> Path:
+        with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as target:
+            kept.write_zip(target)
+        return Path(target.name)
+
+    path = await asyncio.to_thread(pack)
+    return FileResponse(path, media_type="application/zip",
+                        filename=f"murdock_wake_words_{time.strftime('%Y%m%d_%H%M%S')}.zip",
+                        background=BackgroundTask(path.unlink, missing_ok=True))
 
 
 @router.get("/report")

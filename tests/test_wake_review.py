@@ -82,6 +82,7 @@ def test_runs_from_before_the_cascades_count_too():
 
 def _api(**context):
     app = FastAPI()
+    context.setdefault("quiet", SimpleNamespace(touch=lambda: None))
     app.state.context = SimpleNamespace(**context)
     app.include_router(wake_router)
     app.include_router(recognition_router)
