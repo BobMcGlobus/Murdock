@@ -10,11 +10,13 @@ import asyncio
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from wyoming.audio import AudioChunk, AudioStart
 
 from murdock.config import Settings
 from murdock.core.chime import (
     MIN_SPEECH_SECONDS,
+    chime_end,
     find_chime,
     silence,
     speech_in_window,
@@ -34,6 +36,8 @@ from test_transcript_audio import (
     _setup,
     _tone,
 )
+from test_whisper_detect import _room_tone, voiced
+from test_whisper_profiles import _chime, _command, _DeafToWhispers
 from wyoming_murdock.handler import MurdockHandler
 
 _RATE = 16000
@@ -159,6 +163,33 @@ def test_a_window_too_short_to_judge_is_left_alone():
     assert find_chime(_pcm(_tone(CHIME, 0.01)), _Segments()) == []
 
 
+def _whisper(value, seconds):
+    """Noise in syllables, five a second."""
+    t = np.arange(int(seconds * _RATE)) / _RATE
+    noise = np.random.default_rng(5).normal(0, value, t.size)
+    return (noise * np.abs(np.sin(2 * np.pi * 2.5 * t))).astype(np.int16)
+
+
+def test_the_chime_is_over_before_a_whisper_silero_does_not_hear():
+    # It hears no word, so the span runs into the whispered command.
+    window = _pcm(_fading(12000, 0.3), _gap(0.1), _whisper(300, 0.6))
+    [(_, cut)] = spans = find_chime(window, _Segments())
+    assert cut / 2 / _RATE > 0.7
+    assert 0.3 <= chime_end(window, spans) / 2 / _RATE <= 0.35
+
+
+def test_a_chime_of_two_notes_is_over_after_the_second():
+    notes = _fading(12000, 0.12), _gap(0.08), _fading(10000, 0.12), _gap(0.08)
+    window = _pcm(*notes, _whisper(300, 0.6))
+    end = chime_end(window, find_chime(window, _Segments()))
+    assert 0.32 <= end / 2 / _RATE <= 0.35
+
+
+def test_a_window_without_a_chime_has_no_end_of_one():
+    window = _pcm(_gap(0.2), _whisper(300, 0.8))
+    assert chime_end(window, find_chime(window, _Segments())) == 0
+
+
 def test_silencing_keeps_the_length_and_the_rest():
     audio = bytes(range(1, 101))
     out = silence(audio, [(10, 20), (90, 200)])
@@ -239,6 +270,73 @@ def test_speech_in_the_window_reaches_the_engine(tmp_path):
     sent = b"".join(a for _, a in upstream.writes)
     assert _seconds_of(JONAS, sent) == 1.0
     assert _seconds_of(CHIME, sent) == 0
+
+
+def test_the_next_run_on_the_connection_is_judged_afresh(tmp_path):
+    whisper = _whisper(300, 0.6)
+    first, second = _pcm(_fading(12000, 0.3), _gap(0.1), whisper), _pcm(_gap(0.4), whisper)
+    handler, _ = _streaming(tmp_path, window=1.0)
+    handler.context.vad = _Segments()
+
+    async def after_chime(run):
+        handler._reset_session_state()
+        return await handler._after_chime(run)
+
+    assert len(asyncio.run(after_chime(first))) < len(first)
+    assert asyncio.run(after_chime(second)) == second
+
+
+def test_a_look_before_the_window_is_complete_decides_nothing(tmp_path):
+    # As when "Give up after silence" is set to less than the window.
+    window = _pcm(_fading(12000, 0.3), _gap(0.1), _whisper(300, 0.6))
+    handler, _ = _streaming(tmp_path)
+    handler.context.vad = _Segments()
+    handler._skip_bytes = len(window)
+
+    async def go():
+        await handler._after_chime(window[:len(window) // 2])
+        return await handler._find_chime(window)
+
+    assert asyncio.run(go()) == find_chime(window, _Segments())
+
+
+def _listening_for_whispers(handler):
+    handler.context.vad = _DeafToWhispers()
+    handler.context.set_enable_whisper_detection(True)
+
+
+@pytest.mark.parametrize("chime", [_chime(), b""], ids=["after a chime", "no chime"])
+def test_a_whispered_command_reaches_the_engine_from_its_start(tmp_path, chime):
+    # Without a chime it is itself what looks like one: loud, then a dip.
+    handler, upstream = _streaming(tmp_path, window=1.0)
+    _listening_for_whispers(handler)
+    command = _command(whispered=True)
+    _stream(handler, chime + command)
+    sent = b"".join(a for _, a in upstream.writes)
+    assert len(sent) == len(chime + command) and sent.endswith(command)
+    assert np.abs(_samples(sent)).max() < 2500  # no chime but its last echo
+
+
+def test_a_buffered_engine_hears_it_from_its_start_too(tmp_path):
+    s = _setup(tmp_path, extraction=False)
+    del s.handler.context.detect_whisper
+    _listening_for_whispers(s.handler)
+    s.embedder.embed_pcm = lambda pcm: np.array([1.0])
+    command = _command(whispered=True)
+    _run(s.handler, _chime() + command)
+    [heard] = s.engine.audio
+    assert heard.endswith(command) and np.abs(_samples(heard)).max() < 2500
+
+
+def test_a_noisy_room_before_the_first_word_stays_silenced(tmp_path):
+    # It scores as a whisper, but nobody has said anything yet.
+    handler, upstream = _streaming(tmp_path, window=1.0)
+    _listening_for_whispers(handler)
+    sound = np.concatenate([np.zeros(int(0.45 * _RATE)), voiced(amp=0.2, seconds=1.0)])
+    sound = 32767 * (sound + _room_tone(0.008, sound.size / _RATE))
+    _stream(handler, _chime() + sound.astype("<i2").tobytes())
+    sent = _samples(b"".join(a for _, a in upstream.writes))
+    assert not sent[:int(0.8 * _RATE)].any() and sent[int(0.85 * _RATE):].any()
 
 
 def test_a_stream_in_another_format_goes_up_as_it_is(tmp_path):
@@ -348,10 +446,11 @@ def test_a_short_word_after_the_chime_is_answered(tmp_path):
 def test_a_whisper_is_never_taken_for_silence(tmp_path):
     s = _setup(tmp_path, extraction=False)
     s.handler.context.detect_whisper = lambda audio: SimpleNamespace(
-        score=0.9, rms=0.01, is_whisper=True, voiced_ratio=0.2,
+        score=0.9, rms=0.01, is_whisper=True, stands_out=True, voiced_ratio=0.2,
     )
     s.handler.context.classify_voice_style = lambda *a, **kw: "whispered"
-    _run(s.handler, _pcm(_tone(CHIME, 0.3), _gap(1.2)))
+    s.handler.context.vad = _Segments()  # hears nothing at all
+    _run(s.handler, _pcm(_tone(CHIME, 0.3), _gap(0.2), _tone(JONAS, 1.0)))
     assert s.sent == ["Licht an"]
 
 
@@ -376,7 +475,7 @@ def test_the_speaker_check_drops_the_blip_too():
     head = _pcm(_tone(CHIME, 0.3))
     rest = _pcm(_tone(JONAS, 1.5))
     fake = SimpleNamespace(
-        _session_id="s",
+        _session_id="s", _whisper=False,
         context=SimpleNamespace(
             vad=_SileroLike(),
             get_skip_leading_seconds=lambda: 0.3,
@@ -385,3 +484,6 @@ def test_the_speaker_check_drops_the_blip_too():
     )
     verify = asyncio.run(MurdockHandler._drop_chime(fake, head + rest))
     assert verify == rest
+    # Without a VAD the window goes entirely, whispered or not.
+    fake.context.vad, fake._whisper = None, True
+    assert asyncio.run(MurdockHandler._drop_chime(fake, head + rest)) == rest

@@ -5,6 +5,12 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import numpy as np
+import pytest
+from wyoming.audio import AudioChunk, AudioStart, AudioStop
+
+from test_transcript_audio import _setup
+from test_whisper_detect import _room_tone, whispered
 from wyoming_murdock.handler import MurdockHandler
 
 
@@ -18,6 +24,7 @@ def _handler(speech_seconds, *, floor=0.2):
     fake = SimpleNamespace(
         _session_id="s1",
         _no_speech=False,
+        _audio_rate=16000, _audio_width=2, _audio_channels=1,
         context=SimpleNamespace(
             vad=_VAD(),
             get_silence_abort_floor=lambda: floor,
@@ -27,7 +34,14 @@ def _handler(speech_seconds, *, floor=0.2):
     async def _close(*, send_stop):
         closed.append(send_stop)
 
+    async def _after_chime(audio):
+        return audio
+
+    async def _whispered(audio):
+        return False
+
     fake._close_upstream = _close
+    fake._after_chime, fake._whispered = _after_chime, _whispered
     return fake, closed
 
 
@@ -67,11 +81,85 @@ def test_a_broken_vad_never_drops_a_turn():
     fake = SimpleNamespace(
         _session_id="s1",
         _no_speech=False,
+        _audio_rate=16000, _audio_width=2, _audio_channels=1,
         context=SimpleNamespace(vad=_Boom(), get_silence_abort_floor=lambda: 0.2),
     )
     fake._close_upstream = None  # would explode if reached
     _probe(fake)
     assert fake._no_speech is False
+
+
+def _answer(tmp_path, command, **kw):
+    [text] = _whole_run(tmp_path, command, **kw).sent
+    return text
+
+
+def _whole_run(tmp_path, command, *, chime=True, window=1.0, room=0.001, guess=0.05):
+    """A chime and then ``command``, from a satellite in a room with this much
+    noise. The VAD hears no speech in any of it."""
+    s = _setup(tmp_path, extraction=False)
+    ctx = s.handler.context
+    del ctx.detect_whisper
+    ctx.set_enable_whisper_detection(True)
+    ctx.set_skip_leading_seconds(window)
+    ctx.vad = SimpleNamespace(
+        analyze_pcm=lambda pcm: SimpleNamespace(
+            segments=[], speech_seconds=0.0, peak_probability=guess
+        )
+    )
+    t = np.arange(int(0.3 * 16000)) / 16000
+    tone = chime * 0.7 * np.sin(2 * np.pi * 2000 * t) * np.exp(-12 * t)
+    audio = np.concatenate([tone, np.zeros(1600), command, np.zeros(8000)])
+    audio = audio + _room_tone(room, audio.size / 16000)
+    pcm = (32767 * audio).astype("<i2").tobytes()
+
+    async def go():
+        await s.handler.handle_event(AudioStart(rate=16000, width=2, channels=1).event())
+        for i in range(0, len(pcm), 2048):
+            await s.handler.handle_event(
+                AudioChunk(rate=16000, width=2, channels=1, audio=pcm[i:i + 2048]).event()
+            )
+        await s.handler.handle_event(AudioStop().event())
+
+    asyncio.run(go())
+    return s
+
+
+#: One run is over before the probe looks, the other goes on after it.
+_LENGTHS = pytest.mark.parametrize("seconds", [0.8, 4.0])
+
+
+@_LENGTHS
+@pytest.mark.parametrize("window", [1.0, 0.1], ids=["usual window", "shorter than the chime"])
+def test_a_whisper_after_the_chime_is_answered(tmp_path, window, seconds):
+    assert _answer(tmp_path, whispered(seconds=seconds), window=window) == "Licht an"
+
+
+@_LENGTHS
+@pytest.mark.parametrize("room", [0.001, 0.008, 0.02])
+def test_a_room_after_the_chime_is_silence_however_loud(tmp_path, room, seconds):
+    nobody = np.zeros(int(seconds * 16000))
+    assert _answer(tmp_path, nobody, room=room) == ""
+
+
+def test_looking_for_a_whisper_is_not_logged_as_sending(tmp_path):
+    # The log shows a recording with its chime silenced as sent to the
+    # service, and nothing of this run was.
+    s = _whole_run(tmp_path, np.zeros(4 * 16000))
+    assert s.sent == [""] and s.engine.audio == []
+    assert s.handler._chime_spans is None
+
+
+def test_a_loud_whispered_word_is_no_chime(tmp_path):
+    # It is a loud start and then a dip, too.
+    word = whispered(amp=0.4, seconds=0.35)
+    assert _answer(tmp_path, word, chime=False) == "Licht an"
+
+
+@pytest.mark.parametrize("guess, text", [(0.4, "Licht an"), (0.1, "")])
+def test_a_whisper_the_room_drowns_out_needs_a_hint_from_the_vad(tmp_path, guess, text):
+    faint = whispered(amp=0.03, seconds=1.0)
+    assert _answer(tmp_path, faint, room=0.01, guess=guess) == text
 
 
 def test_the_setting_clamps_and_defaults(tmp_path):

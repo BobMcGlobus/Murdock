@@ -45,6 +45,7 @@ from wyoming.server import AsyncEventHandler
 
 from murdock.core import loop_monitor
 from murdock.core.chime import (
+    chime_end,
     find_chime,
     silence,
     silenced_seconds,
@@ -164,6 +165,19 @@ _DELIVERY_WARN_PCT = 80.0
 #: the audio may be patchy and the user is still waiting for a response
 #: from the satellite.
 _SILENCE_ABORT_MIN_DELIVERY = 0.7
+
+#: To look for a whisper after the chime, the chime is looked for in at least
+#: this much of the command. The chime window can be set shorter than the
+#: chime is, and what is left of a chime hides the whisper.
+_CHIME_SEARCH_SECONDS = 1.0
+
+#: How much of a chime has a pitch, at least. Invented ones came to 0.52 and
+#: more, mostly to over 0.9, whispered words to 0.19 at most.
+_CHIME_VOICED = 0.35
+
+#: Silero's best guess in a clip from which it is taken to suspect speech,
+#: half of what it takes to call it that. Plain noise stays below 0.21.
+_SUSPECTED_SPEECH = 0.25
 
 
 _TEMPLATE_VAR = re.compile(r"\{\{\s*(\w+)\s*\}\}")
@@ -287,6 +301,9 @@ class MurdockHandler(AsyncEventHandler):
         # Silence the main service gets after the last word.
         self._tail_silence_sec = 0.0
         self._chime_spans: Optional[list] = None
+        # The window as judged: its length, what to silence in it, and where
+        # the chime itself is over (see _judge_window).
+        self._judged_window: Optional[tuple] = None
 
         # Streaming-Verify (early cutoff) state.
         self._early_probe_task: Optional[asyncio.Task] = None
@@ -540,6 +557,7 @@ class MurdockHandler(AsyncEventHandler):
         self._early_reject_on = bool(self.context.get_enable_early_reject())
         self._skip_bytes = window_bytes(self.context.get_skip_leading_seconds())
         self._chime_spans = None
+        self._judged_window = None
         self._chime_hold = (
             bytearray()
             if self._skip_bytes > 0
@@ -724,16 +742,7 @@ class MurdockHandler(AsyncEventHandler):
             # Nothing went up the stream (it never opened, or the run was
             # a training); the recording decides later.
             return []
-        spans: list = []
-        vad = self.context.vad
-        if vad is not None:
-            try:
-                spans = await asyncio.to_thread(find_chime, window, vad)
-            except Exception:
-                _LOGGER.debug(
-                    "[%s] VAD on the chime window failed", self._session_id,
-                    exc_info=True,
-                )
+        spans, _ = await self._judge_window(window)
         self._chime_spans = spans
         if spans:
             _LOGGER.info(
@@ -741,6 +750,38 @@ class MurdockHandler(AsyncEventHandler):
                 self._session_id, silenced_seconds(spans), len(window) / 32000,
             )
         return spans
+
+    async def _judge_window(self, window: bytes) -> tuple:
+        """What to silence in the chime window for speech-to-text, and where
+        the chime itself is over, in bytes. Judged once, and again only if
+        more of the window has come in since."""
+        if self._judged_window is not None and self._judged_window[0] == len(window):
+            return self._judged_window[1:]
+        spans: list = []
+        over = 0
+        vad = self.context.vad
+        if vad is not None:
+            try:
+                spans = await asyncio.to_thread(find_chime, window, vad)
+                over = chime_end(window, spans)
+                # A first word can be loud and followed by a dip as well. A
+                # chime has a pitch, though, and a whisper has none.
+                sound = await asyncio.to_thread(
+                    self.context.detect_whisper, window[:over]
+                )
+                if sound is not None and sound.voiced_ratio < _CHIME_VOICED:
+                    over = 0
+                # The span runs on to the first word Silero hears, over the
+                # start of a whispered command. That start is not chime.
+                if spans and await self._whispered(window[over:spans[-1][1]]):
+                    spans = [(0, over)] if over else []
+            except Exception:
+                _LOGGER.debug(
+                    "[%s] VAD on the chime window failed", self._session_id,
+                    exc_info=True,
+                )
+        self._judged_window = len(window), spans, over
+        return spans, over
 
     def _silence_chime(self, audio_16k: bytes) -> bytes:
         """``audio_16k`` as the transcription engines hear it.
@@ -761,6 +802,38 @@ class MurdockHandler(AsyncEventHandler):
         if audio_16k and not self._trimmed and self._skip_bytes > 0:
             await self._find_chime(audio_16k[:self._skip_bytes])
         return self._silence_chime(audio_16k)
+
+    async def _after_chime(self, audio_16k: bytes) -> bytes:
+        """The command from where its chime is over, to look for a whisper in.
+
+        A chime is a loud, clean tone: with it in the audio, a whisper after
+        it counts as voiced. It is cut off rather than silenced, because the
+        detector takes the quietest part of a clip for the room.
+        """
+        if not audio_16k or self._trimmed or self._skip_bytes <= 0:
+            return audio_16k
+        # Not _find_chime: the log shows what that silences as sent.
+        window = max(self._skip_bytes, window_bytes(_CHIME_SEARCH_SECONDS))
+        _, over = await self._judge_window(audio_16k[:window])
+        return audio_16k[over:]
+
+    async def _whispered(self, audio_16k: bytes) -> bool:
+        """Whether somebody whispers where Silero hears no speech.
+
+        A loud enough room scores as a whisper too. So either something has
+        to stand out from it, or Silero has to suspect speech at least.
+        """
+        try:
+            features = await asyncio.to_thread(self.context.detect_whisper, audio_16k)
+            if features is None or not features.is_whisper:
+                return False
+            if features.stands_out:
+                return True
+            result = await asyncio.to_thread(self.context.vad.analyze_pcm, audio_16k)
+            return result.peak_probability >= _SUSPECTED_SPEECH
+        except Exception:
+            _LOGGER.debug("[%s] Whisper check failed", self._session_id, exc_info=True)
+            return False
 
     async def _nothing_said(self, audio_16k: bytes) -> bool:
         """Whether a run that ended before the silence probe held no speech.
@@ -787,11 +860,7 @@ class MurdockHandler(AsyncEventHandler):
         floor = self.context.get_silence_abort_floor()
         if result.speech_seconds > floor:
             return False
-        try:
-            features = await asyncio.to_thread(self.context.detect_whisper, audio_16k)
-        except Exception:
-            features = None
-        if features is not None and getattr(features, "is_whisper", False):
+        if await self._whispered(await self._after_chime(audio_16k)):
             return False
         _LOGGER.info(
             "[%s] NO SPEECH in the whole %.1fs run (%.2fs detected, floor %.2fs)",
@@ -1038,6 +1107,7 @@ class MurdockHandler(AsyncEventHandler):
                 audio_snapshot, self._audio_rate,
                 self._audio_width, self._audio_channels,
             )
+            whole_16k = audio_16k
             skip_seconds = self.context.get_skip_leading_seconds()
             if skip_seconds > 0:
                 skip_bytes = int(skip_seconds * 16000 * 2)
@@ -1085,7 +1155,7 @@ class MurdockHandler(AsyncEventHandler):
             # would silently kill exactly the utterances the whisper
             # feature exists to notice, so check before dropping.
             whisper_probe = await asyncio.to_thread(
-                self.context.detect_whisper, audio_16k
+                self.context.detect_whisper, await self._after_chime(whole_16k)
             )
             if whisper_probe is not None:
                 self._whisper_score = round(whisper_probe.score, 4)
@@ -1158,7 +1228,7 @@ class MurdockHandler(AsyncEventHandler):
         Only fires when essentially *no* speech was detected — someone
         drawing breath before speaking must not lose their turn, so the
         floor is the deciding condition and the timer is only the cue to
-        look.
+        look. Nor must someone whispering, whom Silero barely hears.
 
         This cannot shorten the recording itself: Home Assistant decides
         when to stop sending audio. What it does save is the transcript,
@@ -1167,8 +1237,12 @@ class MurdockHandler(AsyncEventHandler):
         """
         sid = self._session_id
         try:
+            from murdock.core.audio import to_mono_16k_pcm
+            audio_16k = to_mono_16k_pcm(
+                audio, self._audio_rate, self._audio_width, self._audio_channels,
+            )
             result = await asyncio.to_thread(
-                self.context.vad.analyze_pcm, audio
+                self.context.vad.analyze_pcm, audio_16k
             )
         except Exception:
             _LOGGER.debug("[%s] Silence probe failed", sid, exc_info=True)
@@ -1180,11 +1254,14 @@ class MurdockHandler(AsyncEventHandler):
                 sid, result.speech_seconds,
             )
             return
+        if await self._whispered(await self._after_chime(audio_16k)):
+            _LOGGER.debug("[%s] Silence probe: a whisper — carrying on", sid)
+            return
         self._no_speech = True
         _LOGGER.info(
             "[%s] NO SPEECH after %.1fs (%.2fs detected, floor %.2fs) — "
             "dropping the turn",
-            sid, len(audio) / (16000 * 2), result.speech_seconds, floor,
+            sid, len(audio_16k) / (16000 * 2), result.speech_seconds, floor,
         )
         await self._close_upstream(send_stop=False)
 
@@ -1217,14 +1294,17 @@ class MurdockHandler(AsyncEventHandler):
 
         The window keeps the satellite's chime out of the embedding. Speech
         inside it stays, because it is transcribed and has to be verified.
-        Without a VAD the window is cut entirely, as before.
+        Silero barely hears a whisper, so of a whispered command only the
+        chime goes. Without a VAD the window is cut entirely, as before.
         """
         skip_bytes = int(self.context.get_skip_leading_seconds() * 16000) * 2
         if skip_bytes <= 0 or skip_bytes >= len(audio_16k):
             return audio_16k
-        head = audio_16k[:skip_bytes]
+        head, rest = audio_16k[:skip_bytes], audio_16k[skip_bytes:]
         speech = b""
-        if self.context.vad is not None:
+        if self._whisper and self.context.vad is not None:
+            speech, rest = await self._after_chime(audio_16k), b""
+        elif self.context.vad is not None:
             try:
                 segments = await asyncio.to_thread(
                     speech_in_window, head, self.context.vad
@@ -1236,7 +1316,7 @@ class MurdockHandler(AsyncEventHandler):
                 head[int(start * 16000) * 2:int(end * 16000) * 2]
                 for start, end in segments
             )
-        verify_audio = speech + audio_16k[skip_bytes:]
+        verify_audio = speech + rest
         if len(verify_audio) < int(self.context.settings.min_verify_seconds * 16000) * 2:
             return audio_16k
         return verify_audio
@@ -2153,7 +2233,7 @@ class MurdockHandler(AsyncEventHandler):
         # liveness heuristic rejects as playback. Without checking first,
         # Murdock would discard the very utterances it should notice.
         whisper_features = await asyncio.to_thread(
-            self.context.detect_whisper, audio_16k
+            self.context.detect_whisper, await self._after_chime(audio_16k)
         )
         if whisper_features is not None:
             # Keep the score even below the bar: "0.55, just under" is the

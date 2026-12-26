@@ -256,6 +256,23 @@ take the label back.
   leaves them out now. What it learned before stays: under People, listen
   to the samples marked "Learned automatically" and delete the whispered
   ones.
+- A quiet whispered command could end as "No speech". Within "Give up after
+  silence" the wake chime hid the whisper, and at the end of that time
+  Murdock did not look for one, so a longer command was cut off there. Now
+  it looks both times, after the chime, and the steady noise of a room does
+  not count as a whisper. Only with "Detect whispered commands" on.
+- The wake chime, a loud and clean tone, hid the whisper after it. A short
+  whispered command then counted as a normal voice: it was not compared
+  with the person's whispered samples, and joined the normal ones when it
+  was assigned. Murdock now measures after the chime, even if "Silence the
+  chime at the start" is set shorter than the chime is, and the voice check
+  hears the whispered command from its start. Only with "Detect whispered
+  commands" on.
+- The chime is silenced for speech-to-text up to the first word Silero
+  hears. Silero barely hears a whisper, so the start of a whispered command
+  was silenced as well. Without a chime, a loud whispered first word was
+  taken for one. Now only the chime is silenced, and the command arrives
+  from its start. Only with "Detect whispered commands" on.
 
 ## 0.15.0
 

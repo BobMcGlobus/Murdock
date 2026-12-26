@@ -51,6 +51,9 @@ _LEAD_SECONDS = 0.2
 _LOUD_DB = -35.0
 _DIP_DB = 10.0
 
+#: A chime is over once it is about as quiet as the dip after it.
+_OVER_DB = 3.0
+
 #: Loudness is measured over 20 ms, every 10 ms.
 _FRAME, _HOP = 320, 160
 
@@ -104,6 +107,22 @@ def find_chime(window: bytes, vad) -> List[Tuple[int, int]]:
     if loudest < _LOUD_DB or loudest - loudness[dip] < _DIP_DB:
         return []
     return [(0, (dip * _HOP + _FRAME) * 2)]
+
+
+def chime_end(window: bytes, spans: Sequence[Tuple[int, int]]) -> int:
+    """Where the chime found by :func:`find_chime` is over, in bytes.
+
+    Its span runs on to the first word Silero hears. Silero barely hears a
+    whisper, so the start of a whispered command goes with the chime. The
+    chime itself is over at the first moment after its last loud one that is
+    about as quiet as the dip the span ends in.
+    """
+    if not spans:
+        return 0
+    loudness = _loudness(window)[:(spans[-1][1] // 2 - _FRAME) // _HOP + 1]
+    loud = np.flatnonzero(loudness > loudness.max() - _DIP_DB)[-1]
+    quiet = loudness[loud:] <= loudness[-1] + _OVER_DB
+    return int((loud + np.argmax(quiet)) * _HOP + _FRAME) * 2
 
 
 def silence(audio: bytes, spans: Sequence[Tuple[int, int]]) -> bytes:
