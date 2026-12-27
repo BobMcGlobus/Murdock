@@ -25,6 +25,11 @@ the command at, since Silero misses speech far below full scale. And it
 warms Silero, which started cold at the split scored a command said
 straight after the wake word ~0.4 against ~0.8 having heard it all along.
 
+Some satellites (Kiosk Satellite's tablets) send no wake word audio, and
+their command starts with the last of the wake word. That tail is not the
+command: with it counted, a second's pause after the wake word ended the
+run before anything was said (see ``TAIL_SECONDS``).
+
 With a ``VoiceTrack`` (trimming, ``murdock.core.trimming``) it also follows
 who speaks. Once the speaker's own voice was heard, another voice counts
 as silence on a second count: the command would end when the speaker
@@ -35,7 +40,7 @@ was; with ``end_on_other_voice`` the command does end there.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Optional
 
 import numpy as np
@@ -69,6 +74,14 @@ SILENCE_SECONDS_OFFSET = 0.3
 calibrated against its own segmenter; against Silero, whose probabilities
 fall about half a second after the speech does, the same wait is 1.0 s."""
 
+TAIL_SECONDS = 0.45
+"""Without wake word audio, speech that is there from the first moment and
+over by now was the end of the wake word. Measured on a tablet: 0.2-0.3 s.
+A command said without a pause goes on for longer, and counts from here."""
+
+TAIL_START_SECONDS = 0.05
+"""How soon that speech has to start: the satellite was in the middle of it."""
+
 MIN_SILENCE_SECONDS = 0.3
 MAX_SILENCE_SECONDS = 5.0
 
@@ -90,6 +103,16 @@ class EndOfSpeech:
     """The longest a command may be, matching Home Assistant's segmenter."""
     no_speech_seconds: float = 8.0
     """With no speech by then, nothing was said."""
+    tail_seconds: float = 0.0
+    """Until when speech from the first moment on may be the wake word's
+    tail; 0 where there can be none."""
+
+
+def is_wake_tail(segments, tail_seconds: float = TAIL_SECONDS) -> bool:
+    """Whether all the speech there was, ``[start, end]`` in seconds from the
+    split, can be the end of the wake word."""
+    return bool(segments) and segments[0][0] < TAIL_START_SECONDS \
+        and segments[-1][1] <= tail_seconds + 1e-9
 
 
 def for_silence_seconds(silence_seconds: float) -> EndOfSpeech:
@@ -227,7 +250,8 @@ class Endpointer:
                 self.speech_seconds += seconds
                 self._run += seconds
                 if self.speech_started_at is None:
-                    if self.speech_seconds >= settings.speech_seconds - 1e-9:
+                    if self.speech_seconds >= settings.speech_seconds - 1e-9 and \
+                            not is_wake_tail(self.segments, settings.tail_seconds):
                         self.speech_started_at = self.elapsed
                 elif self._run >= settings.resume_seconds - 1e-9:
                     self.silence_seconds = 0.0
@@ -239,6 +263,8 @@ class Endpointer:
                         if self.voice_ended_at is None and self.voice is not None:
                             self.voice_ended_at = self.elapsed
                         return self._end("silence")
+                elif is_wake_tail(self.segments, settings.tail_seconds):
+                    self.speech_seconds = 0.0
             if self._count_voice(seconds):
                 return self._end("other_voice")
         return False
@@ -297,9 +323,13 @@ def endpointer_for(
     # to the most gain there is, and warm Silero on nothing.
     if not _recorded(wake):
         wake = b""
+    if settings is None:
+        settings = for_silence_seconds(silence_seconds)
+        if not wake:
+            settings = replace(settings, tail_seconds=TAIL_SECONDS)
     gains = [vad_gain(pcm) for pcm in (wake, command_head) if pcm]
     return Endpointer(
-        detector, chunk_bytes, settings or for_silence_seconds(silence_seconds),
+        detector, chunk_bytes, settings,
         gain=max(gains, default=1.0), warm=wake,
         voice=voice, end_on_other_voice=end_on_other_voice,
     )
@@ -319,9 +349,11 @@ __all__ = [
     "EndOfSpeech",
     "Endpointer",
     "GAIN_WINDOW_MS",
+    "TAIL_SECONDS",
     "WAKE_SECONDS",
     "amplify",
     "endpointer_for",
     "for_silence_seconds",
+    "is_wake_tail",
     "vad_gain",
 ]

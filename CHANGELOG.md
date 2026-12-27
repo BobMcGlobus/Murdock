@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### A pause after the wake word no longer loses the command on tablets
+
+Kiosk Satellite sends no wake word audio, and its command starts with the last
+0.2 to 0.3 seconds of the wake word. Murdock took that for the start of the
+command, so about a second's pause after the wake word ended the run before
+anything was said. In runs without wake word audio, speech that is there from
+the first moment and over within 0.45 seconds no longer counts. A command said
+straight after the wake word still does, however short.
+
+If nothing else is said, "Give up after silence" now drops such a run too,
+rather than passing on what speech-to-text makes of the wake word's end.
+Satellites that send the wake word audio behave as before.
+
 ### Short commands recognised by a clear lead
 
 A short command sits further from its speaker's voiceprint than a long

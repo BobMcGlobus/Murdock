@@ -14,10 +14,10 @@ from test_whisper_detect import _room_tone, whispered
 from wyoming_murdock.handler import MurdockHandler
 
 
-def _handler(speech_seconds, *, floor=0.2):
+def _handler(speech_seconds, *, floor=0.2, segments=(), wake_audio=None):
     class _VAD:
         def analyze_pcm(self, pcm):
-            return SimpleNamespace(speech_seconds=speech_seconds)
+            return SimpleNamespace(speech_seconds=speech_seconds, segments=list(segments))
 
     closed = []
 
@@ -25,6 +25,7 @@ def _handler(speech_seconds, *, floor=0.2):
         _session_id="s1",
         _no_speech=False,
         _audio_rate=16000, _audio_width=2, _audio_channels=1,
+        _wake_turn=None if wake_audio is None else SimpleNamespace(wake_audio=wake_audio),
         context=SimpleNamespace(
             vad=_VAD(),
             get_silence_abort_floor=lambda: floor,
@@ -42,6 +43,7 @@ def _handler(speech_seconds, *, floor=0.2):
 
     fake._close_upstream = _close
     fake._after_chime, fake._whispered = _after_chime, _whispered
+    fake._only_wake_tail = lambda *a: MurdockHandler._only_wake_tail(fake, *a)
     return fake, closed
 
 
@@ -63,6 +65,34 @@ def test_drawing_breath_never_costs_the_turn():
     fake, _ = _handler(0.5)
     _probe(fake)
     assert fake._no_speech is False
+
+
+@pytest.mark.parametrize("segments, wake_audio, seconds, dropped", [
+    ([(0.0, 0.26)], None, 3.0, True),              # a tablet: the wake word's tail
+    ([(0.0, 0.26)], b"", 3.0, True),               # its run found, without wake word audio
+    ([(0.0, 0.26)], b"\x01\x00", 3.0, False),      # the wake word came apart from it
+    ([(0.0, 0.26)], None, 1.0, False),             # may still be a short command
+    ([(0.4, 0.66)], None, 3.0, False),             # said after the wake word
+    ([(0.0, 0.26), (1.5, 1.8)], None, 3.0, False),
+])
+def test_the_wake_words_tail_is_no_command(segments, wake_audio, seconds, dropped):
+    fake, _ = _handler(sum(b - a for a, b in segments), segments=segments,
+                       wake_audio=wake_audio)
+    _probe(fake, seconds)
+    assert fake._no_speech is dropped
+
+
+@pytest.mark.parametrize("seconds, nothing", [(8.0, True), (1.3, False)])
+def test_a_run_over_before_the_probe_is_judged_the_same(seconds, nothing):
+    fake, _ = _handler(0.26, segments=[(0.0, 0.26)])
+    fake._silence_probed, fake._abort_after_sec = False, 10.0
+
+    async def _stt_copy(audio):
+        return audio
+
+    fake._stt_copy = _stt_copy
+    audio = b"\x00" * int(seconds * 32000)
+    assert asyncio.run(MurdockHandler._nothing_said(fake, audio)) is nothing
 
 
 def test_the_floor_is_configurable():

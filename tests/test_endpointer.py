@@ -14,6 +14,7 @@ from wyoming_murdock.endpointer import (
     amplify,
     endpointer_for,
     for_silence_seconds,
+    is_wake_tail,
     vad_gain,
 )
 
@@ -138,6 +139,70 @@ _MODEL =Path(__file__).resolve().parent.parent / "models" / "silero_vad.onnx"
 
 
 @pytest.mark.skipif(not _MODEL.exists(), reason="Silero VAD model not downloaded")
+# --- the wake word's tail, where a satellite sends no wake word audio ----------
+
+
+def _no_wake(probabilities, wake=b"") -> Endpointer:
+    endpointer = endpointer_for(
+        lambda: (_Script(probabilities), _CHUNK), 0.7, wake, _tone(0.5, -30))
+    endpointer.process(b"\x00" * _CHUNK * len(probabilities))
+    return endpointer
+
+
+_TAIL = [0.9] * 8                                         # 0.26 s, as measured
+
+
+@pytest.mark.parametrize("tail", [_TAIL, [0.0] + _TAIL, [0.9] * 3 + [0.1] + [0.9] * 6],
+                         ids=["from the start", "a chunk later", "in two pieces"])
+def test_a_pause_after_the_wake_word_does_not_end_the_run(tail):
+    before = len(tail) + 60                               # almost 2 s of pause
+    endpointer = _no_wake(tail + [0.1] * 60 + [0.9] * 30 + [0.1] * 40)
+    assert endpointer.speech_started_at == pytest.approx((before + 7) * _SECONDS)
+    assert endpointer.reason == "silence"
+    assert endpointer.ended_at == pytest.approx((before + 30 + 32) * _SECONDS)
+
+
+def test_a_command_right_after_the_wake_word_counts():
+    endpointer = _no_wake([0.9] * 25 + [0.1] * 40)
+    assert endpointer.speech_started_at == pytest.approx(15 * _SECONDS)   # past 0.45 s
+    assert endpointer.ended_at == pytest.approx((25 + 32) * _SECONDS)
+
+
+def test_a_short_word_that_does_not_start_at_once_is_a_command():
+    endpointer = _no_wake([0.1] * 4 + _TAIL + [0.1] * 40)
+    assert endpointer.reason == "silence"
+    assert endpointer.ended_at == pytest.approx((4 + 8 + 32) * _SECONDS)
+
+
+def test_nothing_but_the_tail_is_nothing_said():
+    endpointer = _no_wake(_TAIL + [0.1] * 300)
+    assert (endpointer.reason, endpointer.speech_started_at) == ("no_speech", None)
+
+
+def test_with_wake_word_audio_a_short_word_still_ends_the_run():
+    wake = _tone(1.2, -30)
+    warm = len(wake) // _CHUNK
+    script = [0.9] * warm + [0.9] * 14 + [0.1] * 40       # 0.45 s, 0.2 s of it settling
+    endpointer = _no_wake(script, wake)
+    assert endpointer.settings.tail_seconds == 0
+    assert endpointer.reason == "silence"
+
+
+def test_settings_of_their_own_know_no_tail():
+    endpointer = endpointer_for(lambda: (_Script(_TAIL + [0.1] * 40), _CHUNK), 0.7, b"",
+                                _tone(0.5, -30), settings=EndOfSpeech())
+    endpointer.process(b"\x00" * _CHUNK * 48)
+    assert endpointer.reason == "silence"
+
+
+def test_what_can_be_the_tail():
+    assert is_wake_tail([[0.0, 0.26]]) and is_wake_tail([(0.032, 0.1), (0.13, 0.3)])
+    assert not is_wake_tail([])
+    assert not is_wake_tail([[0.1, 0.3]])                 # starts on its own
+    assert not is_wake_tail([[0.0, 0.6]])                 # goes on
+    assert not is_wake_tail([[0.0, 0.26], [1.0, 1.6]])    # and then a command
+
+
 def test_silero_streams_keep_their_own_state():
     from murdock.core.vad import SileroVAD
 

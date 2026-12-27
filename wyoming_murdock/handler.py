@@ -77,6 +77,7 @@ from murdock.core.recognition_log import (
     OUTCOME_UNKNOWN_FORWARDED,
 )
 
+from .endpointer import is_wake_tail
 from .wake_training import KIND_VOICE
 
 _LOGGER = logging.getLogger("murdock.wyoming.handler")
@@ -167,6 +168,10 @@ _DELIVERY_WARN_PCT = 80.0
 #: the audio may be patchy and the user is still waiting for a response
 #: from the satellite.
 _SILENCE_ABORT_MIN_DELIVERY = 0.7
+
+#: How much of a run there has to be before its only speech, right at the
+#: start, is put down to the wake word: a command that short is over by then.
+_TAIL_PROBE_SECONDS = 2.5
 
 #: To look for a whisper after the chime, the chime is looked for in at least
 #: this much of the command. The chime window can be set shorter than the
@@ -860,7 +865,9 @@ class MurdockHandler(AsyncEventHandler):
             _LOGGER.debug("[%s] Speech check failed", self._session_id, exc_info=True)
             return False
         floor = self.context.get_silence_abort_floor()
-        if result.speech_seconds > floor:
+        if result.speech_seconds > floor and not self._only_wake_tail(
+            result, len(audio_16k) / 32000
+        ):
             return False
         if await self._whispered(await self._after_chime(audio_16k)):
             return False
@@ -1250,10 +1257,13 @@ class MurdockHandler(AsyncEventHandler):
             _LOGGER.debug("[%s] Silence probe failed", sid, exc_info=True)
             return
         floor = self.context.get_silence_abort_floor()
-        if result.speech_seconds > floor:
+        speech = result.speech_seconds
+        if self._only_wake_tail(result, len(audio_16k) / 32000):
+            speech = 0.0
+        if speech > floor:
             _LOGGER.debug(
                 "[%s] Silence probe: %.2fs of speech — carrying on",
-                sid, result.speech_seconds,
+                sid, speech,
             )
             return
         if await self._whispered(await self._after_chime(audio_16k)):
@@ -1266,6 +1276,18 @@ class MurdockHandler(AsyncEventHandler):
             sid, len(audio_16k) / (16000 * 2), result.speech_seconds, floor,
         )
         await self._close_upstream(send_stop=False)
+
+    def _only_wake_tail(self, result, seconds: float) -> bool:
+        """Whether the only speech so far is the end of the wake word, which
+        satellites without wake word audio send as the command's start.
+
+        Not where the wake word came apart from the command, and not early
+        on: a run with nothing but a short word in it has ended by then.
+        """
+        turn = self._wake_turn
+        if seconds < _TAIL_PROBE_SECONDS or (turn is not None and turn.wake_audio):
+            return False
+        return is_wake_tail(result.segments)
 
     def _needs_final_event(self, result) -> bool:
         """Whether a match must be announced again after the full check.
