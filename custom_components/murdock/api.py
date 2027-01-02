@@ -114,13 +114,21 @@ class MurdockApiClient:
 
     async def memory_context(
         self, *, satellite_id: str | None, user_id: str | None,
-        agent: str, agent_name: str,
+        agent: str, agent_name: str, on_behalf_of: str | None = None,
     ) -> dict[str, Any]:
         """The memory block for an agent's prompt, and its tools."""
         return await self._request(
             "POST", "/api/memory/context", timeout=_PROMPT_TIMEOUT,
             json={"satellite_id": satellite_id, "user_id": user_id,
-                  "agent": agent, "agent_name": agent_name},
+                  "agent": agent, "agent_name": agent_name,
+                  "on_behalf_of": on_behalf_of},
+        )
+
+    async def who(self, *, satellite_id: str | None, user_id: str | None) -> dict[str, Any]:
+        """Who is talking, if Murdock is sure enough for personal things."""
+        return await self._request(
+            "POST", "/api/memory/who", timeout=_PROMPT_TIMEOUT,
+            json={"satellite_id": satellite_id, "user_id": user_id},
         )
 
     async def memory_tool(

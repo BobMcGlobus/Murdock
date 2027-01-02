@@ -28,5 +28,13 @@
         }
       }
     }
+  },
+  "services": {
+    "who_is_speaking": {
+      "service": "mdi:account-question"
+    },
+    "act_for": {
+      "service": "mdi:account-arrow-right"
+    }
   }
 }

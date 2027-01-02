@@ -17,15 +17,17 @@ looking something up do. Learning from conversations runs later, in
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from murdock.core import board
 from murdock.core.db import get_setting, set_setting
 from murdock.core.memory_store import (
-    ACTIVE, CHARACTER, LEARNED, MAX_ENTRIES, NOTE, SKILL, STYLE, TOLD,
+    ACTIVE, CHARACTER, LEARNED, MAX_ENTRIES, NOTE, SKILL, STYLE, SUGGESTED, TOLD,
     Entry, MemoryFull, MemoryStore, search,
 )
 
@@ -50,6 +52,11 @@ STRICTNESS = range(0, 5)
 DEFAULT_STRICTNESS = 2
 
 LEARNING = ("off", "suggest", "auto")
+
+#: How often a day the memory is looked through: at night, and in the afternoon.
+CARE_TIMES = (1, 2)
+#: Suggestions somebody turned down, so they are not made again.
+MAX_REFUSED = 20
 
 #: A learned skill nobody used for this long leaves the prompt. ``recall``
 #: still finds it, which brings it back.
@@ -252,11 +259,17 @@ class Memory:
         Home Assistant prefers."""
         return self._get("ai_task", "")
 
+    @property
+    def care_times(self) -> int:
+        return 2 if self._get("care_times", "1") == "2" else 1
+
     def configure(
         self, *, enabled: Optional[bool] = None, strictness: Optional[int] = None,
         size: Optional[str] = None, learning: Optional[str] = None,
-        ai_task: Optional[str] = None,
+        ai_task: Optional[str] = None, care_times: Optional[int] = None,
     ) -> None:
+        if care_times is not None and care_times not in CARE_TIMES:
+            raise ValueError("care_times")
         if strictness is not None and strictness not in STRICTNESS:
             raise ValueError("strictness")
         if size is not None and size not in SIZES:
@@ -273,11 +286,29 @@ class Memory:
             self._set("learning", learning)
         if ai_task is not None:
             self._set("ai_task", ai_task)
+        if care_times is not None:
+            self._set("care_times", str(care_times))
         if enabled is False or learning == "off":
             # Kept only to learn from.
             turns = self.store.turns()
             if turns:
                 self.store.drop_turns(turns[-1]["id"])
+
+    def refused(self) -> List[Dict[str, Any]]:
+        try:
+            return json.loads(self._get("refused", "[]"))
+        except ValueError:
+            return []
+
+    def refuse(self, entry_id: int) -> bool:
+        """Discard a suggestion, and remember not to make it again."""
+        entry = self.store.get(entry_id)
+        if entry is None or entry.state != SUGGESTED or entry.deleted_at:
+            return False
+        self._set("refused", json.dumps(
+            [*self.refused(), {"speaker_id": entry.speaker_id, "text": entry.text}][-MAX_REFUSED:],
+            ensure_ascii=False))
+        return self.store.erase(entry_id)
 
     # --- Who is talking ----------------------------------------------------------
 
@@ -310,30 +341,48 @@ class Memory:
 
     def context(
         self, *, satellite_id: Optional[str] = None, user_id: Optional[str] = None,
-        agent: str = "default", agent_name: str = "",
+        agent: str = "default", agent_name: str = "", on_behalf_of: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """What an agent gets at the start of a conversation."""
+        """What an agent gets at the start of a conversation.
+
+        ``on_behalf_of`` names a person who ordered something earlier, like a
+        reminder that is due now. Nobody is talking: the agent can read their
+        notes, but there is nobody to learn from or to write for.
+        """
         if not self.enabled:
             return {"enabled": False}
-        self.store.saw_agent(agent, agent_name or agent)
-        who = self.who(satellite_id, user_id)
-        tools = [_RECALL]
-        if who.private or who.may_change_household:
-            tools = [_REMEMBER, _RECALL, _FORGET]
-        if who.may_change_household:
-            tools.append(_SAVE_SKILL)
+        self.store.saw_agent(agent, agent_name)
+        errand = on_behalf_of is not None
+        if errand:
+            person = self.ctx.speakers.get_speaker_by_name(on_behalf_of)
+            who = self._person(person.id if person else None)
+        else:
+            who = self.who(satellite_id, user_id)
+        tools, messages = [_RECALL], ""
+        if not errand:
+            if who.private or who.may_change_household:
+                tools = [_REMEMBER, _RECALL, _FORGET]
+            if who.may_change_household:
+                tools.append(_SAVE_SKILL)
+            messages, more = self.ctx.board.offer(agent, who)
+            tools += more
+        prompt = self.prompt(
+            who, agent, locked=bool(satellite_id) and who.speaker is None, saving=not errand)
         return {
             "enabled": True,
             "speaker_id": who.speaker.id if who.speaker else None,
             # The speaker line says "unknown" here, and would contradict the notes.
             "guessed": who.speaker.name if who.guessed else None,
             # A guess is good enough to answer, not to learn about somebody.
-            "learning": self.learning != "off" and who.private and not who.guessed,
-            "prompt": self.prompt(who, agent, locked=bool(satellite_id) and who.speaker is None),
+            "learning": (self.learning != "off" and who.private and not who.guessed
+                         and not errand),
+            "prompt": f"{prompt}\n{messages}" if messages else prompt,
             "tools": tools,
         }
 
-    def prompt(self, who: Who, agent: str, *, locked: bool = False) -> str:
+    def prompt(
+        self, who: Who, agent: str, *, locked: bool = False, saving: bool = True,
+    ) -> str:
         """The memory block. Character and manners always fit; notes share
         what is left, and the rest can be looked up."""
         def numbered(entries: List[Entry]) -> List[str]:
@@ -355,7 +404,7 @@ class Memory:
             parts += [f"- [{e.id}] {e.title}: {e.cue}" if e.cue else f"- [{e.id}] {e.title}"
                       for e in skills]
         rules = [_RULES]
-        if who.private or who.may_change_household:
+        if saving and (who.private or who.may_change_household):
             rules.append(_RULES_SAVING)
         if locked:
             rules.append(_RULES_LOCKED)
@@ -396,6 +445,8 @@ class Memory:
             return {"error": "Das Gedächtnis ist ausgeschaltet."}
         who = self._person(speaker_id)
         try:
+            if tool in board.TOOLS:
+                return self.ctx.board.call(tool, args, who=who, agent=agent)
             if tool == "remember":
                 return self._remember(who, agent, args)
             if tool == "recall":

@@ -33,6 +33,9 @@
         <symbol id="i-text" viewBox="0 0 24 24"><path d="M5 4.8h14A1.2 1.2 0 0 1 20.2 6v9a1.2 1.2 0 0 1-1.2 1.2h-7l-4.4 3.6v-3.6H5A1.2 1.2 0 0 1 3.8 15V6A1.2 1.2 0 0 1 5 4.8z"/><path d="M7.8 8.8h8.4M7.8 12.2h5.4"/></symbol>
         <symbol id="i-voice" viewBox="0 0 24 24"><circle cx="9.5" cy="8.4" r="3.4"/><path d="M3.4 19.4c.5-3.4 2.9-5.4 6.1-5.4s5.6 2 6.1 5.4"/><path d="M16.2 6.2c1.2 1.3 1.2 3.1 0 4.4M18.9 4.2c2.4 2.6 2.4 5.8 0 8.4"/></symbol>
         <symbol id="i-memory" viewBox="0 0 24 24"><path d="M6.4 4.2h11.2a.9.9 0 0 1 .9.9v14.7L12 15.9l-6.5 3.9V5.1a.9.9 0 0 1 .9-.9z"/><path d="M9 8.4h6M9 11.6h3.6"/></symbol>
+        <symbol id="i-mail" viewBox="0 0 24 24"><path d="M5 5.8h14A1.2 1.2 0 0 1 20.2 7v10a1.2 1.2 0 0 1-1.2 1.2H5A1.2 1.2 0 0 1 3.8 17V7A1.2 1.2 0 0 1 5 5.8z"/><path d="m4.4 7.2 7.6 5.8 7.6-5.8"/></symbol>
+        <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3.6 12.4h4l2.2-6 4 11.6 2.4-5.6h4.2"/></symbol>
+        <symbol id="i-spark" viewBox="0 0 24 24"><path d="M10.6 5.2c.9 4.4 2.9 6.4 7.2 7.2-4.3.8-6.3 2.8-7.2 7.2-.9-4.4-2.9-6.4-7.2-7.2 4.3-.8 6.3-2.8 7.2-7.2z"/><path d="M18.4 3.6v4.2M16.3 5.7h4.2"/></symbol>
         <symbol id="i-house" viewBox="0 0 24 24"><path d="M12 3.8 20.2 12H18v7.2H6V12H3.8z"/><circle cx="12" cy="12.6" r="1.5"/><path d="M12 14.1v5.1"/></symbol>
         <symbol id="i-archive" viewBox="0 0 24 24"><path d="M4 5h16v4H4z"/><path d="M5.4 9v9.6a.9.9 0 0 0 .9.9h11.4a.9.9 0 0 0 .9-.9V9"/><path d="M9.8 13h4.4"/></symbol>
         <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7.5h8.2M17 7.5h3M4 16.5h3M11.8 16.5H20"/><circle cx="14.6" cy="7.5" r="2.4"/><circle cx="9.4" cy="16.5" r="2.4"/></symbol>
@@ -367,6 +370,30 @@
                             <span class="entry-main">
                                 <span class="entry-title" data-i18n="more.memory">Memory</span>
                                 <span class="entry-sub" data-i18n="more.memory_sub">What the assistants remember</span>
+                            </span>
+                            <span class="entry-trail"><svg class="icon" aria-hidden="true"><use href="#i-next"></use></svg></span>
+                        </a>
+                        <a class="entry" href="#more/board" data-menu="board">
+                            <span class="entry-lead"><svg class="icon" aria-hidden="true"><use href="#i-mail"></use></svg></span>
+                            <span class="entry-main">
+                                <span class="entry-title" data-i18n="more.board">Messages</span>
+                                <span class="entry-sub" data-i18n="more.board_sub">What the assistants tell each other</span>
+                            </span>
+                            <span class="entry-trail"><svg class="icon" aria-hidden="true"><use href="#i-next"></use></svg></span>
+                        </a>
+                        <a class="entry" href="#more/checkup" data-menu="checkup">
+                            <span class="entry-lead"><svg class="icon" aria-hidden="true"><use href="#i-pulse"></use></svg></span>
+                            <span class="entry-main">
+                                <span class="entry-title" data-i18n="more.checkup">Health check</span>
+                                <span class="entry-sub" data-i18n="more.checkup_sub">How well everything runs</span>
+                            </span>
+                            <span class="entry-trail"><svg class="icon" aria-hidden="true"><use href="#i-next"></use></svg></span>
+                        </a>
+                        <a class="entry" href="#more/ai" data-menu="ai">
+                            <span class="entry-lead"><svg class="icon" aria-hidden="true"><use href="#i-spark"></use></svg></span>
+                            <span class="entry-main">
+                                <span class="entry-title" data-i18n="more.ai">Internal AI</span>
+                                <span class="entry-sub" data-i18n="more.ai_sub">Memory, health check</span>
                             </span>
                             <span class="entry-trail"><svg class="icon" aria-hidden="true"><use href="#i-next"></use></svg></span>
                         </a>
@@ -960,16 +987,19 @@
                                     <option value="suggest" data-i18n="mem.learn_suggest">Ask me first</option>
                                     <option value="off" data-i18n="mem.learn_off">Only what is said out loud</option>
                                 </select>
-                                <small class="meta" data-i18n="mem.learn_hint">At night, an AI task in Home Assistant reads the conversations of the people switched on above and adds notes, manners, skills and character. For that they go to the service the task runs on, and are deleted here afterwards. What you typed in or said yourself is never changed.</small>
+                                <small class="meta" data-i18n="mem.learn_hint">An AI reads the new conversations of the people switched on above, adds notes, manners, skills and character, and tidies up what is there. For that, conversations and notes go to the service it runs on; the conversations are deleted here afterwards. What you typed in or said yourself only changes if you agree to a suggestion.</small>
                             </label>
                             <div id="mem-learn-more">
                                 <label>
-                                    <span data-i18n="mem.task">AI task</span>
-                                    <select id="mem-task"></select>
-                                    <small class="meta" id="mem-task-hint"></small>
+                                    <span data-i18n="mem.care">How often</span>
+                                    <select id="mem-care">
+                                        <option value="1" data-i18n="mem.care_1">Once a day, at night</option>
+                                        <option value="2" data-i18n="mem.care_2">Twice a day, at night and in the afternoon</option>
+                                    </select>
+                                    <small class="meta"><span id="mem-ai"></span> <a href="#more/ai" data-i18n="mem.ai_change">Change</a></small>
                                 </label>
                                 <div class="row">
-                                    <button type="button" class="secondary" id="mem-learn-now" data-i18n="mem.learn_now">Learn now</button>
+                                    <button type="button" class="secondary" id="mem-learn-now" data-i18n="mem.learn_now">Go through it now</button>
                                     <span class="meta" id="mem-learn-status"></span>
                                 </div>
                             </div>
@@ -1009,6 +1039,136 @@
                             <div id="mem-accounts"></div>
                             <div id="mem-deleted"></div>
                         </details>
+                    </div>
+
+                    <div class="sub" data-sub="board" id="board">
+                        <header class="page-head">
+                            <a class="back" href="#more" data-i18n-aria="nav.back" aria-label="Back"><svg class="icon" aria-hidden="true"><use href="#i-back"></use></svg></a>
+                            <h1 data-i18n="more.board">Messages</h1>
+                        </header>
+                        <p class="lead" data-i18n="board.lead">Assistants leave messages here for each other, and for whoever looks after your Home Assistant. Say, a wish for an automation.</p>
+                        <div class="card">
+                            <label class="switch">
+                                <input type="checkbox" id="board-enabled">
+                                <span data-i18n="board.enable">Let the assistants leave messages</span>
+                                <small class="meta" data-i18n="board.enable_hint">They can do so when somebody who lives here talks to them and was recognised.</small>
+                            </label>
+                            <label class="board-on">
+                                <span data-i18n="board.maintainer">Who looks after your Home Assistant</span>
+                                <input type="text" id="board-maintainer" maxlength="40" autocomplete="off">
+                                <small class="meta" data-i18n="board.maintainer_hint">Under this name the assistants know whom to pass wishes and faults on to.</small>
+                            </label>
+                        </div>
+                        <div class="card">
+                            <h2 data-i18n="board.open">Open</h2>
+                            <div class="entries" id="board-open"></div>
+                        </div>
+                        <form class="card board-on" id="board-write">
+                            <h2 data-i18n="board.write">Leave a message</h2>
+                            <div class="row">
+                                <select name="recipient" class="roomy" data-i18n-aria="board.to" aria-label="For"></select>
+                                <select name="speaker_id" data-i18n-aria="board.ears" aria-label="Who may hear it"></select>
+                            </div>
+                            <textarea name="text" rows="2" maxlength="400" required data-i18n-ph="board.text" placeholder="Message" data-i18n-aria="board.text" aria-label="Message"></textarea>
+                            <small class="meta" data-i18n="board.write_hint">An assistant gets it the next time somebody talks to it, and sees it for three days.</small>
+                            <div class="row"><button type="submit" data-i18n="board.leave">Leave it</button></div>
+                        </form>
+                        <details class="card advanced" id="board-done" hidden>
+                            <summary data-i18n="board.done">Done</summary>
+                            <p class="meta" data-i18n="board.done_hint">Deleted after 30 days.</p>
+                            <div id="board-closed"></div>
+                        </details>
+                    </div>
+
+                    <div class="sub" data-sub="checkup" id="checkup">
+                        <header class="page-head">
+                            <a class="back" href="#more" data-i18n-aria="nav.back" aria-label="Back"><svg class="icon" aria-hidden="true"><use href="#i-back"></use></svg></a>
+                            <h1 data-i18n="more.checkup">Health check</h1>
+                        </header>
+                        <p class="lead" data-i18n="check.lead">Once a day, Murdock looks at how well everything runs: false alarms, commands that went missing, waiting times, and whether voices are recognised.</p>
+                        <div class="card" id="check-latest"></div>
+                        <div class="card">
+                            <label>
+                                <span data-i18n="check.mode">What to check</span>
+                                <select id="check-mode">
+                                    <option value="figures" data-i18n="check.mode_figures">Figures only, without any AI</option>
+                                    <option value="words" data-i18n="check.mode_words">Figures, and the internal AI sums them up</option>
+                                    <option value="off" data-i18n="check.mode_off">Nothing</option>
+                                </select>
+                                <small class="meta" data-i18n="check.mode_hint">The AI only gets the figures, never what was said.</small>
+                            </label>
+                            <div class="row">
+                                <button type="button" class="secondary" id="check-now" data-i18n="check.now">Check now</button>
+                                <span class="meta" id="check-status"></span>
+                            </div>
+                        </div>
+                        <details class="card advanced" id="check-older" hidden>
+                            <summary data-i18n="check.older">Earlier reports</summary>
+                            <div id="check-older-list"></div>
+                        </details>
+                    </div>
+
+                    <div class="sub" data-sub="ai" id="ai">
+                        <header class="page-head">
+                            <a class="back" href="#more" data-i18n-aria="nav.back" aria-label="Back"><svg class="icon" aria-hidden="true"><use href="#i-back"></use></svg></a>
+                            <h1 data-i18n="more.ai">Internal AI</h1>
+                        </header>
+                        <p class="lead" data-i18n="ai.lead">Murdock itself uses an AI to look after the memory and to sum up the health check. Your voice assistants keep their own. A small, cheap model is enough.</p>
+                        <div class="card">
+                            <h2 data-i18n="ai.connection">Connection</h2>
+                            <label>
+                                <span data-i18n="ai.source">Where it runs</span>
+                                <select id="ai-source">
+                                    <option value="homeassistant" data-i18n="ai.source_ha">An AI task in Home Assistant</option>
+                                    <option value="api" data-i18n="ai.source_api">Directly at a service</option>
+                                </select>
+                                <small class="meta" data-i18n="ai.privacy">When it looks after the memory, the service gets conversations and notes of the people switched on there. For the health check it only gets figures.</small>
+                            </label>
+                            <label id="ai-ha">
+                                <span data-i18n="mem.task">AI task</span>
+                                <select id="mem-task"></select>
+                                <small class="meta" id="mem-task-hint"></small>
+                            </label>
+                            <form id="ai-api">
+                                <label>
+                                    <span data-i18n="ai.provider">Service</span>
+                                    <select id="ai-provider"></select>
+                                </label>
+                                <label>
+                                    <span data-i18n="ai.url">Address</span>
+                                    <input type="url" name="base_url" required maxlength="300" placeholder="https://…/v1" spellcheck="false" autocomplete="off">
+                                    <small class="meta" data-i18n="ai.url_hint">Anything that speaks the OpenAI format works, also on your own network.</small>
+                                </label>
+                                <label>
+                                    <span data-i18n="ai.model">Model</span>
+                                    <input type="text" name="model" required maxlength="200" spellcheck="false" autocapitalize="off" autocomplete="off">
+                                    <small class="meta" data-i18n="ai.model_hint">Exactly as the service calls it.</small>
+                                </label>
+                                <label>
+                                    <span data-i18n="ai.key">API key</span>
+                                    <input type="password" name="api_key" maxlength="500" autocomplete="off">
+                                    <small class="meta" id="ai-key-hint"></small>
+                                </label>
+                                <div class="row">
+                                    <button type="submit" data-i18n="ai.save">Save and test</button>
+                                    <button type="button" class="secondary" id="ai-key-clear" data-i18n="ai.key_clear">Delete the key</button>
+                                </div>
+                            </form>
+                            <div class="row" id="ai-test-row">
+                                <button type="button" class="secondary" id="ai-test" data-i18n="ai.test">Test</button>
+                            </div>
+                            <p class="meta" id="ai-feedback" role="status"></p>
+                        </div>
+                        <div class="card">
+                            <h2 data-i18n="ai.usage">Usage</h2>
+                            <p id="ai-used"></p>
+                            <p class="meta" id="ai-last"></p>
+                            <label>
+                                <span data-i18n="ai.limit">Most tokens in 24 hours</span>
+                                <input type="number" id="ai-limit" min="0" max="10000000" step="1000" inputmode="numeric">
+                                <small class="meta" data-i18n="ai.limit_hint">After that, Murdock waits until there is room again. Your voice assistants are not affected.</small>
+                            </label>
+                        </div>
                     </div>
 
                     <div class="sub" data-sub="homeassistant" data-fold>

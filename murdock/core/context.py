@@ -92,6 +92,9 @@ class AppContext:
     heard: dict = field(default_factory=dict)
     _memory: "Optional[object]" = None
     _learner: "Optional[object]" = None
+    _ai: "Optional[object]" = None
+    _board: "Optional[object]" = None
+    _health: "Optional[object]" = None
 
     def __post_init__(self) -> None:
         if self.quiet is None:
@@ -1214,6 +1217,33 @@ class AppContext:
 
             self._learner = Learner(self)
         return self._learner
+
+    @property
+    def ai(self):
+        """The language model for Murdock's own work."""
+        if self._ai is None:
+            from .ai import InternalAI
+
+            self._ai = InternalAI(self)
+        return self._ai
+
+    @property
+    def board(self):
+        """Messages between the assistants and whoever looks after them."""
+        if self._board is None:
+            from .board import Board
+
+            self._board = Board(self)
+        return self._board
+
+    @property
+    def health(self):
+        """The daily look at how well everything works."""
+        if self._health is None:
+            from .health import HealthCheck
+
+            self._health = HealthCheck(self)
+        return self._health
 
     async def is_tv_playing(self, satellite_id: Optional[str] = None) -> bool:
         """Return True if a TV is playing in the relevant room.

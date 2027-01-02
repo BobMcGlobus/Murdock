@@ -524,8 +524,16 @@ class MurdockCoordinator:
             tuple((a.kind, a.original, a.alternative) for a in state.ambiguities),
         )
 
+    async def async_who(self, device_id: str | None, user_id: str | None) -> dict[str, Any]:
+        """Who is talking, by the same rules as for the memory. Raises
+        :class:`MurdockApiError` when Murdock does not answer."""
+        satellite = self._satellite_at(device_id)
+        return await self.api.who(
+            satellite_id=satellite, user_id=None if satellite else user_id)
+
     async def async_memory(
-        self, device_id: str | None, user_id: str | None, agent: str, agent_name: str
+        self, device_id: str | None, user_id: str | None, agent: str, agent_name: str,
+        on_behalf_of: str | None = None,
     ) -> dict[str, Any] | None:
         """What an agent gets from Murdock's memory; None when Murdock did
         not answer.
@@ -541,7 +549,7 @@ class MurdockCoordinator:
         try:
             return await self.api.memory_context(
                 satellite_id=satellite, user_id=None if satellite else user_id,
-                agent=agent, agent_name=agent_name,
+                agent=agent, agent_name=agent_name, on_behalf_of=on_behalf_of,
             )
         except MurdockApiError as exc:
             _LOGGER.debug("No memory for this conversation: %s", exc)

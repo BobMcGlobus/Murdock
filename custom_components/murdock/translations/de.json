@@ -105,5 +105,27 @@
         "name": "Flüstern"
       }
     }
+  },
+  "services": {
+    "who_is_speaking": {
+      "name": "Wer spricht",
+      "description": "Gibt zurück, wer an einem Satelliten spricht, wenn Murdock für Persönliches sicher genug ist. Wie sicher das sein muss, steht in Murdock unter Mehr → Gedächtnis.",
+      "fields": {
+        "device_id": {
+          "name": "Gerät",
+          "description": "Der Satellit. Ohne Angabe zählt das Home-Assistant-Konto, das die Aktion ausgelöst hat."
+        }
+      }
+    },
+    "act_for": {
+      "name": "Für jemanden handeln",
+      "description": "Legt fest, für wen das nächste Gespräch in dieser Automation oder diesem Skript ist. Der Assistent kann dann die Notizen dieser Person lesen, obwohl niemand spricht.",
+      "fields": {
+        "speaker": {
+          "name": "Person",
+          "description": "Der Name, wie er in Murdock unter Personen steht."
+        }
+      }
+    }
   }
 }

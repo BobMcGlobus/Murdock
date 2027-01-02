@@ -128,6 +128,10 @@ cluster, and tag the sample later.
 - **Speaker health** — per-sample drift from the centroid, age, and a
   quality trend (newest vs. oldest samples), with drifted samples
   flagged for pruning.
+- **Health check** — once a day, what stands out against the week before:
+  false alarms, lost commands, slow services, voices that are not recognised.
+- **Message board** — assistants leave each other messages and pass wishes on
+  to whoever looks after Home Assistant, also an agent using the API.
 - **Satellite tagging** — samples remember which satellite recorded
   them; the UI calls it by its room in Home Assistant.
 - **Backup/restore** — ZIP export of all speakers, samples and
@@ -340,6 +344,9 @@ What it adds over MQTT alone:
 - per-satellite **speaker sensors** with confidence, margin and weight
 - `async_get_speaker(hass, device_id=…)` for other integrations, so
   speaker attribution never has to travel through the model
+- two **actions**: `murdock.who_is_speaking` tells automations and other
+  integrations who is talking, and `murdock.act_for` gives the next
+  conversation of an automation the notes of one person
 
 ### Memory
 
@@ -360,12 +367,14 @@ person who wants it. The agent needs the *Murdock* LLM API in its options.
   passwords, PINs and account numbers are refused.
 - **Guests** (roles `Freund` and `Fremd`) cannot change household notes,
   character or skills.
-- **Learning** needs an [AI task](https://www.home-assistant.io/integrations/ai_task/)
-  entity in Home Assistant. It reads conversations of recognised people who
-  switched their memory on, at most once a night or after twelve exchanges.
+- **Learning** needs the internal AI: a service you connect under *More →
+  Internal AI*, or an [AI task](https://www.home-assistant.io/integrations/ai_task/)
+  in Home Assistant. It reads conversations of recognised people who switched
+  their memory on and tidies up, once or twice a day or after twelve exchanges.
   They are kept in Murdock until then, for seven days at most.
 - **Where it goes**: entries are stored in Murdock's database. What lands in
-  the prompt or the AI task goes to the service behind your agent.
+  the prompt goes to the service behind your agent, what is learned from goes
+  to the internal AI.
 - **Typing instead of talking**: a Home Assistant account linked to a person
   counts as that person, except at a satellite, where only the voice does.
 
@@ -462,7 +471,10 @@ public.
 │   │   ├── unknown_cluster.py    # Greedy cosine clustering of unknowns
 │   │   ├── memory.py             # What assistants remember, and who hears it
 │   │   ├── memory_store.py       # Notes, manners, character, skills
-│   │   ├── memory_learning.py    # Learning from conversations via an AI task
+│   │   ├── memory_learning.py    # Learning from conversations, tidying up
+│   │   ├── ai.py                 # The AI behind it: a service or an AI task
+│   │   ├── health.py             # Daily health check
+│   │   ├── board.py              # Messages between the assistants
 │   │   ├── sample_quality.py     # Composite quality scoring
 │   │   ├── liveness.py           # Spectral liveness heuristic
 │   │   ├── extraction.py         # Adaptive target-speaker region extraction

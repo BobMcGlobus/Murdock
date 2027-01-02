@@ -1594,7 +1594,8 @@ button.chip-x {
 }
 
 /* A note is read, not recognised by its first words. */
-#memory .entry-title {
+#memory .entry-title,
+#board .entry-title {
     white-space: pre-line;
     overflow-wrap: anywhere;
     font-weight: 450;
@@ -1602,6 +1603,45 @@ button.chip-x {
 
 #memory .entry-title b {
     font-weight: 600;
+}
+
+/* What the health check found, each with its dot. */
+.findings {
+    display: grid;
+    gap: 8px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.findings li {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 10px;
+    overflow-wrap: anywhere;
+}
+
+.findings .state {
+    position: static;
+    margin-top: 0.3em;
+    border: 0;
+    width: 9px;
+    height: 9px;
+}
+
+.report > * + * {
+    margin-top: 12px;
+}
+
+.report + .report {
+    margin-top: 16px;
+    padding-top: 14px;
+    border-top: 1px solid var(--line);
+}
+
+#board .advanced > * + *,
+#ai-api > * + * {
+    margin-top: 12px;
 }
 
 .mem-deleted {

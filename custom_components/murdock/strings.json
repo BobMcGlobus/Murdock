@@ -105,5 +105,27 @@
         "name": "Whispering"
       }
     }
+  },
+  "services": {
+    "who_is_speaking": {
+      "name": "Who is speaking",
+      "description": "Returns who is talking at a satellite, if Murdock is sure enough for personal things. How sure it has to be is set in Murdock under More → Memory.",
+      "fields": {
+        "device_id": {
+          "name": "Device",
+          "description": "The satellite. Without one, the Home Assistant account that started this counts."
+        }
+      }
+    },
+    "act_for": {
+      "name": "Act for somebody",
+      "description": "Says for whom the next conversation in this automation or script is. The assistant can then read that person's notes, although nobody is talking.",
+      "fields": {
+        "speaker": {
+          "name": "Person",
+          "description": "The name, as in Murdock under People."
+        }
+      }
+    }
   }
 }

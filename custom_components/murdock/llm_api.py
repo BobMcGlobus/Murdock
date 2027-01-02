@@ -24,6 +24,7 @@ from .const import DOMAIN
 from .conversations import Conversations, Exchange, Told
 from .memory import MemoryTool
 from .selection import pick_coordinator
+from .services import ordered_by
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -186,12 +187,14 @@ class MurdockLLMApi(llm.API):
         agent_id = getattr(llm_context, "agent_id", None)
         agent = agent_id or "default"
         memory = None
+        # Somebody at a device speaks for themselves.
+        errand = None if device_id else ordered_by(self.hass, llm_context.context)
         if coordinator is not None:
             state = self.hass.states.get(agent_id) if agent_id else None
             memory = await coordinator.async_memory(
                 device_id,
                 llm_context.context.user_id if llm_context.context else None,
-                agent, state.name if state else "",
+                agent, state.name if state else "", on_behalf_of=errand,
             )
         known = memory if memory and memory.get("enabled") else {}
         prompt = build_api_prompt(coordinator, llm_context, known.get("guessed"))
@@ -202,8 +205,9 @@ class MurdockLLMApi(llm.API):
         if (log := _current_chat_log()) is not None:
             self.conversations.told(log.conversation_id, Told(
                 device_id, agent_id,
-                # Without an answer from Murdock the next turn tries again.
-                heard=heard if memory is not None else None,
+                # Without an answer from Murdock the next turn tries again. What
+                # was for an errand does not stay for whoever comes next.
+                heard=heard if memory is not None and errand is None else None,
                 speaker_id=known.get("speaker_id"),
                 learn=bool(known.get("learning")),
             ))

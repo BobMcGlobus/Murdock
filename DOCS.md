@@ -105,14 +105,13 @@ Your assistants can remember things: about a person, about the household, how
 somebody wants to be talked to, and how to do something that comes up again.
 It is off until you switch it on.
 
-1. Update the Murdock integration in Home Assistant to 0.6.0 or newer and
+1. Update the Murdock integration in Home Assistant to 0.7.0 or newer and
    restart Home Assistant.
 2. In the assistant's options, enable the **Murdock** LLM API.
 3. In Murdock, open **More → Memory**, switch it on, and switch on each person
    who wants to be remembered.
-4. To let it learn by itself, add an **AI task** to your AI service under
-   *Settings → Devices & services*. Without one, assistants only remember what
-   they are asked to.
+4. To let it learn by itself, set up the internal AI (see below). Without
+   one, assistants only remember what they are asked to.
 
 Then just say "Remember that I don't like coriander", "What do you know about
 me?" or "Forget that".
@@ -120,6 +119,45 @@ me?" or "Forget that".
 The slider decides how sure Murdock must be of a voice before the assistant
 gets to see personal notes. A voice is not a lock: don't store anything a
 guest must never hear.
+
+## Internal AI
+
+Murdock uses an AI for its own work: once or twice a day it goes through the
+memory, and it can sum up the health check. There are two ways, both under
+**More → Internal AI**:
+
+- an **AI task** in Home Assistant. Add one to your AI service under
+  *Settings → Devices & services*.
+- **directly at a service** that speaks the OpenAI format. Enter its address,
+  the model and your API key, then tap "Save and test". A small, cheap model
+  is enough.
+
+Conversations and notes of the people switched on under Memory go to that
+service. The limit for 24 hours stops Murdock's own requests only.
+
+## Health check
+
+Once a day, from seven in the morning, Murdock looks at the last 24 hours and
+says what stands out. The report is under **More → Health check**, and the home
+page shows whether there is something to look at. By default it only counts,
+without any AI.
+
+## Messages
+
+Under **More → Messages** you can let the assistants leave messages: for each
+other, and for whoever looks after your Home Assistant. "Tell Claude that I
+want an automation for the blinds" then ends up on the board. Another agent
+reads it with the API token from More → Home Assistant:
+
+| Request | What it does |
+|---|---|
+| `GET /api/board?recipient=maintainer&open=true` | what is waiting for it |
+| `POST /api/board/{id}/close` with `{"answer": "…"}` | done, with an answer if it likes |
+| `POST /api/board` with `{"recipient": "conversation.…", "text": "…"}` | a message for an assistant |
+
+That token allows everything in Murdock, so only give it to an agent you trust.
+It should take a message for what it is, a wish somebody spoke, and ask you
+before it changes anything.
 
 ## Voice Support app (experimental)
 

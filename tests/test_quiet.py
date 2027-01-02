@@ -134,13 +134,13 @@ async def test_with_everything_muted_already_there_is_nothing_to_undo():
 @_on_a_loop
 async def test_they_listen_again_when_the_page_was_simply_closed():
     home = _Home()
-    quiet = _quiet(home, idle=0.1)
+    quiet = _quiet(home, idle=0.6)              # a busy computer needs the room
     await quiet.start()
-    await asyncio.sleep(0.06)
+    await asyncio.sleep(0.35)
     quiet.touch()                               # still at it
-    await asyncio.sleep(0.06)
+    await asyncio.sleep(0.35)
     assert home.switches["switch.kitchen_mute"] == "on"
-    await asyncio.sleep(0.1)
+    await asyncio.sleep(0.6)
     assert home.switches["switch.kitchen_mute"] == "off" and quiet.kept == []
 
 

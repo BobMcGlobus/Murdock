@@ -13,9 +13,11 @@ import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import llm
+from homeassistant.helpers.typing import ConfigType
 
 from .const import (
     CONF_BASE_URL,
@@ -25,9 +27,12 @@ from .const import (
 )
 from .coordinator import MurdockCoordinator
 from .llm_api import MurdockLLMApi
+from .services import async_register_services
 from .vocabulary import VocabularyMirror
 
 _LOGGER = logging.getLogger(__name__)
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.SENSOR]
 
@@ -64,6 +69,12 @@ def _async_release_llm_api(hass: HomeAssistant) -> None:
     unregister = hass.data.pop(_LLM_API_UNREGISTER, None)
     if unregister is not None:
         unregister()
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Set up what does not depend on an entry."""
+    async_register_services(hass)
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

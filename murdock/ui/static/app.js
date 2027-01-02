@@ -244,6 +244,9 @@ function loadMore(part = "") {
     if (lastSub === "wake") loadWake();
     if (lastSub === "log") loadRecStats();
     if (lastSub === "memory") loadMemory();
+    if (lastSub === "ai") loadAi();
+    if (lastSub === "checkup") loadCheckup();
+    if (lastSub === "board") loadBoard();
 }
 
 document.addEventListener("click", (ev) => {
@@ -340,7 +343,7 @@ function renderTiles(status, review) {
 }
 
 // What each service last said about itself. Grey where nobody can tell yet.
-function renderServices(status, stt, stats, wake) {
+function renderServices(status, stt, stats, wake, checkup) {
     const rows = [];
     const main = stt && stt.services.find((s) => s.id === stt.roles.main);
     const seen = main && stats && stats[main.name];
@@ -371,6 +374,15 @@ function renderServices(status, stt, stats, wake) {
             : collected ? { state: "off", sub: t("home.wake_collects", { words: collected }) }
             : { state: "warn", sub: t("home.wake_none") }),
     });
+    const report = checkup && checkup.reports[0];
+    const n = report ? report.findings.length : 0;
+    rows.push({
+        href: "#more/checkup", lead: "pulse", title: t("more.checkup"),
+        ...(checkup && checkup.mode === "off" ? { state: "off", sub: t("check.home_off") }
+            : !report ? { state: "off", sub: t("check.home_none") }
+            : { state: report.findings.some((f) => f.level === "warn") ? "warn" : "ok",
+                sub: n > 1 ? t("check.home_some", { n }) : t(n ? "check.home_one" : "check.home_ok") }),
+    });
     $("#home-services").innerHTML = rows
         .map((r) => linkRow({ ...r, sub: escapeHtml(r.sub), wraps: r.state === "warn" })).join("");
 }
@@ -378,15 +390,15 @@ function renderServices(status, stt, stats, wake) {
 async function loadHome() {
     const optional = (path) => api(path).catch(() => null);
     try {
-        const [log, status, review, stt, stats, wake] = await Promise.all([
+        const [log, status, review, stt, stats, wake, checkup] = await Promise.all([
             api("/api/recognition?limit=20"), api("/api/status"), loadReviewCount(),
             optional("/api/stt-services"), optional("/api/stt-services/stats?days=7"),
-            optional("/api/wake/cascade"),
+            optional("/api/wake/cascade"), optional("/api/checkup"),
         ]);
         renderLast(log.events);
         renderTiles(status, review);
         renderSetup(status);
-        renderServices(status, stt, stats, wake);
+        renderServices(status, stt, stats, wake, checkup);
     } catch (err) {
         setStatus(t("generic.error", { err: err.message }), "err");
     }
@@ -4994,10 +5006,13 @@ async function loadMemory() {
         return;
     }
     renderMemory();
-    if (mem.choices) return;
-    // Only Home Assistant knows these, and it may take a moment.
-    mem.choices = await api("/api/memory/choices").catch(() => null);
-    renderMemoryChoices();
+    await loadMemoryChoices();
+    renderAccounts();
+}
+
+// Only Home Assistant knows these, and it may take a moment.
+async function loadMemoryChoices() {
+    if (!mem.choices) mem.choices = await api("/api/memory/choices").catch(() => null);
 }
 
 // Runs a change, then shows what Murdock made of it.
@@ -5028,10 +5043,14 @@ function renderMemory() {
     renderStrictness();
     $("#mem-learning").value = settings.learning;
     $("#mem-learn-more").hidden = settings.learning === "off";
-    $("#mem-learn-now").disabled = !learning.waiting || learning.running;
+    $("#mem-care").value = settings.care_times;
+    const { source, model } = mem.data.ai;
+    $("#mem-ai").textContent = source === "homeassistant" ? t("mem.ai_ha")
+        : model ? t("mem.ai_api", { model }) : t("mem.ai_unset");
+    $("#mem-learn-now").disabled = !(learning.waiting || learning.untidy) || learning.running;
     $("#mem-learn-status").textContent = learnStatus(learning);
     $("#mem-size").value = settings.size;
-    renderMemoryChoices();
+    renderAccounts();
     renderSuggestions();
     renderMemoryView();
     renderDeleted();
@@ -5047,19 +5066,19 @@ function renderStrictness() {
     });
 }
 
-function learnStatus({ waiting, last }) {
+function learnStatus({ waiting, last, untidy }) {
     const parts = [waiting ? t("mem.waiting", { n: waiting }) : t("mem.waiting_none")];
     if (last && last.error) {
-        parts.push(t("mem.last_failed", { when: formatAgo(last.at), err: last.error }));
+        parts.push(t("mem.last_failed", { when: formatAgo(last.at), err: I18N.serverText(last.error) }));
     } else if (last) {
         const n = Object.values(last.changes || {}).reduce((a, b) => a + b, 0);
         parts.push(t(n ? "mem.last" : "mem.last_none", { when: formatAgo(last.at), n }));
+        if (untidy && !waiting) parts.push(t("mem.untidy"));
     }
     return parts.join(" ");
 }
 
-function renderMemoryChoices() {
-    if (!mem.data) return;
+function renderTasks() {
     const chosen = mem.data.settings.ai_task;
     const tasks = mem.choices ? mem.choices.tasks : [];
     const listed = tasks.some((task) => task.id === chosen) || !chosen
@@ -5071,7 +5090,9 @@ function renderMemoryChoices() {
     const missing = mem.choices && mem.choices.reachable && !tasks.length;
     hint.className = missing ? "meta warn" : "meta";
     hint.textContent = t(missing ? "mem.task_missing" : "mem.task_hint");
+}
 
+function renderAccounts() {
     const users = mem.choices ? mem.choices.users : [];
     $("#mem-accounts").innerHTML = users.length && CACHED_SPEAKERS.length ? `
         <h3>${escapeHtml(t("mem.accounts"))}</h3>
@@ -5246,7 +5267,7 @@ $("#mem-enabled").addEventListener("change", (ev) => saveMemorySetting({ enabled
 $("#mem-strict").addEventListener("input", renderStrictness);
 $("#mem-strict").addEventListener("change", (ev) => saveMemorySetting({ strictness: Number(ev.target.value) }));
 $("#mem-learning").addEventListener("change", (ev) => saveMemorySetting({ learning: ev.target.value }));
-$("#mem-task").addEventListener("change", (ev) => saveMemorySetting({ ai_task: ev.target.value }));
+$("#mem-care").addEventListener("change", (ev) => saveMemorySetting({ care_times: Number(ev.target.value) }));
 $("#mem-size").addEventListener("change", (ev) => saveMemorySetting({ size: ev.target.value }));
 $("#mem-search").addEventListener("input", renderMemoryView);
 $("#mem-view").addEventListener("change", (ev) => {
@@ -5280,7 +5301,7 @@ $("#memory").addEventListener("change", async (ev) => {
             setStatus(t("generic.error", { err: err.message }), "err");
         }
         await loadSpeakers();
-        renderMemoryChoices();
+        renderAccounts();
     }
     if (ev.target.name === "kind") showMemoryForm(ev.target.value);
 });
@@ -5295,7 +5316,7 @@ $("#memory").addEventListener("click", (ev) => {
         changeMemory("/entries/" + d.memPin, memJson("PATCH", { pinned: !entry.pinned }));
     }
     if (d.memDelete) changeMemory("/entries/" + d.memDelete, { method: "DELETE" }, t("mem.deleted_toast"));
-    if (d.memRefuse) changeMemory("/entries/" + d.memRefuse + "?erase=true", { method: "DELETE" });
+    if (d.memRefuse) changeMemory("/entries/" + d.memRefuse + "/refuse", { method: "POST" });
     if (d.memErase && confirm(t("mem.erase_confirm"))) {
         changeMemory("/entries/" + d.memErase + "?erase=true", { method: "DELETE" });
     }
@@ -5323,6 +5344,293 @@ $("#memory").addEventListener("submit", async (ev) => {
     if (what === "person") body.speaker_id = Number(id);
     if (what === "agent") body.agent = id;
     if (await changeMemory("/entries", memJson("POST", body), t("mem.saved"))) hideMemoryForm();
+});
+
+// ── Murdock's own AI ───────────────────────────────────────────────
+
+const AI_SERVICES = {
+    OpenRouter: "https://openrouter.ai/api/v1",
+    OpenAI: "https://api.openai.com/v1",
+    "Google Gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+    Anthropic: "https://api.anthropic.com/v1",
+    Ollama: "http://homeassistant.local:11434/v1",
+};
+const AI_PURPOSES = { "Gedächtnis": "memory", Gesundheitscheck: "check", Test: "test" };
+
+async function loadAi() {
+    try {
+        const [status, memory] = await Promise.all([api("/api/ai"), api("/api/memory")]);
+        mem.data = memory;
+        renderAi(status);
+        fillAiForm(status);
+    } catch (err) {
+        setStatus(t("generic.error", { err: err.message }), "err");
+        return;
+    }
+    renderTasks();
+    await loadMemoryChoices();
+    renderTasks();
+}
+
+function renderAi(status) {
+    const direct = status.source === "api";
+    $("#ai-source").value = status.source;
+    $("#ai-ha").hidden = direct;
+    $("#ai-test-row").hidden = direct;
+    $("#ai-api").hidden = !direct;
+    $("#ai-key-hint").textContent = t(status.key_set ? "ai.key_set" : "ai.key_none");
+    $("#ai-key-clear").hidden = !status.key_set;
+    $("#ai-limit").value = status.daily_tokens;
+    $("#ai-used").textContent = t("ai.used", {
+        tokens: formatNumber(status.tokens_24h), n: status.calls_24h });
+    const last = status.last;
+    const purpose = last && AI_PURPOSES[last.purpose];
+    $("#ai-last").textContent = last ? t(last.error ? "ai.last_failed" : "ai.last", {
+        purpose: purpose ? t("ai.purpose_" + purpose) : last.purpose,
+        when: formatAgo(last.created_at), err: I18N.serverText(last.error),
+    }) : "";
+}
+
+// Only when the page opens and after saving: not over what is being typed.
+function fillAiForm(status) {
+    const form = $("#ai-api");
+    const known = Object.entries(AI_SERVICES).find(([, url]) => url === status.base_url);
+    $("#ai-provider").innerHTML = [...Object.keys(AI_SERVICES), ""]
+        .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name || t("ai.other"))}</option>`).join("");
+    $("#ai-provider").value = known ? known[0] : status.base_url ? "" : "OpenRouter";
+    form.base_url.value = status.base_url || AI_SERVICES.OpenRouter;
+    form.model.value = status.model || "";
+    form.api_key.value = "";
+}
+
+async function saveAi(body) {
+    try {
+        const status = await api("/api/ai/settings", memJson("PATCH", body));
+        renderAi(status);
+        return status;
+    } catch (err) {
+        showAiResult(err.message, "err");
+        return null;
+    }
+}
+
+function showAiResult(text, kind = "") {
+    $("#ai-feedback").className = kind ? "feedback " + kind : "meta";
+    $("#ai-feedback").textContent = text;
+}
+
+async function testAi() {
+    showAiResult(t("ai.testing"));
+    try {
+        const status = await api("/api/ai/test", { method: "POST" });
+        renderAi(status);
+        showAiResult(t("ai.works", { time: formatMs(status.last.ms, 1) }), "ok");
+    } catch (err) {
+        showAiResult(err.message, "err");
+        api("/api/ai").then(renderAi).catch(() => {});
+    }
+}
+
+$("#ai-source").addEventListener("change", (ev) => {
+    showAiResult("");
+    saveAi({ source: ev.target.value });
+});
+$("#ai-provider").addEventListener("change", (ev) => {
+    const field = $("#ai-api").base_url;
+    field.value = AI_SERVICES[ev.target.value] || "";
+    if (!field.value) field.focus();
+});
+$("#ai-limit").addEventListener("change", (ev) => {
+    if (ev.target.value !== "") saveAi({ daily_tokens: Number(ev.target.value) });
+});
+$("#ai-key-clear").addEventListener("click", () => saveAi({ clear_key: true }));
+$("#ai-test").addEventListener("click", testAi);
+$("#ai-api").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const status = await saveAi(Object.fromEntries(new FormData(ev.target)));
+    if (!status) return;
+    fillAiForm(status);
+    await testAi();
+});
+$("#mem-task").addEventListener("change", async (ev) => {
+    showAiResult("");
+    try {
+        await api("/api/memory/settings", memJson("PATCH", { ai_task: ev.target.value }));
+    } catch (err) {
+        showAiResult(err.message, "err");
+    }
+});
+
+// ── The daily health check ─────────────────────────────────────────
+
+async function loadCheckup() {
+    try {
+        renderCheckup(await api("/api/checkup"));
+    } catch (err) {
+        setStatus(t("generic.error", { err: err.message }), "err");
+    }
+}
+
+function renderCheckup({ mode, reports }) {
+    const [latest, ...older] = reports;
+    $("#check-mode").value = mode;
+    $("#check-latest").innerHTML = latest ? renderReport(latest)
+        : `<p class="empty">${escapeHtml(t("check.never"))}</p>`;
+    $("#check-older").hidden = !older.length;
+    $("#check-older-list").innerHTML = older.map(renderReport).join("");
+}
+
+function findingText(f) {
+    const inMs = typeof f.ms === "number";
+    const text = t("health." + f.key, {
+        ...f, ms: formatMs(f.ms, 1), error: I18N.serverText(f.error),
+    });
+    if (!f.usual) return text;
+    return text + " " + t(inMs ? "health.usual_ms" : "health.usual_n", {
+        usual: inMs ? formatMs(f.usual, 1) : formatNumber(f.usual, f.usual < 10 ? 1 : 0),
+    });
+}
+
+function renderReport(r) {
+    const { today, before } = r;
+    const share = (part) => part.commands ? formatPercent(part.recognised / part.commands) : "–";
+    const both = (now, usual) => usual ? t("check.usual", { now, usual }) : now;
+    const wait = (part) => part.answer_ms.p50 === null ? "" : formatMs(part.answer_ms.p50, 1);
+    const rows = [
+        [t("check.commands"), String(today.commands)],
+        [t("check.recognised"), both(share(today), before.commands ? share(before) : "")],
+        [t("check.nothing_said"), String(today.nothing_said)],
+        ...(wait(today) ? [[t("check.answer"), both(wait(today), wait(before))]] : []),
+        ...Object.entries(today.wake_words).map(([word, n]) =>
+            [t("check.word", { word }), t("check.word_sub", n)]),
+    ];
+    const findings = r.findings.map((f) => `<li>
+        <span class="state ${f.level === "warn" ? "warn" : ""}"></span>
+        <span>${escapeHtml(findingText(f))}</span></li>`).join("");
+    return `<div class="report">
+        <h2>${escapeHtml(t("check.title", { when: formatDateTime(r.at) }))}</h2>
+        ${r.summary ? `<p class="mem-steps">${escapeHtml(r.summary)}</p>` : ""}
+        ${r.summary_error ? `<p class="meta">${escapeHtml(t("check.no_words", { err: I18N.serverText(r.summary_error) }))}</p>` : ""}
+        ${findings ? `<ul class="findings">${findings}</ul>`
+            : r.summary ? "" : `<p>${escapeHtml(t("check.fine"))}</p>`}
+        <dl class="facts">${rows.map(([name, value]) =>
+            `<dt>${escapeHtml(name)}</dt><dd>${escapeHtml(value)}</dd>`).join("")}</dl>
+    </div>`;
+}
+
+async function changeCheckup(path, options) {
+    try {
+        renderCheckup(await api("/api/checkup" + path, options));
+    } catch (err) {
+        setStatus(t("generic.error", { err: err.message }), "err");
+    }
+}
+
+$("#check-mode").addEventListener("change", (ev) =>
+    changeCheckup("/settings", memJson("PATCH", { mode: ev.target.value })));
+$("#check-now").addEventListener("click", async (ev) => {
+    ev.target.disabled = true;
+    $("#check-status").textContent = t("check.running");
+    await changeCheckup("/run", { method: "POST" });
+    $("#check-status").textContent = "";
+    ev.target.disabled = false;
+});
+
+// ── The message board ──────────────────────────────────────────────
+
+async function loadBoard() {
+    try {
+        renderBoard(await api("/api/board"));
+    } catch (err) {
+        setStatus(t("generic.error", { err: err.message }), "err");
+    }
+}
+
+function renderBoard({ enabled, maintainer, names, messages }) {
+    const texts = new Map(messages.map((m) => [m.id, m.text]));
+    const nameOf = (id) => id === "user" ? t("board.you") : names[id] || id;
+    const line = (m) => [
+        t("board.from_to", { from: m.sender === "user" ? t("board.you_from") : nameOf(m.sender), to: nameOf(m.recipient) }),
+        m.reply_to && texts.has(m.reply_to) ? t("board.reply_to", { text: texts.get(m.reply_to) }) : "",
+        m.speaker ? t("board.only", { name: m.speaker }) : "",
+        formatAgo(m.created_at),
+    ].filter(Boolean).join(" · ");
+    const open = messages.filter((m) => !m.closed_at);
+    const closed = messages.filter((m) => m.closed_at);
+
+    $("#board-enabled").checked = enabled;
+    $("#board-maintainer").value = maintainer;
+    $$(".board-on").forEach((el) => { el.hidden = !enabled; });
+    $("#board-open").innerHTML = open.map((m) => `<details class="fold">
+        <summary><div class="entry">
+            <span class="entry-main">
+                <span class="entry-title">${escapeHtml(m.text)}</span>
+                <span class="entry-sub">${escapeHtml(line(m))}</span>
+            </span>
+            <span class="entry-trail">${icon("down")}</span>
+        </div></summary>
+        <form class="fold-body" data-board-close="${m.id}">
+            <label><span>${escapeHtml(t("board.answer"))}</span>
+                <textarea name="answer" rows="2" maxlength="400"></textarea></label>
+            <div class="row">
+                <button type="submit">${escapeHtml(t("board.close"))}</button>
+                <button type="button" class="danger" data-board-delete="${m.id}">${escapeHtml(t("board.delete"))}</button>
+            </div>
+        </form>
+    </details>`).join("") || `<p class="empty">${escapeHtml(t("board.none"))}</p>`;
+    $("#board-done").hidden = !closed.length;
+    $("#board-closed").innerHTML = closed.map((m) => `<div class="mem-deleted">
+        <span>${escapeHtml(m.text)}<br><small class="meta">${escapeHtml(line(m))}</small></span>
+        <button type="button" class="icon-btn" data-board-delete="${m.id}" aria-label="${escapeHtml(t("board.delete"))}" title="${escapeHtml(t("board.delete"))}">${icon("trash")}</button>
+    </div>`).join("");
+
+    const form = $("#board-write");
+    const options = (pairs, chosen) => pairs.map(([id, name]) =>
+        `<option value="${escapeHtml(id)}"${String(id) === chosen ? " selected" : ""}>${escapeHtml(name)}</option>`).join("");
+    form.recipient.innerHTML = options(
+        Object.entries(names).filter(([id]) => id !== "user" && id !== "murdock"), form.recipient.value);
+    form.speaker_id.innerHTML = options(
+        [["", t("board.everybody")], ...CACHED_SPEAKERS.map((s) => [s.id, t("board.only", { name: s.name })])],
+        form.speaker_id.value);
+}
+
+async function changeBoard(path, options, done = "") {
+    try {
+        await api("/api/board" + path, options);
+        if (done) setStatus(done, "ok");
+        return true;
+    } catch (err) {
+        setStatus(t("generic.error", { err: err.message }), "err");
+        return false;
+    } finally {
+        await loadBoard();
+    }
+}
+
+$("#board-enabled").addEventListener("change", (ev) =>
+    changeBoard("/settings", memJson("PATCH", { enabled: ev.target.checked })));
+$("#board-maintainer").addEventListener("change", (ev) => {
+    const maintainer = ev.target.value.trim();
+    if (maintainer) changeBoard("/settings", memJson("PATCH", { maintainer }));
+    else loadBoard();
+});
+$("#board").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-board-delete]");
+    if (btn) changeBoard("/" + btn.dataset.boardDelete, { method: "DELETE" });
+});
+$("#board").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const form = ev.target;
+    const body = Object.fromEntries(new FormData(form));
+    if (form.dataset.boardClose) {
+        await changeBoard(`/${form.dataset.boardClose}/close`, memJson("POST", {
+            answer: body.answer.trim() || null, by: "user" }));
+        return;
+    }
+    const left = await changeBoard("", memJson("POST", {
+        ...body, sender: "user", speaker_id: body.speaker_id ? Number(body.speaker_id) : null,
+    }), t("board.left"));
+    if (left) form.text.value = "";
 });
 
 // --- Start ------------------------------------------------------------------

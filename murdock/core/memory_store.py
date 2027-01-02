@@ -422,16 +422,17 @@ class MemoryStore:
                 self.conn.execute("DELETE FROM memory_turns WHERE speaker_id = ?", (speaker_id,))
             self.conn.commit()
 
-    def agents(self) -> Dict[str, str]:
+    def agents(self, seen_since: float = 0.0) -> Dict[str, str]:
         with self._lock:
             return {r["agent"]: r["name"] for r in self.conn.execute(
-                "SELECT agent, name FROM memory_agents ORDER BY seen_at DESC")}
+                "SELECT agent, name FROM memory_agents WHERE seen_at >= ? "
+                "ORDER BY seen_at DESC", (seen_since,))}
 
     def saw_agent(self, agent: str, name: str) -> None:
-        name = one_line(name, 80) or agent
         with self._lock:
             row = self.conn.execute(
                 "SELECT name, seen_at FROM memory_agents WHERE agent = ?", (agent,)).fetchone()
+            name = one_line(name, 80) or (row["name"] if row else agent)
             # Once an hour is enough, this runs at the start of a conversation.
             if row and row["name"] == name and time.time() - row["seen_at"] < 3600:
                 return

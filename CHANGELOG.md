@@ -14,10 +14,11 @@ switch it on under More → Memory, and then per person.
 - **Personal notes follow the voice.** A slider from open to very strict sets
   how sure Murdock must be before it hands them over. Rates for 2-second
   commands are shown next to it.
-- **It grows by itself.** Once a night at most, or after many conversations, a
-  Home Assistant AI task reads the new conversations and proposes up to eight
-  changes. They take effect at once, wait for your approval, or learning is
-  off. What somebody said or typed in is never changed this way.
+- **It grows by itself.** Once or twice a day, or after many conversations, the
+  internal AI (see below) reads the new conversations, tidies up what is there,
+  and proposes up to eight changes. They take effect at once, wait for your
+  approval, or learning is off. What somebody said or typed in only changes if
+  you agree to a suggestion, and what you refused is not suggested again.
 - **Built for speed.** Reading takes no extra round for the agent, and the
   block has a fixed size. Skills are only listed by name until one is needed.
 - Entries can be searched, edited, pinned, deleted and restored for 30 days.
@@ -25,6 +26,42 @@ switch it on under More → Memory, and then per person.
 - Passwords, PINs and account numbers are refused.
 
 Needs version 0.6.0 of the Home Assistant integration.
+
+### An AI for Murdock's own work
+
+Murdock can use a language model directly (More → Internal AI): any service
+that speaks the OpenAI format, such as OpenRouter, OpenAI, Google Gemini,
+Anthropic or Ollama. It looks after the memory and can sum up the health check.
+A small model is enough. Without it, Murdock goes on using an AI task in Home
+Assistant. A limit for 24 hours (50,000 tokens to begin with) keeps the cost
+down. The API key is never shown again, and is deleted when the address changes
+to another service.
+
+### A daily health check
+
+Murdock looks at the last 24 hours once a day, compares them with the seven
+days before, and says what stands out: wake words that went off for nothing or
+were refused by mistake, commands without text, slow or failing speech-to-text,
+lost audio, and satellites where voices are rarely recognised. The report is
+under More → Health check and on the home page. It needs no AI; if you like,
+the internal AI sums it up. It only gets the figures, never what was said.
+
+### A message board for the assistants
+
+Assistants can leave each other messages, and pass wishes on to whoever looks
+after your Home Assistant, which can be another agent using the API (More →
+Messages, off by default). They get the tools `leave_message` and
+`close_message`, see at most three messages for at most three days, and only
+when they fit whoever is talking. Only recognised people who live here can have
+something passed on.
+
+### Other integrations can ask who is speaking
+
+The integration (0.7.0) has two new actions. `murdock.who_is_speaking` says who
+is talking at a satellite, if Murdock is sure enough for personal things.
+`murdock.act_for` gives the next conversation in an automation the notes of one
+person, although nobody is talking. Herold 1.9.0 uses both, so that reminders
+belong to whoever ordered them.
 
 ### The first command after a restart no longer blocks Murdock
 

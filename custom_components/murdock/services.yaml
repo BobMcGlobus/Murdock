@@ -1,0 +1,15 @@
+who_is_speaking:
+  fields:
+    device_id:
+      selector:
+        device:
+          entity:
+            domain: assist_satellite
+
+act_for:
+  fields:
+    speaker:
+      required: true
+      example: Anna
+      selector:
+        text:

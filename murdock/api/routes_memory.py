@@ -29,6 +29,13 @@ class Talking(BaseModel):
     user_id: Optional[str] = Field(default=None, max_length=100)
     agent: str = Field(default="default", max_length=200)
     agent_name: str = Field(default="", max_length=200)
+    # Nobody is talking: the agent does something this person ordered earlier.
+    on_behalf_of: Optional[str] = Field(default=None, max_length=200)
+
+
+class Where(BaseModel):
+    satellite_id: Optional[str] = Field(default=None, max_length=200)
+    user_id: Optional[str] = Field(default=None, max_length=100)
 
 
 class Known(BaseModel):
@@ -55,6 +62,7 @@ class SettingsIn(BaseModel):
     size: Optional[Literal["compact", "normal", "large"]] = None
     learning: Optional[Literal["off", "suggest", "auto"]] = None
     ai_task: Optional[str] = Field(default=None, pattern=r"^(ai_task\.[a-z0-9_]+)?$")
+    care_times: Optional[int] = Field(default=None, ge=1, le=2)
 
 
 class EntryIn(BaseModel):
@@ -91,6 +99,18 @@ async def context(body: Talking, ctx: AppContext = Depends(get_context)):
     return ctx.memory.context(**body.model_dump())
 
 
+@router.post("/who")
+async def who(body: Where, ctx: AppContext = Depends(get_context)):
+    """Who is talking, if that is sure enough for personal things. The same
+    setting decides as for notes, also while the memory is switched off."""
+    found = ctx.memory.who(body.satellite_id, body.user_id)
+    return {
+        "speaker_id": found.speaker.id if found.speaker else None,
+        "speaker": found.speaker.name if found.speaker else None,
+        "resident": found.may_change_household,
+    }
+
+
 @router.post("/tool")
 async def tool(body: ToolCall, ctx: AppContext = Depends(get_context)):
     return ctx.memory.call(body.tool, body.args, speaker_id=body.speaker_id, agent=body.agent)
@@ -113,6 +133,7 @@ async def overview(ctx: AppContext = Depends(get_context)):
         "settings": {
             "enabled": memory.enabled, "strictness": memory.strictness, "size": memory.size,
             "learning": memory.learning, "ai_task": memory.ai_task,
+            "care_times": memory.care_times,
         },
         "people": [
             {"id": s.id, "name": s.name, "enabled": on.get(s.id, False),
@@ -124,7 +145,8 @@ async def overview(ctx: AppContext = Depends(get_context)):
         "deleted": [e.as_dict() for e in reversed(store.entries(deleted=True))][:50],
         "limits": {"text": MAX_TEXT, "title": MAX_TITLE, "cue": MAX_CUE,
                    "entries": MAX_ENTRIES, "sizes": SIZES},
-        "learning": ctx.learner.status(),
+        "learning": {**ctx.learner.status(), "untidy": ctx.learner.untidy()},
+        "ai": {"source": ctx.ai.source, "model": ctx.ai.status()["model"]},
     }
 
 
@@ -191,6 +213,14 @@ async def accept(entry_id: int, ctx: AppContext = Depends(get_context)):
     return _or_refuse(lambda: ctx.memory.store.accept(entry_id))
 
 
+@router.post("/entries/{entry_id}/refuse")
+async def refuse(entry_id: int, ctx: AppContext = Depends(get_context)):
+    """Discard a suggestion for good; it is not made again."""
+    if not ctx.memory.refuse(entry_id):
+        raise HTTPException(status_code=404, detail="no such suggestion")
+    return {"ok": True}
+
+
 @router.post("/character/move")
 async def move_character(body: MoveIn, ctx: AppContext = Depends(get_context)):
     """Hand a character over, for an assistant that got another model."""
@@ -201,7 +231,7 @@ async def move_character(body: MoveIn, ctx: AppContext = Depends(get_context)):
 
 @router.post("/learn")
 async def learn(ctx: AppContext = Depends(get_context)):
-    """Read the waiting conversations now instead of at night."""
+    """Look through the memory now instead of at night."""
     if not ctx.memory.enabled or ctx.memory.learning == "off":
         raise HTTPException(status_code=409, detail="learning is switched off")
     try:
