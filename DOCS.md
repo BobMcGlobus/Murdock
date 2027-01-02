@@ -150,9 +150,8 @@ actions:
 ## Internal AI
 
 Murdock uses an AI for its own work: once or twice a day it goes through the
-memory, prepares the briefing, and can sum up the health check. There are two
-ways, both under
-**More → Internal AI**:
+memory, prepares the briefing, looks for hearing mistakes, and can sum up the
+health check. There are two ways, both under **More → Internal AI**:
 
 - an **AI task** in Home Assistant. Add one to your AI service under
   *Settings → Devices & services*.
@@ -161,7 +160,19 @@ ways, both under
   is enough.
 
 Conversations and notes of the people switched on under Memory go to that
-service, and for the briefing the state of the house and what you added there. The limit for 24 hours stops Murdock's own requests only.
+service, and for the briefing the state of the house and what you added there.
+The search for hearing mistakes sends the commands of the last four weeks,
+without those of recognised guests, and the names of your devices. The limit
+for 24 hours stops Murdock's own requests only.
+
+## Hearing mistakes
+
+If speech-to-text gets the same thing wrong every time, a line in the
+correction list (**More → Speech to text → Improve the text**) puts it right.
+**Find hearing mistakes** on the same page has the internal AI look for such
+lines, when you tap the button or once a week at night. You see each proposal
+with the commands it would have changed, and accept or refuse it. It needs at
+least 15 commands from the last four weeks.
 
 ## Health check
 

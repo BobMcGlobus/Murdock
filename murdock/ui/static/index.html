@@ -747,6 +747,20 @@
                             </form>
                             <div id="stt-feedback" class="feedback"></div>
                         </div>
+                        <div class="card" id="hear-card">
+                            <h2 data-i18n="hear.title">Find hearing mistakes</h2>
+                            <p class="meta"><span data-i18n="hear.hint">The internal AI looks for what speech-to-text keeps getting wrong, and proposes corrections. You decide on each of them. For that, its service gets the commands of the last four weeks, without those of recognised guests, and the names of your devices.</span> <a href="#more/ai" data-i18n="mem.ai_change">Change</a></p>
+                            <div class="entries" id="hear-list"></div>
+                            <div class="row">
+                                <button type="button" class="secondary" id="hear-run" data-i18n="hear.run">Look now</button>
+                                <span class="meta" id="hear-status"></span>
+                            </div>
+                            <label class="switch">
+                                <input type="checkbox" id="hear-weekly">
+                                <span data-i18n="hear.weekly">Look once a week</span>
+                                <small class="meta" data-i18n="hear.weekly_hint">At night. The home page tells you when there is something to decide.</small>
+                            </label>
+                        </div>
                     </div>
 
                     <div class="sub" data-sub="recognition" data-fold>
@@ -1198,7 +1212,7 @@
                                     <option value="homeassistant" data-i18n="ai.source_ha">An AI task in Home Assistant</option>
                                     <option value="api" data-i18n="ai.source_api">Directly at a service</option>
                                 </select>
-                                <small class="meta" data-i18n="ai.privacy">When it looks after the memory, the service gets conversations and notes of the people switched on there. For the briefing it gets the state of the house and what you added there. For the health check it only gets figures.</small>
+                                <small class="meta" data-i18n="ai.privacy">When it looks after the memory, the service gets conversations and notes of the people switched on there. For the briefing it gets the state of the house and what you added there. To find hearing mistakes it gets the commands of the last four weeks. For the health check it only gets figures.</small>
                             </label>
                             <label id="ai-ha">
                                 <span data-i18n="mem.task">AI task</span>

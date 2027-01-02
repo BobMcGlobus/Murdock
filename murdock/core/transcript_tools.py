@@ -119,7 +119,8 @@ def apply_correction_dictionary_ex(
     for wrong, right, mode in entries:
         pattern = re.compile(r"\b" + re.escape(wrong) + r"\b", re.IGNORECASE)
         if mode == MODE_REPLACE:
-            clean = pattern.sub(right, clean)
+            # As it stands: a backslash in the rule is no regex syntax.
+            clean = pattern.sub(lambda _: right, clean)
             continue
         # Annotate: collect one hint per distinct matched spelling.
         seen: set = set()

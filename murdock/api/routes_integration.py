@@ -352,21 +352,7 @@ async def promote_canonicalizer_hit(
     if not original or not replacement:
         raise HTTPException(status_code=400, detail="original and replacement required")
 
-    line = f"{original} -> {replacement}"
-    existing = ctx.get_stt_dictionary()
-    lines = [ln for ln in existing.splitlines()]
-    if not any(ln.strip() == line for ln in lines):
-        if lines and lines[-1].strip():
-            lines.append(line)
-        elif lines:
-            lines[-1] = line
-        else:
-            lines = [line]
-        ctx.set_stt_dictionary("\n".join(lines))
-        # Enable the tier — a promoted rule that never runs is a trap.
-        if not ctx.get_enable_stt_dictionary():
-            ctx.set_enable_stt_dictionary(True)
-            _LOGGER.info("Correction dictionary enabled by rule promotion")
+    ctx.add_correction(original, replacement)
     try:
         from murdock.core.canonicalizer_hits import CanonicalizerHits
 

@@ -96,6 +96,7 @@ class AppContext:
     _board: "Optional[object]" = None
     _health: "Optional[object]" = None
     _briefing: "Optional[object]" = None
+    _hearing: "Optional[object]" = None
 
     def __post_init__(self) -> None:
         if self.quiet is None:
@@ -1247,6 +1248,15 @@ class AppContext:
         return self._briefing
 
     @property
+    def hearing(self):
+        """Mistakes that speech-to-text keeps making."""
+        if self._hearing is None:
+            from .hearing import Hearing
+
+            self._hearing = Hearing(self)
+        return self._hearing
+
+    @property
     def health(self):
         """The daily look at how well everything works."""
         if self._health is None:
@@ -1805,6 +1815,17 @@ class AppContext:
 
     def set_stt_dictionary(self, value: str) -> None:
         set_setting(self.db, "stt_dictionary", value or "")
+
+    def add_correction(self, wrong: str, right: str) -> None:
+        """Put a rule into the correction list, and switch the list on: a
+        rule somebody agreed to and that never runs is a trap."""
+        line = f"{wrong} -> {right}"
+        lines = self.get_stt_dictionary().rstrip().splitlines()
+        if line not in (known.strip() for known in lines):
+            self.set_stt_dictionary("\n".join([*lines, line]))
+        if not self.get_enable_stt_dictionary():
+            self.set_enable_stt_dictionary(True)
+            _LOGGER.info("Correction list switched on for a new rule")
 
     def get_dictionary_entries(self) -> list:
         """Parsed dictionary entries; empty when the tier is disabled."""

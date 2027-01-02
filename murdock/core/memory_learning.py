@@ -18,12 +18,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 import time
 from collections import Counter
 from datetime import date
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+from murdock.core.ai import listed
 from murdock.core.board import MAINTAINER, MURDOCK
 from murdock.core.memory import GUEST_ROLES, looks_secret
 from murdock.core.memory_store import (
@@ -71,9 +71,9 @@ es keine oder eine, höchstens {max_changes}.
 Arten:
 - note: dauerhafte Angabe über eine Person (person angeben)
 - home: dauerhafte Angabe für alle im Haushalt, nichts Persönliches
-- style: wie eine Person angesprochen werden will (person angeben)
-- character: ein Zug im Auftreten eines Assistenten (assistant angeben), der sich aus den \
-Reaktionen auf ihn ergibt
+- style: wie eine Person angesprochen werden will, etwa kürzer oder per Sie (person angeben)
+- character: ein Zug im Auftreten eines Assistenten (assistant angeben), der bei allen gut \
+ankommt. Was nur eine Person will, ist style
 - skill: ein Vorgehen, das wieder gebraucht wird, etwa nach einer Korrektur (name, when, text), \
 nichts Persönliches{wishes}
 Was ein Gast sagt, ergibt nur note und style.
@@ -261,10 +261,12 @@ class Learner:
         residents = not talked or bool(talked & living_here)
         done: Counter = Counter()
         per_owner: Counter = Counter()
-        for change in _changes(answer)[:MAX_CHANGES]:
+        for change in listed(answer, "changes")[:MAX_CHANGES]:
             if change.get("kind") not in ("note", "style") and not residents:
                 continue
             try:
+                if not change.get("kind"):
+                    change = {**change, "kind": self._kind_of(int(change["id"]))}
                 if change["kind"] == WISH:
                     what = self._pass_on(change, people, living_here)
                 else:
@@ -275,6 +277,13 @@ class Learner:
             if what:
                 done[what] += 1
         return dict(done)
+
+    def _kind_of(self, number: int) -> Optional[str]:
+        """A model that only wants an entry gone may give nothing but its id."""
+        entry = next((e for e in self._cared_for() if e.id == number), None)
+        if entry is None:
+            return None
+        return "home" if entry.kind == NOTE and entry.speaker_id is None else entry.kind
 
     def _pass_on(
         self, change: Dict[str, Any], people: Dict[str, int], living_here: "set[int]",
@@ -370,20 +379,3 @@ def _that_fit(turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             break
         chosen.append(turn)
     return chosen
-
-
-def _changes(answer: Any) -> List[Dict[str, Any]]:
-    """The list of changes in a model's answer, which may come in a code
-    block or with a sentence around it."""
-    if isinstance(answer, str):
-        found = re.search(r"\{.*\}", answer, re.DOTALL)
-        if not found:
-            raise ValueError("the AI did not answer with JSON")
-        try:
-            answer = json.loads(found.group())
-        except ValueError as exc:
-            raise ValueError("the AI did not answer with JSON") from exc
-    changes = answer.get("changes") if isinstance(answer, dict) else None
-    if not isinstance(changes, list):
-        raise ValueError("the AI did not answer with a list of changes")
-    return [c for c in changes if isinstance(c, dict)]

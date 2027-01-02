@@ -14,13 +14,14 @@ recognise, and a speaker is useless if nothing reaches Home Assistant.
 from __future__ import annotations
 
 import time
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from murdock import __version__
 from murdock.core.context import AppContext
+from murdock.core.memory_store import SUGGESTED
 
 from .deps import get_context
 
@@ -51,6 +52,8 @@ class StatusOut(BaseModel):
     matches_24h: int = 0
     unknown_24h: int = 0
     last_event_at: Optional[float] = None
+    #: Proposals somebody has to decide on, by where they are shown.
+    suggestions: Dict[str, int] = {}
     setup: List[SetupStep] = []
     setup_complete: bool = False
 
@@ -119,6 +122,9 @@ async def status(ctx: AppContext = Depends(get_context)):
         matches_24h=matches,
         unknown_24h=unknown,
         last_event_at=last_at,
+        suggestions={
+            "memory": len(ctx.memory.store.entries(state=SUGGESTED)) if ctx.memory.enabled else 0,
+            "hearing": len(ctx.hearing.open())},
         setup=setup,
         setup_complete=all(s.done for s in setup),
     )

@@ -132,6 +132,17 @@ def test_a_line_ends_with_the_first_of_its_facts(house):
     assert not house.briefing.lines(now + 2 * bm.GOOD_FOR_AT_MOST)
 
 
+def test_tomorrow_only_means_tomorrow_until_midnight(house):
+    now = time.time()
+    later = (datetime.now() + timedelta(hours=40)).isoformat(" ", "minutes")
+    house.house = [fact("Müllabfuhr", "calendar", until=now + 60 * 3600)]
+    prepare(house, [line("Die Biotonne wird morgen geleert.", 1, until=later),
+                    line("Am Morgen kommt die Müllabfuhr.", 1, until=later)])
+    tomorrow, morning = (entry["until"] for entry in house.briefing.lines())
+    assert datetime.fromtimestamp(tomorrow).strftime("%H:%M") == "00:00"
+    assert now < tomorrow < morning
+
+
 def test_the_ai_is_only_asked_again_when_something_changed(house):
     prepare(house, [line("Regen ab 15:00.", 2)])
     assert prepare(house)["asked"] == 0 and offered(house)
@@ -185,6 +196,25 @@ def test_a_person_who_is_gone_takes_their_sources_along(house):
     house.briefing.set_source(CALENDAR, str(house.ben.id))
     house.speakers.delete_speaker(house.ben.id)
     assert house.briefing.sources == {}
+
+
+def test_a_backup_gives_a_calendar_back_to_the_same_person(house, client):
+    house.briefing.set_source(CALENDAR, str(house.anna.id))
+    house.briefing.set_source("calendar.ben", str(house.ben.id))
+    house.briefing.set_source(LIST, "home")
+    prepare(house, [line("Regen.", 1)])
+    archive = client.get("/api/backup").content
+    for name in ("Anna", "Ben"):
+        house.speakers.delete_speaker(house.speakers.get_speaker_by_name(name).id)
+    done = client.post("/api/backup/restore", files={"file": ("b.zip", archive)}).json()
+    assert done["ok"] and not done["errors"], done
+    now = {name: str(house.speakers.get_speaker_by_name(name).id) for name in ("Anna", "Ben")}
+    assert str(house.anna.id) not in now.values()
+    assert house.briefing.sources == {CALENDAR: now["Anna"], "calendar.ben": now["Ben"], LIST: "home"}
+    assert house.briefing.lines() == []
+
+    house.briefing.restored({})         # a backup that does not say who was who
+    assert house.briefing.sources == {LIST: "home"}
 
 
 def test_it_works_without_the_memory_and_the_room_is_a_switch_of_its_own(house):

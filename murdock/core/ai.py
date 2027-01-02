@@ -1,7 +1,7 @@
 """Murdock's own AI: a small language model for work nobody is waiting for.
 
-Looking after the memory and explaining the health check need a model now and
-then. It is either a Home Assistant AI task or any service with OpenAI's chat
+Looking after the memory, the briefing, hearing mistakes and the health check
+need a model now and then. It is either a Home Assistant AI task or any service with OpenAI's chat
 API, which OpenRouter, OpenAI, Google, Ollama and most others speak.
 
 Every request is counted. Once the last 24 hours have used up the limit, the
@@ -11,10 +11,12 @@ requests themselves are never stored, only how large they were.
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 import time
 from threading import RLock
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
 import httpx
@@ -50,6 +52,22 @@ CREATE TABLE IF NOT EXISTS ai_calls (
 
 class LimitReached(RuntimeError):
     """The last 24 hours used up what was allowed."""
+
+
+def listed(answer: Any, key: str) -> List[Dict[str, Any]]:
+    """The list ``key`` in an answer that should be ``{key: [{…}, …]}``,
+    which may come in a code block or with a sentence around it. Raises
+    ``RuntimeError`` where there is none."""
+    if isinstance(answer, str):
+        found = re.search(r"\{.*\}", answer, re.DOTALL)
+        try:
+            answer = json.loads(found.group()) if found else None
+        except ValueError:
+            answer = None
+    items = answer.get(key) if isinstance(answer, dict) else None
+    if not isinstance(items, list):
+        raise RuntimeError(f"the AI did not answer with a list of {key}")
+    return [item for item in items if isinstance(item, dict)]
 
 
 def _roughly(text: str) -> int:

@@ -60,6 +60,8 @@ cluster, and tag the sample later.
   are kept before verification — so a background voice no longer drags
   the embedding into "unknown". A fast-path skips single-region clips
   entirely, so the common case adds only one cheap VAD pass.
+- **Finds hearing mistakes (opt-in)** — the internal AI proposes lines for
+  the correction list, each tried on your own commands before you see it.
 - **Liveness heuristic** — spectral rolloff / crest factor / HF ratio
   label samples as "likely live" or "likely TV".
 - **Early reject (opt-in)** — after ~1.5 s of clean voice, sessions
@@ -495,6 +497,7 @@ public.
 │   │   ├── memory_store.py       # Notes, manners, character, skills
 │   │   ├── memory_learning.py    # Learning from conversations, tidying up
 │   │   ├── briefing.py           # What the assistants know about the house
+│   │   ├── hearing.py            # Proposals for the correction list
 │   │   ├── ai.py                 # The AI behind it: a service or an AI task
 │   │   ├── health.py             # Daily health check
 │   │   ├── board.py              # Messages between the assistants

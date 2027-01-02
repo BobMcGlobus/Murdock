@@ -454,8 +454,8 @@ details.advanced[open] > summary::after,
 .entry-sub .err, .entry-sub .poor { color: var(--bad); }
 
 /* Said in full where cutting it off would hide what is wrong. */
-.entry.wraps .entry-title,
-.entry.wraps .entry-sub {
+.wraps .entry-title,
+.wraps .entry-sub {
     white-space: normal;
 }
 

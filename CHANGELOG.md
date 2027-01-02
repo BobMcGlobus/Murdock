@@ -54,6 +54,16 @@ Automations can read the same lines with the action `murdock.briefing`, for
 example for an announcement in the morning. Needs version 0.8.0 of the
 integration.
 
+### Murdock finds what speech-to-text keeps getting wrong
+
+Some things an engine mishears the same way every time. The internal AI can now
+read the commands of the last four weeks next to the names of your devices and
+propose lines for the correction list (More → Speech to text, when you ask or
+once a week, off by default). Murdock tries each proposal on the same commands
+first and drops what would change none of them, or too many. The rest is shown
+with the commands it would have changed, and nothing happens until you agree.
+Commands of recognised guests are left out.
+
 ### An AI for Murdock's own work
 
 Murdock can use a language model directly (More → Internal AI): any service

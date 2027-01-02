@@ -31,6 +31,7 @@ from datetime import datetime, timedelta
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from murdock.core.ai import listed
 from murdock.core.db import get_setting, set_setting
 from murdock.core.memory_store import one_line
 
@@ -83,7 +84,8 @@ selbst. Weniger ist besser, nichts ist auch in Ordnung.
 
 Regeln:
 - Ein kurzer Satz je Zeile, für sich allein verständlich, in der Sprache der Angaben.
-- Nenn Uhrzeiten und Tage, nie "bald", "heute" oder "gerade": gelesen wird es später.
+- Nenn die Uhrzeit, und bei anderen Tagen den Wochentag. Nie "heute", "morgen", "jetzt" oder \
+"bald": gelesen wird es später.
 - Nur, was aus den Angaben folgt. Nichts raten, niemanden belehren.
 - from: die Nummern aller Angaben, auf denen die Zeile beruht.
 - until: bis wann sie nützt, als "JJJJ-MM-TT HH:MM".
@@ -96,6 +98,10 @@ Gibt es nichts Nützliches: {{"lines": []}}
 Angaben:
 {facts}
 {known}"""
+
+
+#: Only in small letters: "am Morgen" is a time of day.
+_RELATIVE_DAY = re.compile(r"\b(?:gestern|heute|(?:über)?morgen|yesterday|today|tomorrow)\b")
 
 
 class Briefing:
@@ -193,6 +199,23 @@ class Briefing:
         elif before is None and audience not in (None, EVERYBODY):
             # An exposed sensor that is only for somebody from now on.
             self._forget(EVERYBODY)
+
+    def restored(self, names: Dict[str, str]) -> None:
+        """After a backup was read back: give what is for one person to
+        whoever has that name now. ``names`` are the people by their id in
+        the backup; what belongs to nobody any more is left out, so that no
+        calendar ends up with somebody else."""
+        try:
+            stored = json.loads(self._get("sources", "{}"))
+        except ValueError:
+            stored = {}
+        now = {s.name.casefold(): str(s.id) for s in self.ctx.speakers.list_speakers()}
+        sources = {
+            entity: audience if audience in (EVERYBODY, RESIDENTS)
+            else now.get(str(names.get(audience)).casefold())
+            for entity, audience in stored.items()}
+        self._set("sources", json.dumps({e: a for e, a in sources.items() if a}))
+        self._forget()
 
     def _forget(self, audience: Optional[str] = None) -> None:
         with self._db_lock:
@@ -352,7 +375,8 @@ class Briefing:
         return _INSTRUCTIONS.format(
             now=f"{_WEEKDAYS[now.weekday()]}, {now:%d.%m.%Y, %H:%M} Uhr",
             most=self._most(group), whom=whom,
-            wish=f"- Wichtig ist den Bewohnern: {self.wish}\n" if self.wish else "",
+            wish=(f"- Wichtig ist den Bewohnern, wo die Angaben unten etwas dazu sagen: {self.wish}\n"
+                  if self.wish else ""),
             facts="\n".join(f"[{n}] {one_line(f['text'], 900)}" for n, f in enumerate(facts, 1)),
             known=known)
 
@@ -363,7 +387,7 @@ class Briefing:
         from murdock.core.memory import looks_secret
 
         now, good = time.time(), []
-        for line in _lines(answer):
+        for line in listed(answer, "lines"):
             text = one_line(line.get("text"), MAX_LINE)
             used = [facts[n - 1] for n in _numbers(line.get("from")) if 0 < n <= len(facts)]
             # Without its facts nobody can tell when a line stops being true.
@@ -372,6 +396,8 @@ class Briefing:
             ends = [f["until"] for f in used if f.get("until")]
             if (until := _moment(line.get("until"))) is not None:
                 ends.append(until)
+            if _RELATIVE_DAY.search(text):
+                ends.append(_midnight(now))
             end = min([*ends, now + (GOOD_FOR_AT_MOST if ends else GOOD_FOR_SECONDS)])
             if end <= now or any(text.casefold() == g["text"].casefold() for g in good):
                 continue
@@ -406,20 +432,6 @@ class Briefing:
                 _LOGGER.exception("The briefing could not be prepared")
 
 
-def _lines(answer: Any) -> List[Dict[str, Any]]:
-    """The list in a model's answer, which may come in a code block."""
-    if isinstance(answer, str):
-        found = re.search(r"\{.*\}", answer, re.DOTALL)
-        try:
-            answer = json.loads(found.group()) if found else None
-        except ValueError:
-            answer = None
-    lines = answer.get("lines") if isinstance(answer, dict) else None
-    if not isinstance(lines, list):
-        raise RuntimeError("the AI did not answer with a list of lines")
-    return [line for line in lines if isinstance(line, dict)]
-
-
 def _numbers(value: Any) -> List[int]:
     found = []
     for item in value if isinstance(value, list) else [value]:
@@ -427,6 +439,12 @@ def _numbers(value: Any) -> List[int]:
         if digits:
             found.append(int(digits))
     return found
+
+
+def _midnight(now: float) -> float:
+    """The end of the day, when "tomorrow" starts to mean another one."""
+    day = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
+    return (day + timedelta(days=1)).timestamp()
 
 
 def _moment(value: Any) -> Optional[float]:

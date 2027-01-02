@@ -248,6 +248,7 @@ function loadMore(part = "") {
     if (lastSub === "checkup") loadCheckup();
     if (lastSub === "board") loadBoard();
     if (lastSub === "briefing") loadBriefing();
+    if (lastSub === "transcription") loadHearing();
 }
 
 document.addEventListener("click", (ev) => {
@@ -345,7 +346,13 @@ function renderTiles(status, review) {
 
 // What each service last said about itself. Grey where nobody can tell yet.
 function renderServices(status, stt, stats, wake, checkup) {
-    const rows = [];
+    const rows = Object.entries({ memory: "#more/memory", hearing: "#more/transcription" })
+        .filter(([where]) => (status.suggestions || {})[where])
+        .map(([where, href]) => ({
+            href, lead: "spark", state: "warn", title: t("home.suggest_" + where),
+            sub: t(status.suggestions[where] > 1 ? "home.suggest_some" : "home.suggest_one",
+                { n: status.suggestions[where] }),
+        }));
     const main = stt && stt.services.find((s) => s.id === stt.roles.main);
     const seen = main && stats && stats[main.name];
     const failed = seen && seen.n ? Math.round((100 * seen.errors) / seen.n) : 0;
@@ -5373,7 +5380,8 @@ const AI_SERVICES = {
     Ollama: "http://homeassistant.local:11434/v1",
 };
 const AI_PURPOSES = {
-    "Gedächtnis": "memory", Briefing: "briefing", Gesundheitscheck: "check", Test: "test",
+    "Gedächtnis": "memory", Briefing: "briefing", "Hörfehler": "hearing",
+    Gesundheitscheck: "check", Test: "test",
 };
 
 async function loadAi() {
@@ -5553,6 +5561,62 @@ $("#check-now").addEventListener("click", async (ev) => {
     await changeCheckup("/run", { method: "POST" });
     $("#check-status").textContent = "";
     ev.target.disabled = false;
+});
+
+// ── Hearing mistakes ───────────────────────────────────────────────
+
+async function changeHearing(path = "", options = undefined) {
+    try {
+        renderHearing(await api("/api/hearing" + path, options));
+        return true;
+    } catch (err) {
+        setStatus(t("generic.error", { err: err.message }), "err");
+        renderHearing(await api("/api/hearing").catch(() => null));
+        return false;
+    }
+}
+
+const loadHearing = () => changeHearing();
+
+function renderHearing(data) {
+    if (!data) return;
+    const { last, suggestions } = data;
+    $("#hear-weekly").checked = data.weekly;
+    $("#hear-run").disabled = data.running;
+    $("#hear-status").textContent = data.running ? t("hear.running")
+        : !last ? "" : last.error
+            ? t("mem.last_failed", { when: formatAgo(last.at), err: I18N.serverText(last.error) })
+            : t(last.found ? "hear.last" : "hear.last_nothing", { when: formatAgo(last.at), n: last.commands });
+    // What waits for an answer is not left folded away.
+    if (suggestions.length) setFolded($("#hear-card"), false);
+    $("#hear-list").innerHTML = suggestions.map((s) => `<div class="fold-body wraps">
+        <p><span class="entry-title">${escapeHtml(t("hear.rule", { wrong: s.wrong, right: s.right }))}</span>
+        <span class="entry-sub">${escapeHtml(t(s.count > 1 ? "hear.count" : "hear.count_one", { n: s.count }))}</span></p>
+        ${s.examples.map((e) => `<p class="meta">${escapeHtml(e.before)}<br>→ ${escapeHtml(e.after)}</p>`).join("")}
+        <div class="row">
+            <button type="button" class="small" data-hear-accept="${s.id}">${escapeHtml(t("mem.accept"))}</button>
+            <button type="button" class="secondary small" data-hear-refuse="${s.id}">${escapeHtml(t("mem.refuse"))}</button>
+        </div>
+    </div>`).join("");
+}
+
+$("#hear-weekly").addEventListener("change", (ev) =>
+    changeHearing("/settings", memJson("PATCH", { weekly: ev.target.checked })));
+$("#hear-run").addEventListener("click", async () => {
+    $("#hear-run").disabled = true;
+    $("#hear-status").textContent = t("hear.running");
+    await changeHearing("/run", { method: "POST" });
+});
+$("#hear-list").addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("button");
+    if (!btn) return;
+    const { hearAccept, hearRefuse } = btn.dataset;
+    if (hearRefuse) await changeHearing(`/suggestions/${hearRefuse}/refuse`, { method: "POST" });
+    if (hearAccept && await changeHearing(`/suggestions/${hearAccept}/accept`, { method: "POST" })) {
+        setStatus(t("hear.accepted"), "ok");
+        // The form above shows the list, and would save the old one.
+        await loadSettings();
+    }
 });
 
 // ── The briefing ───────────────────────────────────────────────────

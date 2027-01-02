@@ -480,6 +480,17 @@ def test_what_a_guest_says_teaches_nothing_about_the_household(ctx):
     ]}, people, {"A1": AGENT}) == {"added": 1}
 
 
+def test_an_entry_is_removed_by_its_id_alone(ctx):
+    store = ctx.memory.store
+    gone = [store.add(NOTE, "isst gern Steak", speaker_id=ctx.anna.id, source=LEARNED),
+            store.add(NOTE, "Tonne Dienstag", source=LEARNED),
+            store.add(CHARACTER, "Trockener Humor", agent=AGENT, source=LEARNED)]
+    told = store.add(NOTE, "mag Tee", speaker_id=ctx.anna.id, source=TOLD)
+    done = learn(ctx, *({"op": "remove", "id": e.id} for e in [*gone, told]),
+                 {"op": "remove", "id": 999}, {"op": "remove"}, {"op": "add", "text": "ohne Art"})
+    assert done == {"removed": 3} and store.entries() == [told]
+
+
 def test_learning_leaves_alone_what_people_said_themselves(ctx):
     store = ctx.memory.store
     told = store.add(NOTE, "mag Tee", speaker_id=ctx.anna.id, source=TOLD)

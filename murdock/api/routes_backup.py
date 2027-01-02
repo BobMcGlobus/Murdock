@@ -124,6 +124,8 @@ async def export_backup(ctx: AppContext = Depends(get_context)):
             "speaker_count": len(speakers),
             "sample_count": total_samples,
             "includes_settings": True,
+            # Some settings belong to a person, by an id that a restore changes.
+            "people": {str(s.id): s.name for s in speakers},
         }
         zf.writestr("manifest.json", json.dumps(manifest, indent=2))
 
@@ -285,6 +287,8 @@ async def restore_backup(
             settings_data = json.loads(zf.read("settings.json"))
             if isinstance(settings_data, dict):
                 result.settings_restored = apply_settings(ctx.db, settings_data)
+                people = manifest.get("people")
+                ctx.briefing.restored(people if isinstance(people, dict) else {})
                 # The role keys were just rewritten behind the store's back.
                 ctx.stt_services.invalidate()
                 if "stt_services.json" in zf.namelist():
