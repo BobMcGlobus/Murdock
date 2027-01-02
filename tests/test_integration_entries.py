@@ -143,3 +143,34 @@ def test_unload_and_teardown_release_the_api_with_the_last_entry():
     release = _function(tree, "_async_release_llm_api")
     # It keeps the API while another entry is still there.
     assert any(isinstance(node, ast.Return) for node in ast.walk(release))
+
+
+# --- Which satellite a device is ---
+
+_LIVING = ("assist_satellite.living", "dev-living", "living-room")
+_BED = "assist_satellite.bed"
+
+
+def test_a_satellite_in_the_options_is_found_by_its_device():
+    assert _selection().pick_satellite("dev-living", [_LIVING]) == _LIVING[0]
+
+
+def test_a_satellite_missing_from_the_options_is_found_by_its_entity():
+    pick = _selection().pick_satellite
+    assert pick("dev-bed", [_LIVING], own=[_BED], reported={_BED}) == _BED
+    # Murdock has not heard anybody there: no satellite it knows.
+    assert pick("dev-bed", [_LIVING], own=[_BED], reported={_LIVING[0]}) is None
+
+
+def test_a_satellite_never_goes_by_its_neighbour():
+    """Two satellites in one area, one of them not in the options: the other
+    one's voice, and that person's notes, turned up at it."""
+    assert _selection().pick_satellite(
+        "dev-bed", [_LIVING], own=[_BED], reported={_LIVING[0]}, area_id="living-room") is None
+
+
+def test_a_device_that_is_no_satellite_goes_by_its_room():
+    pick = _selection().pick_satellite
+    assert pick("dev-tv", [_LIVING], area_id="living-room") == _LIVING[0]
+    assert pick("dev-tv", [_LIVING], area_id="kitchen") is None
+    assert pick("dev-tv", [("assist_satellite.old", None, None)]) is None

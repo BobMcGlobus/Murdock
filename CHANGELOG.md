@@ -34,6 +34,12 @@ satellite within five minutes, the agent took them for the first person. The
 integration (0.6.0) now has the prompt built again when the voice changes, and
 takes back what was looked up for the person before.
 
+### Satellites need no entry in the integration any more
+
+A satellite missing from the integration's options never had a speaker, or, if
+another one shared its area, got the person heard there. The integration now
+finds a satellite by its own entity, and no satellite goes by its neighbour.
+
 ### A pause after the wake word no longer loses the command on tablets
 
 Kiosk Satellite sends no wake word audio, and its command starts with the last

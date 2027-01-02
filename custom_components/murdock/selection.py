@@ -1,4 +1,4 @@
-"""Which Murdock entry answers for a device.
+"""Which Murdock entry answers for a device, and which satellite it is.
 
 Normally there is one entry. There are two for a moment while Murdock moves
 to a new address (the new entry is added before the old one is removed),
@@ -10,7 +10,7 @@ No Home Assistant imports: this is tested without it.
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Optional
+from typing import Any, Collection, Iterable, Optional, Sequence
 
 
 def pick_coordinator(coordinators: Iterable[Any], device_id: Optional[str]) -> Any:
@@ -33,3 +33,32 @@ def pick_coordinator(coordinators: Iterable[Any], device_id: Optional[str]) -> A
         return (0 if maps else 1, 0 if reachable else 1, index)
 
     return min(enumerate(candidates), key=rank)[1]
+
+
+def pick_satellite(
+    device_id: str,
+    mapped: Sequence[tuple[str, Optional[str], Optional[str]]],
+    *,
+    own: Sequence[str] = (),
+    reported: Collection[str] = (),
+    area_id: Optional[str] = None,
+) -> Optional[str]:
+    """The satellite id Murdock knows a device under, or None.
+
+    ``mapped`` are the satellites from the options, as (id, device, area).
+    ``own`` are the device's satellite entities, ``reported`` the ids Murdock
+    has sent a recognition for. It names satellites by their entity, so one
+    that nobody entered in the options is found as well. ``area_id`` allows a
+    device that is no satellite to go by the one in its room; a satellite
+    never does, the voice at its neighbour is not the voice in front of it.
+    """
+    for sat_id, dev_id, _area in mapped:
+        if dev_id and dev_id == device_id:
+            return sat_id
+    if own:
+        return next((entity_id for entity_id in own if entity_id in reported), None)
+    if area_id:
+        for sat_id, _dev_id, area in mapped:
+            if area == area_id:
+                return sat_id
+    return None

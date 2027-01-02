@@ -50,6 +50,7 @@ from .const import (
     OFFLINE_AFTER_FAILURES,
     SIGNAL_SPEAKER_UPDATE,
 )
+from .selection import pick_satellite
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -444,68 +445,72 @@ class MurdockCoordinator:
         """State ignoring the freshness window (sensors show the last event)."""
         return self._states.get(satellite_id)
 
-    def satellite_for_device(
-        self, device_id: str | None, *, same_area: bool = True
-    ) -> str | None:
+    def satellite_for_device(self, device_id: str | None) -> str | None:
         """Resolve an LLMContext device_id to a satellite_id (plan §8).
 
-        Explicit mapping only: direct device hit first, then the device's
-        area (survives re-registration of the satellite device), never a
-        guess. Without ``same_area`` only the device itself counts.
+        A satellite entered in the options comes first, then the device's own
+        satellite entity, then, for a device that is none, the satellite in
+        its area. Never a guess.
         """
         if not device_id:
             return None
-        ent_reg = er.async_get(self.hass)
-        mapped: list[tuple[str, str | None, str | None]] = []
+        dev = dr.async_get(self.hass).async_get(device_id)
+        return pick_satellite(
+            device_id, self._mapped_satellites(),
+            own=self._satellite_entities(device_id), reported=self._states,
+            area_id=dev.area_id if dev else None,
+        )
+
+    def _satellite_at(self, device_id: str | None) -> str | None:
+        """The satellite a device is, also when Murdock has not heard anybody
+        there yet, but not the one in the same room."""
+        if not device_id:
+            return None
+        own = self._satellite_entities(device_id)
+        return pick_satellite(device_id, self._mapped_satellites(), own=own, reported=own)
+
+    def _mapped_satellites(self) -> list[tuple[str, str | None, str | None]]:
+        """The satellites from the options, as (id, device, area)."""
+        mapped = []
         for sat in self.satellites:
             sat_id = sat.get(CONF_SATELLITE_ID)
             entity_id = sat.get(CONF_SATELLITE_ENTITY)
-            if not sat_id or not entity_id:
-                continue
-            entry = ent_reg.async_get(entity_id)
-            if entry is None:
-                mapped.append((sat_id, None, None))
-                continue
-            area_id = entry.area_id
-            if area_id is None and entry.device_id:
-                dev = dr.async_get(self.hass).async_get(entry.device_id)
-                area_id = dev.area_id if dev else None
-            mapped.append((sat_id, entry.device_id, area_id))
-        # 1. Direct device match.
-        for sat_id, dev_id, _area in mapped:
-            if dev_id and dev_id == device_id:
-                return sat_id
-        if not same_area:
-            return None
-        # 2. Same area as the requesting device.
-        dev = dr.async_get(self.hass).async_get(device_id)
-        if dev and dev.area_id:
-            for sat_id, _dev_id, area_id in mapped:
-                if area_id and area_id == dev.area_id:
-                    return sat_id
-        return None
+            if sat_id and entity_id:
+                mapped.append((sat_id, *self._place_of(entity_id)))
+        return mapped
+
+    def _place_of(self, entity_id: str) -> tuple[str | None, str | None]:
+        """An entity's device and area."""
+        entry = er.async_get(self.hass).async_get(entity_id)
+        if entry is None:
+            return None, None
+        area_id = entry.area_id
+        if area_id is None and entry.device_id:
+            dev = dr.async_get(self.hass).async_get(entry.device_id)
+            area_id = dev.area_id if dev else None
+        return entry.device_id, area_id
+
+    def _satellite_entities(self, device_id: str) -> list[str]:
+        return [
+            entry.entity_id
+            for entry in er.async_entries_for_device(er.async_get(self.hass), device_id)
+            if entry.domain == "assist_satellite"
+        ]
 
     def area_name_for_satellite(self, satellite_id: str) -> str | None:
         """Display name of the satellite's area, for the prompt line."""
-        ent_reg = er.async_get(self.hass)
-        for sat in self.satellites:
-            if sat.get(CONF_SATELLITE_ID) != satellite_id:
-                continue
-            entity_id = sat.get(CONF_SATELLITE_ENTITY)
-            entry = ent_reg.async_get(entity_id) if entity_id else None
-            if entry is None:
-                return None
-            area_id = entry.area_id
-            if area_id is None and entry.device_id:
-                dev = dr.async_get(self.hass).async_get(entry.device_id)
-                area_id = dev.area_id if dev else None
-            if area_id:
-                from homeassistant.helpers import area_registry as ar
-
-                area = ar.async_get(self.hass).async_get_area(area_id)
-                return area.name if area else None
+        entity_id = next(
+            (sat.get(CONF_SATELLITE_ENTITY) for sat in self.satellites
+             if sat.get(CONF_SATELLITE_ID) == satellite_id),
+            satellite_id,  # not in the options: Murdock names it by its entity
+        )
+        area_id = self._place_of(entity_id)[1] if entity_id else None
+        if not area_id:
             return None
-        return None
+        from homeassistant.helpers import area_registry as ar
+
+        area = ar.async_get(self.hass).async_get_area(area_id)
+        return area.name if area else None
 
     def heard_at_device(self, device_id: str | None) -> tuple | None:
         """What a prompt says about the voice at a device, as one value to
@@ -527,10 +532,12 @@ class MurdockCoordinator:
 
         At a satellite the voice says who is talking. The account only
         counts on other devices: a wall tablet is signed in as somebody.
+        A device that only shares a room with a satellite is not one: who
+        was heard there may be somebody else.
         """
         if not self.available:
             return None
-        satellite = self.satellite_for_device(device_id, same_area=not user_id)
+        satellite = self._satellite_at(device_id)
         try:
             return await self.api.memory_context(
                 satellite_id=satellite, user_id=None if satellite else user_id,
