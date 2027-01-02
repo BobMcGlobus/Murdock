@@ -126,6 +126,30 @@
           "description": "Der Name, wie er in Murdock unter Personen steht."
         }
       }
+    },
+    "briefing": {
+      "name": "Briefing lesen",
+      "description": "Gibt zurück, was Murdock über das Haus und den Tag vorbereitet hat, ohne das, was nicht mehr stimmt. Zum Beispiel für eine Nachricht am Morgen. Eingeschaltet wird es in Murdock unter Mehr → Briefing.",
+      "fields": {
+        "speaker": {
+          "name": "Person",
+          "description": "Nimmt dazu, was diese Person betrifft. Der Name wie in Murdock unter Personen."
+        }
+      }
+    },
+    "house_facts": {
+      "name": "Angaben sammeln",
+      "description": "Gibt zurück, woraus Murdock das Briefing vorbereitet: für Sprachassistenten freigegebene Entitäten, das Wetter und die hier genannten Entitäten. Nur für Administratoren.",
+      "fields": {
+        "entities": {
+          "name": "Entitäten",
+          "description": "Kalender, Listen, Personen und Sensoren, die dazukommen."
+        },
+        "history": {
+          "name": "Letzte Stunden",
+          "description": "Nimmt dazu, welche Türen, Fenster und Schlösser in den letzten zwölf Stunden benutzt wurden."
+        }
+      }
     }
   }
 }

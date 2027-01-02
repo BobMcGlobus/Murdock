@@ -7,6 +7,7 @@ import io
 import json
 import time
 import zipfile
+from datetime import date, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -237,7 +238,7 @@ def test_switched_off_it_gives_and_takes_nothing(ctx):
     remember(ctx, "Anna mag Tee")
     say(ctx, "Ich mag Tee")
     ctx.memory.configure(enabled=False)
-    assert ctx.memory.context(satellite_id=KITCHEN) == {"enabled": False}
+    assert ctx.memory.context(satellite_id=KITCHEN) == {"enabled": False, "room": False}
     assert "error" in remember(ctx, "noch etwas")
     assert ctx.memory.store.turns() == []
 
@@ -661,3 +662,109 @@ def test_a_surer_or_less_sure_full_check_is_announced_when_it_matters(ctx):
     assert not ctx.opens_or_closes_memory(KITCHEN, **further)
     ctx.memory.configure(strictness=4, enabled=False)
     assert not ctx.opens_or_closes_memory(KITCHEN, **further)
+
+
+# --- Notes that end, and talks that go on ------------------------------------------
+
+
+def in_days(n):
+    return (date.today() + timedelta(days=n)).isoformat()
+
+
+def test_a_note_can_end_by_itself(ctx, monkeypatch):
+    hear(ctx, "Anna")
+    saved = remember(ctx, "Besuch von Ben", until=in_days(2))["saved"]
+    entry = ctx.memory.store.get(saved)
+    last = date.today() + timedelta(days=2)
+    assert f"Besuch von Ben (bis {last:%d.%m.})" in prompt(ctx)
+
+    later = entry.expires_at + 5
+    monkeypatch.setattr(ms.time, "time", lambda: later)
+    hear(ctx, "Anna")
+    assert "Besuch" not in prompt(ctx)
+    ctx.memory.store.tidy()
+    assert [e.id for e in ctx.memory.store.entries(deleted=True)] == [saved]
+    # Brought back on purpose, it stays.
+    assert ctx.memory.store.restore(saved).expires_at is None
+
+
+def test_the_tool_says_which_day_it_is_and_refuses_one_that_is_over(ctx):
+    hear(ctx, "Anna")
+    tool = next(t for t in ctx.memory.context(satellite_id=KITCHEN, agent=AGENT)["tools"]
+                if t["name"] == "remember")
+    assert date.today().isoformat() in tool["parameters"]["until"]["description"]
+    for day in (in_days(-1), "Freitag"):
+        assert "error" in remember(ctx, "Besuch", until=day)
+    assert not ctx.memory.store.entries()
+
+
+def test_saying_it_again_changes_how_long_it_holds_but_learning_does_not(ctx):
+    hear(ctx, "Anna")
+    saved = remember(ctx, "Trinkt keinen Kaffee", until=in_days(3))["saved"]
+    store = ctx.memory.store
+    store.add(NOTE, "Trinkt keinen Kaffee", speaker_id=ctx.anna.id, source=LEARNED)
+    assert store.get(saved).expires_at
+    assert remember(ctx, "trinkt keinen Kaffee")["saved"] == saved
+    assert store.get(saved).expires_at is None
+
+
+def test_an_old_database_gets_the_new_column(tmp_path):
+    conn = open_db(tmp_path / "old.db")
+    conn.executescript(ms._SCHEMA.replace("    deleted_at REAL,\n    expires_at REAL", "    deleted_at REAL"))
+    conn.execute("INSERT INTO memory_entries(kind, text, source, created_at, updated_at) "
+                 "VALUES('note', 'Alt', 'told', 1, 1)")
+    store = ms.MemoryStore(conn)
+    assert [(e.text, e.expires_at) for e in store.entries()] == [("Alt", None)]
+
+
+def test_a_talk_goes_on_in_the_next_room_for_the_same_person_only(ctx):
+    ctx.memory.configure(thread=True, learning="off")
+    ctx.memory.store.saw_agent(AGENT, "One")
+    hear(ctx, "Anna")
+    assert ctx.memory.context(satellite_id=KITCHEN, agent=AGENT)["learning"]
+    assert not ctx.memory.note_turn(
+        "Wie warm wird es?", "12 Grad", speaker_id=ctx.anna.id, agent=AGENT, conversation_id="a")
+    assert not ctx.memory.store.turns()    # only in memory
+
+    hear(ctx, "Anna", at=HALL)
+    assert "„Wie warm wird es?“, Antwort: „12 Grad“" in prompt(ctx, HALL, conversation_id="b")
+    assert "Kurz vorher" not in prompt(ctx, HALL, conversation_id="a")
+    hear(ctx, "Ben", at=HALL)
+    assert "Kurz vorher" not in prompt(ctx, HALL, conversation_id="b")
+    ctx.memory.configure(thread=False)
+    hear(ctx, "Anna", at=HALL)
+    assert "Kurz vorher" not in prompt(ctx, HALL, conversation_id="b")
+
+
+def test_an_old_talk_is_over(ctx, monkeypatch):
+    ctx.memory.configure(thread=True)
+    hear(ctx, "Anna")
+    say(ctx, "Wie warm wird es?")
+    now = time.time() + mem.THREAD_SECONDS + 5
+    monkeypatch.setattr(mem.time, "time", lambda: now)
+    hear(ctx, "Anna")
+    assert "Kurz vorher" not in prompt(ctx)
+
+
+def test_learning_may_set_an_end_and_a_past_one_drops_the_change(ctx):
+    ctx.ha.answer = {"changes": [
+        {"op": "add", "kind": "note", "person": "Anna", "text": "Ist verreist", "until": in_days(5)},
+        {"op": "add", "kind": "note", "person": "Anna", "text": "War krank", "until": in_days(-5)}]}
+    hear(ctx, "Anna")
+    say(ctx, "Ich bin bis Donnerstag weg")
+    asyncio.run(ctx.learner.learn())
+    assert [(e.text, bool(e.expires_at)) for e in ctx.memory.store.entries(NOTE)] == [
+        ("Ist verreist", True)]
+    assert date.today().isoformat() in ctx.ha.asked[0][0]
+
+
+def test_the_web_interface_can_set_and_clear_the_last_day(client):
+    made = client.post("/api/memory/entries", json={
+        "kind": "note", "text": "Gerüst am Haus", "until": in_days(9)}).json()
+    assert made["expires_at"]
+    path = f"/api/memory/entries/{made['id']}"
+    assert client.patch(path, json={"pinned": True}).json()["expires_at"]
+    assert client.patch(path, json={"until": ""}).json()["expires_at"] is None
+    assert client.patch(path, json={"until": in_days(-3)}).status_code == 422
+    assert client.post("/api/memory/entries", json={
+        "kind": "note", "text": "x", "until": in_days(-3)}).status_code == 422

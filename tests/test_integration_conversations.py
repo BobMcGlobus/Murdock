@@ -49,6 +49,18 @@ def test_another_voice_gets_a_new_prompt(talk):
     assert talk.log.llm_api is None
 
 
+def test_a_house_that_changed_gets_a_new_prompt_without_taking_anything_back(talk):
+    house = ["Licht an"]
+    talk.all.told("c1", Told("kitchen", "agent", heard=("Anna", 3), speaker_id=1,
+                             scene="Licht an", look=lambda: house[0]))
+    talk.log.content.append(Looked("recall", Result({"notes": 1})))
+    talk.say("user", "Und jetzt?")
+    assert talk.log.llm_api == "prompt for Anna"
+    house[0] = "Licht aus"
+    talk.say("user", "Ist das Licht noch an?")
+    assert talk.log.llm_api is None and talk.log.content[0].result.data == {"notes": 1}
+
+
 @dataclasses.dataclass(frozen=True)
 class Result:
     data: dict

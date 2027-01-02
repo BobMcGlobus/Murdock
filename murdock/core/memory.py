@@ -21,14 +21,16 @@ import json
 import logging
 import re
 import time
+from collections import deque
 from dataclasses import dataclass, replace
+from datetime import date
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from murdock.core import board
 from murdock.core.db import get_setting, set_setting
 from murdock.core.memory_store import (
     ACTIVE, CHARACTER, LEARNED, MAX_ENTRIES, NOTE, SKILL, STYLE, SUGGESTED, TOLD,
-    Entry, MemoryFull, MemoryStore, search,
+    Entry, MemoryFull, MemoryStore, end_of, one_line, search,
 )
 
 if TYPE_CHECKING:
@@ -55,6 +57,10 @@ LEARNING = ("off", "suggest", "auto")
 
 #: How often a day the memory is looked through: at night, and in the afternoon.
 CARE_TIMES = (1, 2)
+#: How much of an earlier talk goes along into the next room, and for how long.
+THREAD_SECONDS = 3600
+THREAD_TURNS = 3
+THREAD_TEXT = 160
 #: Suggestions somebody turned down, so they are not made again.
 MAX_REFUSED = 20
 
@@ -157,11 +163,13 @@ def looks_secret(text: str) -> bool:
 
 ME, HOME, MY_STYLE, MY_CHARACTER = "me", "home", "how_to_treat_me", "your_character"
 
+_WEEKDAYS = ("Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag")
+
 _REMEMBER = {
     "name": "remember",
     "description": (
-        "Dauerhaft merken. Ein kurzer Satz, der für sich allein verständlich ist, "
-        "nichts Vorübergehendes."),
+        "Dauerhaft merken. Ein kurzer Satz, der für sich allein verständlich ist. Was nur "
+        "eine Zeit lang gilt, bekommt ein until."),
     "parameters": {
         "text": {"type": "string", "required": True, "description": "Was gemerkt wird"},
         "about": {
@@ -175,6 +183,17 @@ _REMEMBER = {
         "replaces": {"type": "integer", "description": "Nummer der Notiz, die damit überholt ist"},
     },
 }
+
+
+def _remember_tool() -> Dict[str, Any]:
+    """``remember`` with today's date, without which "until Friday" is a guess."""
+    today = date.today()
+    until = {"type": "string", "description": (
+        "Nur bei me und home und nur, wenn es vorübergeht: der letzte Tag, als JJJJ-MM-TT. "
+        f"Heute ist {_WEEKDAYS[today.weekday()]}, {today.isoformat()}.")}
+    return {**_REMEMBER, "parameters": {**_REMEMBER["parameters"], "until": until}}
+
+
 _RECALL = {
     "name": "recall",
     "description": (
@@ -221,6 +240,8 @@ class Memory:
     def __init__(self, ctx: "AppContext") -> None:
         self.ctx = ctx
         self.store = MemoryStore(ctx.db)
+        #: The latest exchanges, never written to disk.
+        self._thread: "deque[Dict[str, Any]]" = deque(maxlen=40)
 
     # --- Settings --------------------------------------------------------------
 
@@ -263,10 +284,16 @@ class Memory:
     def care_times(self) -> int:
         return 2 if self._get("care_times", "1") == "2" else 1
 
+    @property
+    def thread(self) -> bool:
+        """Whether a talk goes on in another room or with another assistant."""
+        return self._get("thread", "false") == "true"
+
     def configure(
         self, *, enabled: Optional[bool] = None, strictness: Optional[int] = None,
         size: Optional[str] = None, learning: Optional[str] = None,
         ai_task: Optional[str] = None, care_times: Optional[int] = None,
+        thread: Optional[bool] = None,
     ) -> None:
         if care_times is not None and care_times not in CARE_TIMES:
             raise ValueError("care_times")
@@ -288,6 +315,10 @@ class Memory:
             self._set("ai_task", ai_task)
         if care_times is not None:
             self._set("care_times", str(care_times))
+        if thread is not None:
+            self._set("thread", "true" if thread else "false")
+        if enabled is False or thread is False:
+            self._thread.clear()
         if enabled is False or learning == "off":
             # Kept only to learn from.
             turns = self.store.turns()
@@ -342,43 +373,72 @@ class Memory:
     def context(
         self, *, satellite_id: Optional[str] = None, user_id: Optional[str] = None,
         agent: str = "default", agent_name: str = "", on_behalf_of: Optional[str] = None,
+        conversation_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """What an agent gets at the start of a conversation.
+        """What an agent gets at the start of a conversation: its memory, and
+        next to it the briefing, which does not need the memory.
 
         ``on_behalf_of`` names a person who ordered something earlier, like a
         reminder that is due now. Nobody is talking: the agent can read their
         notes, but there is nobody to learn from or to write for.
         """
-        if not self.enabled:
-            return {"enabled": False}
-        self.store.saw_agent(agent, agent_name)
         errand = on_behalf_of is not None
         if errand:
             person = self.ctx.speakers.get_speaker_by_name(on_behalf_of)
             who = self._person(person.id if person else None)
         else:
             who = self.who(satellite_id, user_id)
+        about_now = self.ctx.briefing.offer(who)
+        if errand:
+            about_now["room"] = False   # nobody stands anywhere
+        if not self.enabled:
+            return {"enabled": False, **about_now}
+        self.store.saw_agent(agent, agent_name)
         tools, messages = [_RECALL], ""
         if not errand:
             if who.private or who.may_change_household:
-                tools = [_REMEMBER, _RECALL, _FORGET]
+                tools = [_remember_tool(), _RECALL, _FORGET]
             if who.may_change_household:
                 tools.append(_SAVE_SKILL)
             messages, more = self.ctx.board.offer(agent, who)
             tools += more
         prompt = self.prompt(
             who, agent, locked=bool(satellite_id) and who.speaker is None, saving=not errand)
+        if not errand and (before := self._talked_before(who, conversation_id)):
+            prompt = f"{prompt}\n{before}"
         return {
             "enabled": True,
             "speaker_id": who.speaker.id if who.speaker else None,
             # The speaker line says "unknown" here, and would contradict the notes.
             "guessed": who.speaker.name if who.guessed else None,
             # A guess is good enough to answer, not to learn about somebody.
-            "learning": (self.learning != "off" and who.private and not who.guessed
-                         and not errand),
+            "learning": ((self.learning != "off" or self.thread) and who.private
+                         and not who.guessed and not errand),
             "prompt": f"{prompt}\n{messages}" if messages else prompt,
             "tools": tools,
+            **about_now,
         }
+
+    def _talked_before(self, who: Who, conversation_id: Optional[str]) -> str:
+        """The last exchanges with this person in other conversations, so that
+        "and there as well" is understood in the next room."""
+        if not self.thread or not who.private:
+            return ""
+        now, names = time.time(), self.store.agents()
+        recent = [t for t in self._thread if t["speaker_id"] == who.speaker.id
+                  and now - t["at"] < THREAD_SECONDS
+                  and (not conversation_id or t["conversation_id"] != conversation_id)]
+        if not recent:
+            return ""
+        name = who.speaker.name
+        lines = [f"Kurz vorher sprach {name} in einem anderen Gespräch. Knüpf nur daran an, wenn "
+                 f"{name} sich darauf bezieht:"]
+        for t in recent[-THREAD_TURNS:]:
+            lines.append(
+                f"- vor {max(1, round((now - t['at']) / 60))} min mit "
+                f"{names.get(t['agent'], t['agent'])}: „{one_line(t['asked'], THREAD_TEXT)}“, "
+                f"Antwort: „{one_line(t['answered'], THREAD_TEXT)}“")
+        return "\n".join(lines)
 
     def prompt(
         self, who: Who, agent: str, *, locked: bool = False, saving: bool = True,
@@ -386,7 +446,7 @@ class Memory:
         """The memory block. Character and manners always fit; notes share
         what is left, and the rest can be looked up."""
         def numbered(entries: List[Entry]) -> List[str]:
-            return [f"- [{e.id}] {e.text}" for e in entries]
+            return [f"- [{e.id}] {e.sentence}" for e in entries]
 
         name = who.speaker.name if who.private else ""
         parts: List[str] = ["Dein Gedächtnis:"]
@@ -483,9 +543,10 @@ class Memory:
             kind, owner = (NOTE, {}) if about == HOME else (CHARACTER, {"agent": agent})
         else:
             raise ValueError(f"about: {about}")
-        replaces = args.get("replaces")
+        replaces, until = args.get("replaces"), args.get("until")
         entry = self.store.add(
-            kind, text, source=TOLD, replaces=int(replaces) if replaces else None, **owner)
+            kind, text, source=TOLD, replaces=int(replaces) if replaces else None,
+            expires_at=end_of(until) if until and kind == NOTE else None, **owner)
         _LOGGER.info("Remembered #%d (%s%s)", entry.id, entry.kind,
                      f", replaces #{entry.replaces}" if entry.replaces else "")
         return {"saved": entry.id}
@@ -519,7 +580,7 @@ class Memory:
         if notes:
             result["notes"] = [
                 {"number": e.id, "about": "Haushalt" if e.speaker_id is None
-                 else who.speaker.name, "text": e.text} for e in notes]
+                 else who.speaker.name, "text": e.sentence} for e in notes]
         if skills:
             result["skill"] = {"number": skills[0].id, "name": skills[0].title,
                                "steps": skills[0].text}
@@ -546,22 +607,30 @@ class Memory:
 
     def note_turn(
         self, asked: str, answered: str, *, speaker_id: Optional[int] = None,
-        agent: str = "default",
+        agent: str = "default", conversation_id: Optional[str] = None,
     ) -> bool:
-        """Keep an exchange to learn from. Only for somebody who is surely
-        recognised and wants it: a television is never a person."""
-        if not self.enabled or self.learning == "off":
+        """Keep an exchange to learn from, and for the next conversation. Only
+        for somebody who is surely recognised and wants it: a television is
+        never a person. Returns whether it is kept to learn from."""
+        if not self.enabled:
             return False
         who = self._person(speaker_id)
         if not who.private or not asked.strip() or looks_secret(asked):
             return False
-        self.store.add_turn(who.speaker.id, agent, asked,
-                            "" if looks_secret(answered) else answered)
+        if looks_secret(answered):
+            answered = ""
+        if self.thread:
+            self._thread.append({
+                "speaker_id": who.speaker.id, "agent": agent, "asked": asked,
+                "answered": answered, "conversation_id": conversation_id, "at": time.time()})
+        if self.learning == "off":
+            return False
+        self.store.add_turn(who.speaker.id, agent, asked, answered)
         return True
 
 
 def _length(entries: List[Entry]) -> int:
-    return sum(len(e.text) + 10 for e in entries)
+    return sum(len(e.sentence) + 10 for e in entries)
 
 
 def _fitting(entries: List[Entry], room: int) -> "tuple[List[Entry], int]":
@@ -569,7 +638,7 @@ def _fitting(entries: List[Entry], room: int) -> "tuple[List[Entry], int]":
     the characters they take."""
     chosen, used = [], 0
     for e in sorted(entries, key=lambda e: (not e.pinned, -e.last_touched)):
-        size = len(e.text) + 10
+        size = len(e.sentence) + 10
         if used + size <= room:
             chosen.append(e)
             used += size

@@ -533,7 +533,7 @@ class MurdockCoordinator:
 
     async def async_memory(
         self, device_id: str | None, user_id: str | None, agent: str, agent_name: str,
-        on_behalf_of: str | None = None,
+        on_behalf_of: str | None = None, conversation_id: str | None = None,
     ) -> dict[str, Any] | None:
         """What an agent gets from Murdock's memory; None when Murdock did
         not answer.
@@ -550,6 +550,7 @@ class MurdockCoordinator:
             return await self.api.memory_context(
                 satellite_id=satellite, user_id=None if satellite else user_id,
                 agent=agent, agent_name=agent_name, on_behalf_of=on_behalf_of,
+                conversation_id=conversation_id,
             )
         except MurdockApiError as exc:
             _LOGGER.debug("No memory for this conversation: %s", exc)

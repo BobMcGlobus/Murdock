@@ -105,7 +105,7 @@ Your assistants can remember things: about a person, about the household, how
 somebody wants to be talked to, and how to do something that comes up again.
 It is off until you switch it on.
 
-1. Update the Murdock integration in Home Assistant to 0.7.0 or newer and
+1. Update the Murdock integration in Home Assistant to 0.8.0 or newer and
    restart Home Assistant.
 2. In the assistant's options, enable the **Murdock** LLM API.
 3. In Murdock, open **More → Memory**, switch it on, and switch on each person
@@ -120,10 +120,38 @@ The slider decides how sure Murdock must be of a voice before the assistant
 gets to see personal notes. A voice is not a lock: don't store anything a
 guest must never hear.
 
+## Briefing
+
+With a briefing, assistants know what is going on in the house before they
+answer. Both parts are under **More → Briefing** and need version 0.8.0 of the
+integration:
+
+- **Tell them the state of the room** hands over lights, doors, shutters and
+  temperatures with every question. It needs no AI.
+- **Prepare a briefing** has the internal AI write down what matters in the
+  next hours. Add calendars, lists, people or sensors, and say who may hear
+  about each of them.
+
+For an announcement in the morning, an automation can read the same lines:
+
+```yaml
+actions:
+  - action: murdock.briefing
+    data:
+      speaker: Anna        # leave it out for what everybody may hear
+    response_variable: briefing
+  - action: assist_satellite.announce
+    target:
+      entity_id: assist_satellite.kitchen
+    data:
+      message: "{{ briefing.lines | join(' ') }}"
+```
+
 ## Internal AI
 
 Murdock uses an AI for its own work: once or twice a day it goes through the
-memory, and it can sum up the health check. There are two ways, both under
+memory, prepares the briefing, and can sum up the health check. There are two
+ways, both under
 **More → Internal AI**:
 
 - an **AI task** in Home Assistant. Add one to your AI service under
@@ -133,7 +161,7 @@ memory, and it can sum up the health check. There are two ways, both under
   is enough.
 
 Conversations and notes of the people switched on under Memory go to that
-service. The limit for 24 hours stops Murdock's own requests only.
+service, and for the briefing the state of the house and what you added there. The limit for 24 hours stops Murdock's own requests only.
 
 ## Health check
 

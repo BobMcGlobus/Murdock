@@ -14,12 +14,14 @@ from pydantic import BaseModel, Field
 from murdock.core.context import AppContext
 from murdock.core.memory import SIZES
 from murdock.core.memory_store import (
-    MAX_CUE, MAX_ENTRIES, MAX_TEXT, MAX_TITLE, SUGGESTED, MemoryFull,
+    MAX_CUE, MAX_ENTRIES, MAX_TEXT, MAX_TITLE, SUGGESTED, MemoryFull, end_of,
 )
 
 from .deps import get_context
 
 router = APIRouter(prefix="/api/memory", tags=["memory"])
+
+DAY = r"^(\d{4}-\d{2}-\d{2})?$"
 
 
 class Talking(BaseModel):
@@ -31,6 +33,7 @@ class Talking(BaseModel):
     agent_name: str = Field(default="", max_length=200)
     # Nobody is talking: the agent does something this person ordered earlier.
     on_behalf_of: Optional[str] = Field(default=None, max_length=200)
+    conversation_id: Optional[str] = Field(default=None, max_length=200)
 
 
 class Where(BaseModel):
@@ -54,6 +57,7 @@ class ToolCall(Known):
 class Turn(Known):
     asked: str = Field(max_length=20000)
     answered: str = Field(default="", max_length=20000)
+    conversation_id: Optional[str] = Field(default=None, max_length=200)
 
 
 class SettingsIn(BaseModel):
@@ -63,6 +67,7 @@ class SettingsIn(BaseModel):
     learning: Optional[Literal["off", "suggest", "auto"]] = None
     ai_task: Optional[str] = Field(default=None, pattern=r"^(ai_task\.[a-z0-9_]+)?$")
     care_times: Optional[int] = Field(default=None, ge=1, le=2)
+    thread: Optional[bool] = None
 
 
 class EntryIn(BaseModel):
@@ -72,6 +77,7 @@ class EntryIn(BaseModel):
     agent: Optional[str] = Field(default=None, max_length=200)
     title: Optional[str] = Field(default=None, max_length=200)
     cue: Optional[str] = Field(default=None, max_length=500)
+    until: Optional[str] = Field(default=None, pattern=DAY)
 
 
 class EntryPatch(BaseModel):
@@ -79,6 +85,8 @@ class EntryPatch(BaseModel):
     title: Optional[str] = Field(default=None, max_length=200)
     cue: Optional[str] = Field(default=None, max_length=500)
     pinned: Optional[bool] = None
+    # The last day a note is good for; empty for no end.
+    until: Optional[str] = Field(default=None, pattern=DAY)
 
 
 class PersonIn(BaseModel):
@@ -133,7 +141,7 @@ async def overview(ctx: AppContext = Depends(get_context)):
         "settings": {
             "enabled": memory.enabled, "strictness": memory.strictness, "size": memory.size,
             "learning": memory.learning, "ai_task": memory.ai_task,
-            "care_times": memory.care_times,
+            "care_times": memory.care_times, "thread": memory.thread,
         },
         "people": [
             {"id": s.id, "name": s.name, "enabled": on.get(s.id, False),
@@ -187,7 +195,10 @@ def _or_refuse(action):
 async def add(body: EntryIn, ctx: AppContext = Depends(get_context)):
     if body.speaker_id is not None and ctx.speakers.get_speaker(body.speaker_id) is None:
         raise HTTPException(status_code=404, detail="no such person")
-    return _or_refuse(lambda: ctx.memory.store.add(**body.model_dump()))
+    new = body.model_dump()
+    until = new.pop("until")
+    return _or_refuse(lambda: ctx.memory.store.add(
+        **new, expires_at=end_of(until) if until else None))
 
 
 @router.patch("/entries/{entry_id}")

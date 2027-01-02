@@ -35,6 +35,12 @@
     },
     "act_for": {
       "service": "mdi:account-arrow-right"
+    },
+    "briefing": {
+      "service": "mdi:newspaper-variant-outline"
+    },
+    "house_facts": {
+      "service": "mdi:home-search-outline"
     }
   }
 }

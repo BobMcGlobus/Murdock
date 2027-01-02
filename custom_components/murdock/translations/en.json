@@ -126,6 +126,30 @@
           "description": "The name, as in Murdock under People."
         }
       }
+    },
+    "briefing": {
+      "name": "Read the briefing",
+      "description": "Returns what Murdock has prepared about the house and the day, without what is no longer true. Say, for a morning message. It is switched on in Murdock under More → Briefing.",
+      "fields": {
+        "speaker": {
+          "name": "Person",
+          "description": "Adds what concerns this person. The name, as in Murdock under People."
+        }
+      }
+    },
+    "house_facts": {
+      "name": "Collect facts",
+      "description": "Returns what Murdock prepares the briefing from: entities exposed to voice assistants, the weather, and the entities given here. For administrators.",
+      "fields": {
+        "entities": {
+          "name": "Entities",
+          "description": "Calendars, lists, people and sensors to add."
+        },
+        "history": {
+          "name": "Last hours",
+          "description": "Adds which doors, windows and locks were used in the last twelve hours."
+        }
+      }
     }
   }
 }

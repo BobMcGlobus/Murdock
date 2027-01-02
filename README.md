@@ -128,6 +128,8 @@ cluster, and tag the sample later.
 - **Speaker health** — per-sample drift from the centroid, age, and a
   quality trend (newest vs. oldest samples), with drifted samples
   flagged for pruning.
+- **Briefing** — assistants know the state of the room and what matters in the
+  next hours before they answer, from sensors, weather, calendars and lists.
 - **Health check** — once a day, what stands out against the week before:
   false alarms, lost commands, slow services, voices that are not recognised.
 - **Message board** — assistants leave each other messages and pass wishes on
@@ -344,9 +346,11 @@ What it adds over MQTT alone:
 - per-satellite **speaker sensors** with confidence, margin and weight
 - `async_get_speaker(hass, device_id=…)` for other integrations, so
   speaker attribution never has to travel through the model
-- two **actions**: `murdock.who_is_speaking` tells automations and other
-  integrations who is talking, and `murdock.act_for` gives the next
-  conversation of an automation the notes of one person
+- the **briefing** (see below): what is going on in the house
+- **actions**: `murdock.who_is_speaking` tells automations and other
+  integrations who is talking, `murdock.act_for` gives the next conversation of
+  an automation the notes of one person, and `murdock.briefing` returns the
+  lines of the briefing
 
 ### Memory
 
@@ -377,6 +381,24 @@ person who wants it. The agent needs the *Murdock* LLM API in its options.
   to the internal AI.
 - **Typing instead of talking**: a Home Assistant account linked to a person
   counts as that person, except at a satellite, where only the voice does.
+
+### Briefing
+
+Off by default, under *More → Briefing*. It has two parts that work on their
+own:
+
+- **The state of the room** is read from Home Assistant with every question:
+  about 600 characters on the room somebody is talking in and, in short, on the
+  rest of the house. No AI is involved, and it adds no round for the agent.
+- **The prepared briefing** is written by the internal AI two, four or eight
+  times a day: up to six lines for everybody, and up to
+  four for each other group you chose.
+
+What goes where: the state of the room and the lines go to the service behind
+your agent, like the rest of its prompt. To write the lines, the internal AI
+gets the state of what is exposed to voice assistants, the weather, and what
+you added. Things you add are for those who live here unless you say
+otherwise, and only told to a voice Murdock is sure enough of.
 
 ### Install
 
@@ -472,6 +494,7 @@ public.
 │   │   ├── memory.py             # What assistants remember, and who hears it
 │   │   ├── memory_store.py       # Notes, manners, character, skills
 │   │   ├── memory_learning.py    # Learning from conversations, tidying up
+│   │   ├── briefing.py           # What the assistants know about the house
 │   │   ├── ai.py                 # The AI behind it: a service or an AI task
 │   │   ├── health.py             # Daily health check
 │   │   ├── board.py              # Messages between the assistants

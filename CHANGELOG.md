@@ -27,6 +27,33 @@ switch it on under More → Memory, and then per person.
 
 Needs version 0.6.0 of the Home Assistant integration.
 
+- **Notes can end.** "We have visitors until Wednesday" is forgotten on
+  Thursday. Assistants and the internal AI set the day, and you can change it.
+- **Go on in the next room** (off by default). For an hour, every assistant
+  knows what somebody who was recognised last talked about, on any device. It
+  is only kept in RAM.
+
+### A briefing for the assistants
+
+Assistants can know what is going on in the house before they answer, instead
+of looking first (More → Briefing, both parts off by default):
+
+- **The state of the room** somebody is talking in, and in short of the rest of
+  the house: lights, doors, shutters, temperature. It is read from Home
+  Assistant with every question, needs no AI, and only holds what is exposed to
+  voice assistants. In a running conversation it is brought up to date when
+  something has changed.
+- **A prepared briefing**: two, four or eight times a day the internal AI
+  writes down what matters in the next hours, from the house, the weather and
+  the calendars, lists, people and sensors you add. Each of them is for
+  everybody, for those who live here, or for one person; each group gets a
+  request of its own. A line is no longer told once what it says has changed,
+  say, when the window is closed again.
+
+Automations can read the same lines with the action `murdock.briefing`, for
+example for an announcement in the morning. Needs version 0.8.0 of the
+integration.
+
 ### An AI for Murdock's own work
 
 Murdock can use a language model directly (More → Internal AI): any service

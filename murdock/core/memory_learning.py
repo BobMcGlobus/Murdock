@@ -21,12 +21,13 @@ import logging
 import re
 import time
 from collections import Counter
+from datetime import date
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from murdock.core.board import MAINTAINER, MURDOCK
 from murdock.core.memory import GUEST_ROLES, looks_secret
 from murdock.core.memory_store import (
-    ACTIVE, CHARACTER, LEARNED, NOTE, SKILL, STYLE, SUGGESTED, Entry, MemoryFull,
+    ACTIVE, CHARACTER, LEARNED, NOTE, SKILL, STYLE, SUGGESTED, Entry, MemoryFull, end_of,
 )
 
 if TYPE_CHECKING:
@@ -80,7 +81,9 @@ Was ein Gast sagt, ergibt nur note und style.
 Regeln:
 - Nur, was die Person selbst gesagt oder deutlich gezeigt hat. Nichts raten, nichts, was nur der \
 Assistent gesagt hat.
-- Nichts Vorübergehendes, keine einzelnen Befehle, keine Gerätezustände, keine Passwörter.
+- Was nur eine Zeit lang gilt, etwa ein Besuch oder eine Reise, bekommt until: den letzten Tag \
+als JJJJ-MM-TT. Heute ist {today}. Was morgen vorbei ist, lohnt nicht.
+- Keine einzelnen Befehle, keine Gerätezustände, keine Passwörter.
 - Ein kurzer Satz je Eintrag, für sich allein verständlich, in der Sprache der Gespräche.
 - Nichts doppelt. Ist ein Eintrag mit * überholt oder ungenau: op "replace" mit seiner id. \
 Ist er falsch oder steht schon woanders: op "remove" mit seiner id.
@@ -90,7 +93,7 @@ einem klaren Widerspruch zu etwas Neuerem. Sie werden dann gefragt.
 
 Antworte nur mit JSON, ohne weiteren Text:
 {{"changes": [{{"op": "add", "kind": "note", "person": "", "assistant": "", "id": 0, "name": "", \
-"when": "", "text": ""}}]}}
+"when": "", "text": "", "until": ""}}]}}
 Gibt es nichts zu ändern: {{"changes": []}}
 
 Bekannt:
@@ -199,7 +202,7 @@ class Learner:
 
         def line(e, owner: str) -> str:
             star = "*" if e.source == LEARNED and not e.pinned else ""
-            what = f"{e.title} ({e.cue}): {e.text}" if e.kind == SKILL else e.text
+            what = f"{e.title} ({e.cue}): {e.text}" if e.kind == SKILL else e.sentence
             return f"[{e.id}{star}] {owner}: {' '.join(what.split())}"
 
         known, room = [], MAX_KNOWN
@@ -237,7 +240,7 @@ class Learner:
                 talks.append(f"{keys[t['agent']]}: {t['answered']}")
             before = t
         text = _INSTRUCTIONS.format(
-            max_changes=MAX_CHANGES, wishes=_WISH_LINE if self.ctx.board.enabled else "",
+            max_changes=MAX_CHANGES, today=date.today().isoformat(), wishes=_WISH_LINE if self.ctx.board.enabled else "",
             known="\n".join(text for _, text in sorted(known)) or "noch nichts",
             refused="".join(f"Abgelehnt, nicht noch einmal: {text}\n" for text in refused),
             conversations="\n".join(talks) or "keine neuen")
@@ -330,10 +333,13 @@ class Learner:
                 (e.title or "").casefold() == str(title).casefold() and e.source != LEARNED
                 for e in store.entries(SKILL)):
             return None
+        # Raises for a day that is over or none: then the whole change is out.
+        ends = end_of(change["until"]) if change.get("until") and kind == NOTE else None
         known_ids = {e.id for state in (ACTIVE, SUGGESTED) for e in store.entries(kind, state=state)}
         entry = store.add(
             kind, text, title=title, cue=change.get("when") or None, source=LEARNED,
-            state=SUGGESTED if suggest else ACTIVE, replaces=old.id if old else None, **owner)
+            state=SUGGESTED if suggest else ACTIVE, replaces=old.id if old else None,
+            expires_at=ends, **owner)
         if entry.id in known_ids:
             return None   # word for word what was there
         if suggest:

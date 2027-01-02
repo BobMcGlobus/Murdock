@@ -6,6 +6,9 @@ goes on for minutes, though, also after a new wake word, and somebody else
 may take over. The agent would go on talking to the first person, with that
 person's notes.
 
+The same goes for the house: a lamp the agent was told is on may be off by
+the next sentence.
+
 Home Assistant reports a new sentence just before it decides whether to keep
 the prompt. That is the moment to drop one that no longer fits.
 
@@ -14,7 +17,7 @@ No Home Assistant imports: this is tested without it.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Hashable, Mapping, Optional
 
 
@@ -27,6 +30,12 @@ class Told:
     heard: Optional[Hashable]       # None: incomplete, build it again
     speaker_id: Optional[int] = None
     learn: bool = False
+    scene: str = ""                 # the house as the prompt describes it
+    look: Optional[Callable[[], str]] = field(default=None, compare=False)  # and as it is now
+
+    @property
+    def outdated(self) -> bool:
+        return self.look is not None and self.look() != self.scene
 
 
 @dataclass(frozen=True)
@@ -36,6 +45,7 @@ class Exchange:
     told: Told
     asked: str
     answered: str
+    conversation_id: str = ""
 
 
 def _take_back_notes(content: list) -> None:
@@ -86,11 +96,13 @@ class Conversations:
         if log is None:
             return None
         if content.get("role") == "user":
+            # Home Assistant builds the prompt again when llm_api is missing.
             if told.heard is None or told.heard != self._heard(told.device_id):
-                # Home Assistant builds the prompt again when this is missing.
                 log.llm_api = None
                 if told.speaker_id is not None:
                     _take_back_notes(log.content)
+            elif told.outdated:
+                log.llm_api = None
             return None
         if content.get("role") != "assistant" or not told.learn:
             return None
@@ -102,4 +114,4 @@ class Conversations:
         ):
             return None
         asked = next((c.content for c in reversed(log.content) if c.role == "user"), "")
-        return Exchange(told, asked, answered) if asked else None
+        return Exchange(told, asked, answered, conversation_id) if asked else None

@@ -95,6 +95,7 @@ class AppContext:
     _ai: "Optional[object]" = None
     _board: "Optional[object]" = None
     _health: "Optional[object]" = None
+    _briefing: "Optional[object]" = None
 
     def __post_init__(self) -> None:
         if self.quiet is None:
@@ -1235,6 +1236,15 @@ class AppContext:
 
             self._board = Board(self)
         return self._board
+
+    @property
+    def briefing(self):
+        """What the assistants know about the house before they answer."""
+        if self._briefing is None:
+            from .briefing import Briefing
+
+            self._briefing = Briefing(self)
+        return self._briefing
 
     @property
     def health(self):

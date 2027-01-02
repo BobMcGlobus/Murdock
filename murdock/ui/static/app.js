@@ -247,6 +247,7 @@ function loadMore(part = "") {
     if (lastSub === "ai") loadAi();
     if (lastSub === "checkup") loadCheckup();
     if (lastSub === "board") loadBoard();
+    if (lastSub === "briefing") loadBriefing();
 }
 
 document.addEventListener("click", (ev) => {
@@ -5041,6 +5042,7 @@ function renderMemory() {
         : `<p class="meta">${escapeHtml(t("mem.no_people"))}</p>`;
     $("#mem-strict").value = settings.strictness;
     renderStrictness();
+    $("#mem-thread").checked = settings.thread;
     $("#mem-learning").value = settings.learning;
     $("#mem-learn-more").hidden = settings.learning === "off";
     $("#mem-care").value = settings.care_times;
@@ -5170,10 +5172,21 @@ function memKinds(view) {
     return [view === "skills" ? "skill" : "note"];
 }
 
+// The day as a date field wants it, in local time.
+function isoDay(unixSec) {
+    const d = new Date(unixSec * 1000);
+    return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map((n) => String(n).padStart(2, "0")).join("-");
+}
+
+function formatLastDay(unixSec) {
+    return new Date(unixSec * 1000).toLocaleDateString(I18N.locale(), { day: "numeric", month: "long" });
+}
+
 function renderMemoryEntry(e, withOwner) {
     const facts = [
         withOwner || e.kind === "style" ? memOwner(e) : "",
         e.pinned ? t("mem.pinned") : "",
+        e.expires_at ? t("mem.until_day", { day: formatLastDay(e.expires_at) }) : "",
         t("mem.source_" + e.source),
         formatAgo(e.updated_at),
         e.uses ? t("mem.uses", { n: e.uses }) : "",
@@ -5201,7 +5214,9 @@ function memFields(kind, e = {}) {
     const { limits } = mem.data;
     const text = `<textarea name="text" required rows="${kind === "skill" ? 5 : 2}" maxlength="${limits.text[kind]}">${escapeHtml(e.text || "")}</textarea>`;
     if (kind !== "skill") {
-        return `<label><span>${escapeHtml(t("mem.text_" + kind))}</span>${text}</label>`;
+        return `<label><span>${escapeHtml(t("mem.text_" + kind))}</span>${text}</label>${kind === "note"
+            ? `<label><span>${escapeHtml(t("mem.until"))}</span>
+                <input type="date" name="until" value="${e.expires_at ? isoDay(e.expires_at) : ""}"></label>` : ""}`;
     }
     return `<label><span>${escapeHtml(t("mem.skill_name"))}</span>
             <input type="text" name="title" required maxlength="${limits.title}" value="${escapeHtml(e.title || "")}"></label>
@@ -5238,7 +5253,8 @@ function renderSuggestions() {
         const old = entries.find((e) => e.id === s.replaces);
         return `<div class="fold-body">
             <p><span class="entry-title">${memText(s)}</span>
-            <span class="entry-sub">${escapeHtml(memOwner(s))}${old
+            <span class="entry-sub">${escapeHtml(memOwner(s))}${s.expires_at
+                ? " · " + escapeHtml(t("mem.until_day", { day: formatLastDay(s.expires_at) })) : ""}${old
                 ? " · " + escapeHtml(t("mem.instead_of", { text: old.title || old.text })) : ""}</span></p>
             ${s.title ? `<p class="meta mem-steps">${escapeHtml(s.text)}</p>` : ""}
             <div class="row">
@@ -5266,6 +5282,7 @@ const saveMemorySetting = (body) => changeMemory("/settings", memJson("PATCH", b
 $("#mem-enabled").addEventListener("change", (ev) => saveMemorySetting({ enabled: ev.target.checked }));
 $("#mem-strict").addEventListener("input", renderStrictness);
 $("#mem-strict").addEventListener("change", (ev) => saveMemorySetting({ strictness: Number(ev.target.value) }));
+$("#mem-thread").addEventListener("change", (ev) => saveMemorySetting({ thread: ev.target.checked }));
 $("#mem-learning").addEventListener("change", (ev) => saveMemorySetting({ learning: ev.target.value }));
 $("#mem-care").addEventListener("change", (ev) => saveMemorySetting({ care_times: Number(ev.target.value) }));
 $("#mem-size").addEventListener("change", (ev) => saveMemorySetting({ size: ev.target.value }));
@@ -5355,7 +5372,9 @@ const AI_SERVICES = {
     Anthropic: "https://api.anthropic.com/v1",
     Ollama: "http://homeassistant.local:11434/v1",
 };
-const AI_PURPOSES = { "Gedächtnis": "memory", Gesundheitscheck: "check", Test: "test" };
+const AI_PURPOSES = {
+    "Gedächtnis": "memory", Briefing: "briefing", Gesundheitscheck: "check", Test: "test",
+};
 
 async function loadAi() {
     try {
@@ -5534,6 +5553,154 @@ $("#check-now").addEventListener("click", async (ev) => {
     await changeCheckup("/run", { method: "POST" });
     $("#check-status").textContent = "";
     ev.target.disabled = false;
+});
+
+// ── The briefing ───────────────────────────────────────────────────
+
+const brief = { data: null, choices: null };
+const BRIEF_KINDS = ["calendar", "todo", "person", "weather"];
+
+async function loadBriefing() {
+    try {
+        renderBriefing(await api("/api/briefing"));
+    } catch (err) {
+        setStatus(t("generic.error", { err: err.message }), "err");
+        return;
+    }
+    await loadBriefingChoices();
+}
+
+// Names come from Home Assistant, which may take a moment.
+async function loadBriefingChoices() {
+    brief.choices = await api("/api/briefing/choices").catch(() => brief.choices);
+    renderBriefingSources();
+}
+
+async function changeBriefing(path, options) {
+    try {
+        renderBriefing(await api("/api/briefing" + path, options));
+        return true;
+    } catch (err) {
+        setStatus(t("generic.error", { err: err.message }), "err");
+        renderBriefing(await api("/api/briefing").catch(() => brief.data));
+        return false;
+    }
+}
+
+const briefAudiences = () => [["home", t("brief.for_home")], ["all", t("brief.for_all")],
+    ...CACHED_SPEAKERS.map((s) => [String(s.id), t("brief.for_person", { name: s.name })])];
+
+function renderBriefing(data) {
+    brief.data = data;
+    $("#brief-room").checked = data.room;
+    $("#brief-enabled").checked = data.enabled;
+    $$(".brief-on").forEach((el) => { el.hidden = !data.enabled; });
+    $("#brief-times").value = data.times;
+    $("#brief-hours").textContent = t("brief.hours", { hours: data.hours.join(", ") });
+    if (document.activeElement !== $("#brief-wish")) $("#brief-wish").value = data.wish;
+    $("#brief-history").checked = data.history;
+    renderBriefingSources();
+
+    const names = Object.fromEntries(briefAudiences());
+    $("#brief-lines").innerHTML = data.lines.map((line) => `<div class="mem-deleted">
+        <span>${escapeHtml(line.text)}<br><small class="meta">${escapeHtml([
+            names[line.audience], t("brief.until", { when: formatUntil(line.until) })].filter(Boolean).join(" · "))}</small></span>
+        <button type="button" class="icon-btn" data-brief-line="${line.id}" aria-label="${escapeHtml(t("mem.delete"))}" title="${escapeHtml(t("mem.delete"))}">${icon("trash")}</button>
+    </div>`).join("") || `<p class="empty">${escapeHtml(t("brief.none"))}</p>`;
+    $("#brief-run").disabled = data.running;
+    $("#brief-status").textContent = data.running ? t("brief.running")
+        : !data.last ? "" : data.last.error
+            ? t("mem.last_failed", { when: formatAgo(data.last.at), err: I18N.serverText(data.last.error) })
+            : t("brief.last", { when: formatAgo(data.last.at), n: data.last.facts });
+}
+
+function formatUntil(unixSec) {
+    const sameDay = new Date(unixSec * 1000).toDateString() === new Date().toDateString();
+    return sameDay ? formatClock(unixSec) : new Date(unixSec * 1000).toLocaleString(I18N.locale(), {
+        weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+}
+
+function renderBriefingSources() {
+    if (!brief.data) return;
+    const { sources, last } = brief.data;
+    const { choices = [], others = [], reachable = true } = brief.choices || {};
+    const names = Object.fromEntries([...choices, ...others].map((c) => [c.id, c.name]));
+    const missing = (last && last.missing) || [];
+    const audiences = briefAudiences();
+    $("#brief-sources").innerHTML = Object.entries(sources).map(([id, audience]) => `<div class="brief-source">
+        <span>${escapeHtml(names[id] || id)}${missing.includes(id)
+            ? `<br><small class="meta warn">${escapeHtml(t("brief.missing"))}</small>`
+            : BRIEF_KINDS.includes(id.split(".")[0])
+                ? ` <small class="meta">${escapeHtml(t("brief.kind_" + id.split(".")[0]))}</small>` : ""}</span>
+        <select data-brief-source="${escapeHtml(id)}" aria-label="${escapeHtml(t("brief.for", { name: names[id] || id }))}">
+            ${audiences.map(([value, name]) => `<option value="${value}"${value === audience ? " selected" : ""}>${escapeHtml(name)}</option>`).join("")}
+        </select>
+        <button type="button" class="icon-btn" data-brief-remove="${escapeHtml(id)}" aria-label="${escapeHtml(t("brief.remove", { name: names[id] || id }))}" title="${escapeHtml(t("brief.remove", { name: names[id] || id }))}">${icon("close")}</button>
+    </div>`).join("");
+
+    const groups = BRIEF_KINDS.map((domain) => [domain,
+        choices.filter((c) => c.id.startsWith(domain + ".") && !(c.id in sources))]);
+    $("#brief-add").innerHTML = `<option value="">${escapeHtml(t(reachable ? "brief.add" : "brief.unreachable"))}</option>`
+        + groups.filter(([, found]) => found.length).map(([domain, found]) =>
+            `<optgroup label="${escapeHtml(t("brief.group_" + domain))}">${found.map((c) =>
+                `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}</option>`).join("")}</optgroup>`).join("");
+}
+
+// New things are for those who live here until somebody says otherwise.
+async function addBriefingSource(id) {
+    if (await changeBriefing("/source", memJson("PUT", { entity_id: id, audience: "home" }))) {
+        await loadBriefingChoices();
+    }
+}
+
+let briefSearch = 0;
+async function findForBriefing() {
+    const wanted = $("#brief-find").value.trim();
+    const mine = ++briefSearch;
+    if (wanted.length < 2) {
+        $("#brief-found").innerHTML = "";
+        return;
+    }
+    await new Promise((done) => { setTimeout(done, 300); });
+    if (mine !== briefSearch) return;
+    const answer = await api("/api/briefing/find?q=" + encodeURIComponent(wanted)).catch(() => ({ found: [] }));
+    if (mine !== briefSearch) return;
+    const found = answer.found.filter((f) => !(f.id in brief.data.sources)).slice(0, 8);
+    $("#brief-found").innerHTML = found.map((f) => `<button type="button" class="secondary small" data-brief-add="${escapeHtml(f.id)}" title="${escapeHtml(f.id)}">${icon("plus")}<span>${escapeHtml(f.name)}</span></button>`).join("")
+        || `<span class="meta">${escapeHtml(t("mem.not_found"))}</span>`;
+}
+
+const saveBriefing = (body) => changeBriefing("/settings", memJson("PATCH", body));
+
+async function runBriefing() {
+    $("#brief-run").disabled = true;
+    $("#brief-status").textContent = t("brief.running");
+    await changeBriefing("/run", { method: "POST" });
+}
+
+$("#brief-room").addEventListener("change", (ev) => saveBriefing({ room: ev.target.checked }));
+$("#brief-enabled").addEventListener("change", (ev) => saveBriefing({ enabled: ev.target.checked }));
+$("#brief-times").addEventListener("change", (ev) => saveBriefing({ times: Number(ev.target.value) }));
+$("#brief-wish").addEventListener("change", (ev) => saveBriefing({ wish: ev.target.value }));
+$("#brief-history").addEventListener("change", (ev) => saveBriefing({ history: ev.target.checked }));
+$("#brief-run").addEventListener("click", runBriefing);
+$("#brief-find").addEventListener("input", findForBriefing);
+$("#brief-add").addEventListener("change", (ev) => { if (ev.target.value) addBriefingSource(ev.target.value); });
+$("#brief-sources").addEventListener("change", (ev) => {
+    const id = ev.target.dataset.briefSource;
+    if (id) changeBriefing("/source", memJson("PUT", { entity_id: id, audience: ev.target.value }));
+});
+$("#briefing").addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("button");
+    if (!btn) return;
+    const { briefAdd, briefRemove, briefLine } = btn.dataset;
+    if (briefAdd) {
+        await addBriefingSource(briefAdd);
+        $("#brief-find").value = "";
+        findForBriefing();
+    }
+    if (briefRemove) changeBriefing("/source", memJson("PUT", { entity_id: briefRemove }));
+    if (briefLine) changeBriefing("/lines/" + briefLine, { method: "DELETE" });
 });
 
 // ── The message board ──────────────────────────────────────────────

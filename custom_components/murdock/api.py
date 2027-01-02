@@ -115,14 +115,19 @@ class MurdockApiClient:
     async def memory_context(
         self, *, satellite_id: str | None, user_id: str | None,
         agent: str, agent_name: str, on_behalf_of: str | None = None,
+        conversation_id: str | None = None,
     ) -> dict[str, Any]:
-        """The memory block for an agent's prompt, and its tools."""
+        """The memory block for an agent's prompt, its tools and the briefing."""
         return await self._request(
             "POST", "/api/memory/context", timeout=_PROMPT_TIMEOUT,
             json={"satellite_id": satellite_id, "user_id": user_id,
                   "agent": agent, "agent_name": agent_name,
-                  "on_behalf_of": on_behalf_of},
+                  "on_behalf_of": on_behalf_of, "conversation_id": conversation_id},
         )
+
+    async def briefing(self, speaker: str | None) -> dict[str, Any]:
+        """The prepared briefing, with what concerns one person if named."""
+        return await self._request("POST", "/api/briefing/read", json={"speaker": speaker})
 
     async def who(self, *, satellite_id: str | None, user_id: str | None) -> dict[str, Any]:
         """Who is talking, if Murdock is sure enough for personal things."""
@@ -140,11 +145,13 @@ class MurdockApiClient:
         )
 
     async def memory_turn(
-        self, asked: str, answered: str, speaker_id: int | None, agent: str
+        self, asked: str, answered: str, speaker_id: int | None, agent: str,
+        conversation_id: str | None = None,
     ) -> None:
         """An exchange to learn from."""
         await self._request(
             "POST", "/api/memory/turn",
             json={"asked": asked, "answered": answered,
-                  "speaker_id": speaker_id, "agent": agent},
+                  "speaker_id": speaker_id, "agent": agent,
+                  "conversation_id": conversation_id},
         )

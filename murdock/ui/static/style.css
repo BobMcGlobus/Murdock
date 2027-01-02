@@ -680,6 +680,7 @@ input[type="text"],
 input[type="number"],
 input[type="url"],
 input[type="password"],
+input[type="date"],
 select,
 textarea {
     width: 100%;
@@ -1652,6 +1653,33 @@ button.chip-x {
     padding: 6px 0;
 }
 
+.brief-body {
+    display: grid;
+    gap: 12px;
+    margin-top: 12px;
+}
+
+.brief-body[hidden] {
+    display: none;
+}
+
+/* What goes into the briefing: its name, for whom, and a way out. */
+.brief-source {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 2px 6px;
+    padding: 6px 0;
+}
+
+.brief-source > select {
+    grid-area: 2 / 1 / auto / -1;
+}
+
+.brief-source > span {
+    overflow-wrap: anywhere;
+}
+
 .mem-deleted > span {
     overflow-wrap: anywhere;
 }
@@ -1920,6 +1948,14 @@ button.player:disabled .player-symbol {
 }
 
 @media (min-width: 600px) {
+    .brief-source {
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+    }
+
+    .brief-source > select {
+        grid-area: auto;
+    }
+
     .tiles {
         grid-template-columns: repeat(4, minmax(0, 1fr));
     }

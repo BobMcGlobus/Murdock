@@ -13,3 +13,21 @@ act_for:
       example: Anna
       selector:
         text:
+
+briefing:
+  fields:
+    speaker:
+      example: Anna
+      selector:
+        text:
+
+house_facts:
+  fields:
+    entities:
+      example: calendar.family
+      selector:
+        entity:
+          multiple: true
+    history:
+      selector:
+        boolean:

@@ -26,6 +26,7 @@ import sqlite3
 import time
 import unicodedata
 from dataclasses import asdict, dataclass
+from datetime import date, datetime, timedelta
 from threading import RLock
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -70,7 +71,8 @@ CREATE TABLE IF NOT EXISTS memory_entries (
     replaces INTEGER,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
-    deleted_at REAL
+    deleted_at REAL,
+    expires_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_memory_owner ON memory_entries(kind, speaker_id);
 
@@ -121,6 +123,8 @@ class Entry:
     created_at: float
     updated_at: float
     deleted_at: Optional[float]
+    #: Only notes end by themselves, at the end of a day.
+    expires_at: Optional[float] = None
 
     def as_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -128,6 +132,13 @@ class Entry:
     @property
     def last_touched(self) -> float:
         return max(self.updated_at, self.used_at or 0.0)
+
+    @property
+    def sentence(self) -> str:
+        """The text, with its last day where it has one."""
+        if not self.expires_at:
+            return self.text
+        return f"{self.text} (bis {datetime.fromtimestamp(self.expires_at):%d.%m.})"
 
 
 def _entry(row: sqlite3.Row) -> Entry:
@@ -142,6 +153,18 @@ def one_line(text: Any, limit: int) -> str:
     if len(flat) <= limit:
         return flat
     return flat[:limit - 1].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+
+
+def end_of(day: Any) -> float:
+    """When a note ends that is good up to this day, "2027-01-31"."""
+    try:
+        last = date.fromisoformat(str(day).strip()[:10])
+    except ValueError as exc:
+        raise ValueError("until: a day like 2027-01-31") from exc
+    ends = datetime(last.year, last.month, last.day) + timedelta(days=1)
+    if ends <= datetime.now():
+        raise ValueError("until: that day is over")
+    return ends.timestamp() - 1
 
 
 def several_lines(text: Any, limit: int) -> str:
@@ -219,6 +242,9 @@ class MemoryStore:
         self._lock = RLock()
         with self._lock:
             conn.executescript(_SCHEMA)
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(memory_entries)")}
+            if "expires_at" not in columns:
+                conn.execute("ALTER TABLE memory_entries ADD COLUMN expires_at REAL")
             conn.commit()
 
     # --- Entries -------------------------------------------------------------
@@ -231,8 +257,8 @@ class MemoryStore:
                + ("NOT NULL" if deleted else "NULL"))
         params: list = []
         if not deleted:
-            sql += " AND state = ?"
-            params.append(state)
+            sql += " AND state = ? AND (expires_at IS NULL OR expires_at > ?)"
+            params += [state, time.time()]
         if kind:
             sql += " AND kind = ?"
             params.append(kind)
@@ -250,6 +276,7 @@ class MemoryStore:
         agent: Optional[str] = None, title: Optional[str] = None, cue: Optional[str] = None,
         source: str = MANUAL, state: str = ACTIVE,
         replaces: Optional[int] = None, pinned: bool = False,
+        expires_at: Optional[float] = None,
     ) -> Entry:
         """Store an entry, in place of ``replaces`` if that is given.
 
@@ -274,6 +301,8 @@ class MemoryStore:
             agent = None
         if kind in (SKILL, CHARACTER):
             speaker_id = None
+        if kind != NOTE:
+            expires_at = None
         now = time.time()
         with self._lock:
             old = self.get(replaces) if replaces else None
@@ -290,6 +319,14 @@ class MemoryStore:
             same = next((e for e in peers + waiting if _fold(e.text) == _fold(text)
                          and (e.title, e.cue) == (title, cue)), None)
             if same is not None:
+                if (state == ACTIVE == same.state and source != LEARNED
+                        and same.expires_at != expires_at):
+                    # Said again, and for how long it holds is news.
+                    self.conn.execute(
+                        "UPDATE memory_entries SET expires_at = ?, updated_at = ? WHERE id = ?",
+                        (expires_at, now, same.id))
+                    self.conn.commit()
+                    return self.get(same.id)
                 return same
             if state == ACTIVE and len(peers) - (old is not None) >= MAX_ENTRIES[kind]:
                 self._make_room(peers, kind)
@@ -299,11 +336,11 @@ class MemoryStore:
                                   (now, old.id))
             cur = self.conn.execute(
                 "INSERT INTO memory_entries(kind, speaker_id, agent, title, cue, text, source, "
-                "state, pinned, replaces, created_at, updated_at) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "state, pinned, replaces, created_at, updated_at, expires_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (kind, speaker_id, agent, title, cue, text, source,
                  state, int(pinned),
-                 old.id if old else None, now, now))
+                 old.id if old else None, now, now, expires_at))
             self.conn.commit()
             return self.get(cur.lastrowid)
 
@@ -334,6 +371,9 @@ class MemoryStore:
                     raise ValueError("a skill needs a name")
             if changes.get("cue") is not None and entry.kind == SKILL:
                 fields["cue"] = one_line(changes["cue"], MAX_CUE) or None
+            if changes.get("until") is not None and entry.kind == NOTE:
+                # An empty day: for good.
+                fields["expires_at"] = end_of(changes["until"]) if changes["until"] else None
             if fields:
                 fields["source"] = MANUAL
                 fields["updated_at"] = time.time()
@@ -355,7 +395,7 @@ class MemoryStore:
                 raise KeyError(entry_id)
             entry = self.add(s.kind, s.text, speaker_id=s.speaker_id, agent=s.agent,
                              title=s.title, cue=s.cue, source=s.source,
-                             replaces=s.replaces)
+                             replaces=s.replaces, expires_at=s.expires_at)
             self.conn.execute("DELETE FROM memory_entries WHERE id = ?", (entry_id,))
             self.conn.commit()
             return entry
@@ -381,9 +421,11 @@ class MemoryStore:
                 raise MemoryFull(entry.kind)
             if successor is not None:
                 self.delete(successor.id)
+            # One whose time was up is wanted after all, so it stays.
             self.conn.execute(
-                "UPDATE memory_entries SET deleted_at = NULL, state = ? WHERE id = ?",
-                (ACTIVE, entry_id))
+                "UPDATE memory_entries SET deleted_at = NULL, state = ?, expires_at = "
+                "CASE WHEN expires_at > ? THEN expires_at END WHERE id = ?",
+                (ACTIVE, time.time(), entry_id))
             self.conn.commit()
             return self.get(entry_id)
 
@@ -487,6 +529,9 @@ class MemoryStore:
     def tidy(self) -> None:
         now = time.time()
         with self._lock:
+            self.conn.execute(
+                "UPDATE memory_entries SET deleted_at = expires_at "
+                "WHERE expires_at <= ? AND deleted_at IS NULL", (now,))
             self.conn.execute("DELETE FROM memory_entries WHERE deleted_at < ?",
                               (now - KEEP_DELETED_DAYS * 86400,))
             self.conn.execute("DELETE FROM memory_turns WHERE created_at < ?",
@@ -504,7 +549,7 @@ class MemoryStore:
                 entries.append({
                     "kind": e.kind, "person": names.get(e.speaker_id), "agent": e.agent,
                     "title": e.title, "cue": e.cue, "text": e.text, "source": e.source,
-                    "state": e.state, "pinned": e.pinned,
+                    "state": e.state, "pinned": e.pinned, "expires_at": e.expires_at,
                 })
         return {
             "entries": entries,
@@ -529,7 +574,8 @@ class MemoryStore:
                     raw["kind"], raw["text"], speaker_id=ids.get(person), agent=raw.get("agent"),
                     title=raw.get("title"), cue=raw.get("cue"),
                     source=raw.get("source") or MANUAL,
-                    state=raw.get("state") or ACTIVE, pinned=bool(raw.get("pinned")))
+                    state=raw.get("state") or ACTIVE, pinned=bool(raw.get("pinned")),
+                    expires_at=raw.get("expires_at"))
                 count += 1
             except (KeyError, ValueError) as exc:
                 _LOGGER.warning("Backup: a memory entry was not restored: %s", exc)

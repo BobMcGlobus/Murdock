@@ -17,6 +17,7 @@ from murdock.core.context import AppContext
 
 from .auth import ApiAuth, AuthMiddleware
 from .routes_auth import router as auth_router
+from .routes_briefing import router as briefing_router
 from .routes_backup import router as backup_router
 from .routes_integration import router as integration_router
 from .routes_assistant import ai_router, board_router, checkup_router
@@ -50,12 +51,14 @@ def create_app(context: AppContext, auth: Optional[ApiAuth] = None) -> FastAPI:
         rooms = asyncio.create_task(_keep_rooms_current(context))
         learning = asyncio.create_task(context.learner.run())
         checking = asyncio.create_task(context.health.run())
+        briefing = asyncio.create_task(context.briefing.run())
         # Satellites an earlier run left with their microphone off.
         context.quiet.touch()
         yield
         rooms.cancel()
         learning.cancel()
         checking.cancel()
+        briefing.cancel()
         await context.ai.close()
         context.quiet.close()
 
@@ -83,6 +86,7 @@ def create_app(context: AppContext, auth: Optional[ApiAuth] = None) -> FastAPI:
     app.include_router(ai_router)
     app.include_router(checkup_router)
     app.include_router(board_router)
+    app.include_router(briefing_router)
     app.include_router(stt_services_router)
     app.include_router(voice_training_router)
     app.include_router(wake_router)

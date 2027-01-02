@@ -54,6 +54,33 @@ _MEMORY_CHOICES = """
 {{ {'tasks': ns.tasks, 'users': ns.users} | to_json }}
 """
 
+# What can be added to the briefing as a whole.
+_BRIEFING_CHOICES = """
+{%- set ns = namespace(found=[]) -%}
+{%- for s in states if s.domain in ("calendar", "todo", "person", "weather") -%}
+{%- set ns.found = ns.found + [{"id": s.entity_id, "name": s.name}] -%}
+{%- endfor -%}
+{{ ns.found | to_json }}"""
+
+# Sensors and the like, by a part of their name.
+_FIND_ENTITIES = """
+{%- set ns = namespace(found=[]) -%}
+{%- for s in states if ns.found | length < 20 and (wanted in s.name | lower or wanted in s.entity_id)
+    and s.domain in ("sensor", "binary_sensor", "switch", "input_boolean", "input_select",
+    "input_number", "input_text", "input_datetime", "counter", "timer", "cover", "lock",
+    "climate", "vacuum", "lawn_mower", "fan", "valve", "water_heater", "sun", "select") -%}
+{%- set ns.found = ns.found + [{"id": s.entity_id, "name": s.name}] -%}
+{%- endfor -%}
+{{ ns.found | to_json }}"""
+
+# The names of entities that were chosen earlier.
+_NAMES = """
+{%- set ns = namespace(found={}) -%}
+{%- for e in wanted if states[e] -%}
+{%- set ns.found = dict(ns.found, **{e: states[e].name}) -%}
+{%- endfor -%}
+{{ ns.found | to_json }}"""
+
 
 class HomeAssistantClient:
     """Minimal HA client for setting input_text values and firing events."""
@@ -379,38 +406,72 @@ class HomeAssistantClient:
     ) -> object:
         """Have a Home Assistant AI task answer ``instructions``, the preferred
         one without ``entity_id``. Raises ``RuntimeError`` when that fails."""
-        if not self.configured:
-            raise RuntimeError("Home Assistant is not configured")
         data = {"task_name": task_name, "instructions": instructions}
         if entity_id:
             data["entity_id"] = entity_id
         try:
+            return (await self._answer("ai_task", "generate_data", data, timeout))["data"]
+        except (KeyError, TypeError) as exc:
+            raise RuntimeError("ai_task.generate_data returned nothing") from exc
+
+    async def _answer(self, domain: str, service: str, data: dict, timeout: float) -> object:
+        """What a service returns. Raises ``RuntimeError`` without an answer."""
+        if not self.configured:
+            raise RuntimeError("Home Assistant is not configured")
+        try:
             response = await self._get_client().post(
-                "/api/services/ai_task/generate_data?return_response",
-                json=data, timeout=timeout)
+                f"/api/services/{domain}/{service}?return_response", json=data, timeout=timeout)
         except httpx.HTTPError as exc:
             raise RuntimeError(f"Home Assistant did not answer: {type(exc).__name__}") from exc
         if response.status_code >= 400:
-            raise RuntimeError(f"ai_task.generate_data failed ({response.status_code}): "
+            raise RuntimeError(f"{domain}.{service} failed ({response.status_code}): "
                                f"{response.text[:200]}")
         try:
-            return response.json()["service_response"]["data"]
+            return response.json()["service_response"]
         except (KeyError, TypeError, ValueError) as exc:
-            raise RuntimeError("ai_task.generate_data returned nothing") from exc
+            raise RuntimeError(f"{domain}.{service} returned nothing") from exc
 
-    async def memory_choices(self) -> Optional[dict]:
-        """The AI tasks that can read conversations, and the people with an
-        account. None when Home Assistant gives no answer."""
+    async def house_facts(self, entities: list[str], history: bool) -> dict:
+        """What the briefing is made from, collected by the integration."""
+        # Home Assistant answers 400 for an action it does not have.
+        try:
+            answer = await self._answer(
+                "murdock", "house_facts", {"entities": entities, "history": history}, 60.0)
+        except RuntimeError as exc:
+            if "failed (400)" in str(exc):
+                raise RuntimeError(
+                    "Home Assistant needs version 0.8.0 of the Murdock integration") from exc
+            raise
+        if not isinstance(answer, dict):
+            raise RuntimeError("murdock.house_facts returned nothing")
+        return answer
+
+    async def _template(self, template: str, **variables: object) -> Optional[object]:
+        """A template's JSON, None when Home Assistant gives no answer."""
         if not self.configured:
             return None
         try:
             response = await self._get_client().post(
-                "/api/template", json={"template": _MEMORY_CHOICES})
+                "/api/template", json={"template": template, "variables": variables})
             response.raise_for_status()
             return response.json()
         except Exception as exc:
-            _LOGGER.debug("Could not ask Home Assistant for its AI tasks: %s", exc)
+            _LOGGER.debug("Home Assistant did not answer a template: %s", exc)
             return None
+
+    async def briefing_choices(self) -> Optional[list]:
+        return await self._template(_BRIEFING_CHOICES)
+
+    async def find_entities(self, wanted: str) -> Optional[list]:
+        return await self._template(_FIND_ENTITIES, wanted=wanted.strip().lower())
+
+    async def entity_names(self, entities: list[str]) -> dict:
+        return await self._template(_NAMES, wanted=entities) or {} if entities else {}
+
+    async def memory_choices(self) -> Optional[dict]:
+        """The AI tasks that can read conversations, and the people with an
+        account. None when Home Assistant gives no answer."""
+        return await self._template(_MEMORY_CHOICES)
 
     def publish_async(self, coro) -> None:
         """Schedule a fire-and-forget coroutine on the running loop."""

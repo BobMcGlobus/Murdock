@@ -4,7 +4,7 @@ Registered like Herold's API; enable it in the conversation agent's
 options (Voice assistants → agent → LLM APIs). Until 2026.10 Home
 Assistant built the prompt again on every turn. Since then it keeps it for
 the whole conversation; ``conversations.py`` makes it build a new one when
-the voice changes.
+the voice or the house changes.
 
 One API for all entries: its id is the integration's, and Home Assistant
 refuses a second API under the same id. Each turn picks the entry that
@@ -14,6 +14,7 @@ answers for the turn's device (``selection.pick_coordinator``).
 from __future__ import annotations
 
 import logging
+from functools import partial
 from typing import TYPE_CHECKING
 
 from homeassistant.core import callback
@@ -22,6 +23,7 @@ from homeassistant.helpers import llm
 from .api import MurdockApiError
 from .const import DOMAIN
 from .conversations import Conversations, Exchange, Told
+from .house import lines_that_hold, prepared_lines, room_overview, room_scene
 from .memory import MemoryTool
 from .selection import pick_coordinator
 from .services import ordered_by
@@ -168,9 +170,33 @@ class MurdockLLMApi(llm.API):
             await coordinator.api.memory_turn(
                 exchange.asked, exchange.answered,
                 exchange.told.speaker_id, exchange.told.agent_id or "default",
+                exchange.conversation_id,
             )
         except MurdockApiError as exc:
             _LOGGER.debug("An exchange was not handed to Murdock: %s", exc)
+
+    def _about_now(self, memory: dict, device_id: str | None) -> str:
+        """The briefing and the state of the room, as far as they are switched
+        on in Murdock. Nobody gets no answer because of them."""
+        try:
+            return "\n".join(filter(None, [
+                prepared_lines(self.hass, memory.get("briefing")),
+                room_overview(self.hass, device_id) if memory.get("room") else "",
+            ]))
+        except Exception:
+            _LOGGER.exception("No overview of the house for this conversation")
+            return ""
+
+    def _scene(self, memory: dict, device_id: str | None) -> str:
+        """What :meth:`_about_now` tells, as far as a change matters."""
+        try:
+            return "\n".join([
+                *lines_that_hold(self.hass, memory.get("briefing")),
+                room_scene(self.hass, device_id) if memory.get("room") else "",
+            ])
+        except Exception:
+            _LOGGER.debug("The house could not be compared", exc_info=True)
+            return ""
 
     def coordinator_for(self, device_id: str | None) -> MurdockCoordinator | None:
         return pick_coordinator(
@@ -189,11 +215,13 @@ class MurdockLLMApi(llm.API):
         memory = None
         # Somebody at a device speaks for themselves.
         errand = None if device_id else ordered_by(self.hass, llm_context.context)
+        log = _current_chat_log()
         if coordinator is not None:
             memory = await coordinator.async_memory(
                 device_id,
                 llm_context.context.user_id if llm_context.context else None,
                 agent, assistant_name(self.hass, agent_id), on_behalf_of=errand,
+                conversation_id=log.conversation_id if log else None,
             )
         known = memory if memory and memory.get("enabled") else {}
         prompt = build_api_prompt(coordinator, llm_context, known.get("guessed"))
@@ -201,7 +229,12 @@ class MurdockLLMApi(llm.API):
             # First what stays the same from one conversation to the next:
             # providers cache a prompt up to the first difference.
             prompt = f"{known['prompt']}\n{prompt}"
-        if (log := _current_chat_log()) is not None:
+        # Last what differs every time.
+        if about_now := self._about_now(memory or {}, device_id):
+            prompt = f"{prompt}\n{about_now}"
+        if log is not None:
+            house = {k: memory[k] for k in ("briefing", "room") if (memory or {}).get(k)}
+            look = partial(self._scene, house, device_id) if house else None
             self.conversations.told(log.conversation_id, Told(
                 device_id, agent_id,
                 # Without an answer from Murdock the next turn tries again. What
@@ -209,6 +242,7 @@ class MurdockLLMApi(llm.API):
                 heard=heard if memory is not None and errand is None else None,
                 speaker_id=known.get("speaker_id"),
                 learn=bool(known.get("learning")),
+                scene=look() if look else "", look=look,
             ))
         return llm.APIInstance(
             api=self,

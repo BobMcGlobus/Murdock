@@ -36,6 +36,7 @@
         <symbol id="i-mail" viewBox="0 0 24 24"><path d="M5 5.8h14A1.2 1.2 0 0 1 20.2 7v10a1.2 1.2 0 0 1-1.2 1.2H5A1.2 1.2 0 0 1 3.8 17V7A1.2 1.2 0 0 1 5 5.8z"/><path d="m4.4 7.2 7.6 5.8 7.6-5.8"/></symbol>
         <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3.6 12.4h4l2.2-6 4 11.6 2.4-5.6h4.2"/></symbol>
         <symbol id="i-spark" viewBox="0 0 24 24"><path d="M10.6 5.2c.9 4.4 2.9 6.4 7.2 7.2-4.3.8-6.3 2.8-7.2 7.2-.9-4.4-2.9-6.4-7.2-7.2 4.3-.8 6.3-2.8 7.2-7.2z"/><path d="M18.4 3.6v4.2M16.3 5.7h4.2"/></symbol>
+        <symbol id="i-brief" viewBox="0 0 24 24"><path d="M5 4.8h11.2v12.4a2 2 0 0 0 2 2H7a2 2 0 0 1-2-2z"/><path d="M16.2 9H19v8.2a1.4 1.4 0 0 1-2.8 0"/><path d="M8 8.6h5.2M8 12h5.2M8 15.4h3.4"/></symbol>
         <symbol id="i-house" viewBox="0 0 24 24"><path d="M12 3.8 20.2 12H18v7.2H6V12H3.8z"/><circle cx="12" cy="12.6" r="1.5"/><path d="M12 14.1v5.1"/></symbol>
         <symbol id="i-archive" viewBox="0 0 24 24"><path d="M4 5h16v4H4z"/><path d="M5.4 9v9.6a.9.9 0 0 0 .9.9h11.4a.9.9 0 0 0 .9-.9V9"/><path d="M9.8 13h4.4"/></symbol>
         <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7.5h8.2M17 7.5h3M4 16.5h3M11.8 16.5H20"/><circle cx="14.6" cy="7.5" r="2.4"/><circle cx="9.4" cy="16.5" r="2.4"/></symbol>
@@ -373,6 +374,14 @@
                             </span>
                             <span class="entry-trail"><svg class="icon" aria-hidden="true"><use href="#i-next"></use></svg></span>
                         </a>
+                        <a class="entry" href="#more/briefing" data-menu="briefing">
+                            <span class="entry-lead"><svg class="icon" aria-hidden="true"><use href="#i-brief"></use></svg></span>
+                            <span class="entry-main">
+                                <span class="entry-title" data-i18n="more.briefing">Briefing</span>
+                                <span class="entry-sub" data-i18n="more.briefing_sub">What is going on in the house</span>
+                            </span>
+                            <span class="entry-trail"><svg class="icon" aria-hidden="true"><use href="#i-next"></use></svg></span>
+                        </a>
                         <a class="entry" href="#more/board" data-menu="board">
                             <span class="entry-lead"><svg class="icon" aria-hidden="true"><use href="#i-mail"></use></svg></span>
                             <span class="entry-main">
@@ -393,7 +402,7 @@
                             <span class="entry-lead"><svg class="icon" aria-hidden="true"><use href="#i-spark"></use></svg></span>
                             <span class="entry-main">
                                 <span class="entry-title" data-i18n="more.ai">Internal AI</span>
-                                <span class="entry-sub" data-i18n="more.ai_sub">Memory, health check</span>
+                                <span class="entry-sub" data-i18n="more.ai_sub">Connection and usage</span>
                             </span>
                             <span class="entry-trail"><svg class="icon" aria-hidden="true"><use href="#i-next"></use></svg></span>
                         </a>
@@ -979,6 +988,13 @@
                             <p class="meta" data-i18n="mem.strict_always">This is about personal notes. What belongs to the household is there for everybody, and only people who live here can change it.</p>
                         </div>
                         <div class="card mem-on">
+                            <label class="switch">
+                                <input type="checkbox" id="mem-thread">
+                                <span data-i18n="mem.thread">Go on with a talk in the next room</span>
+                                <small class="meta" data-i18n="mem.thread_hint">For an hour, every assistant knows what somebody who was recognised last talked about, on any device. It is kept in memory only and is gone after a restart.</small>
+                            </label>
+                        </div>
+                        <div class="card mem-on">
                             <h2 data-i18n="mem.learn_title">Learn from conversations</h2>
                             <label>
                                 <span data-i18n="mem.learn">What may change by itself</span>
@@ -1039,6 +1055,66 @@
                             <div id="mem-accounts"></div>
                             <div id="mem-deleted"></div>
                         </details>
+                    </div>
+
+                    <div class="sub" data-sub="briefing" id="briefing">
+                        <header class="page-head">
+                            <a class="back" href="#more" data-i18n-aria="nav.back" aria-label="Back"><svg class="icon" aria-hidden="true"><use href="#i-back"></use></svg></a>
+                            <h1 data-i18n="more.briefing">Briefing</h1>
+                        </header>
+                        <p class="lead" data-i18n="brief.lead">Here the assistants learn what is going on in the house before they answer. They do not have to look first, and answer faster.</p>
+                        <div class="card">
+                            <label class="switch">
+                                <input type="checkbox" id="brief-room">
+                                <span data-i18n="brief.room">Tell them the state of the room</span>
+                                <small class="meta" data-i18n="brief.room_hint">Lights, doors, shutters, temperature and the like, in the room somebody is talking in, and in short for the rest of the house. Fresh with every question and without any extra AI. Only what Home Assistant exposes to voice assistants.</small>
+                            </label>
+                        </div>
+                        <div class="card">
+                            <label class="switch">
+                                <input type="checkbox" id="brief-enabled">
+                                <span data-i18n="brief.enable">Prepare a briefing</span>
+                                <small class="meta"><span data-i18n="brief.enable_hint">The internal AI writes down what matters in the next hours: rain while a window is open, an appointment, a door that was forgotten. For that, its service gets the state of what is exposed to voice assistants, the weather, and what you add below.</span> <a href="#more/ai" data-i18n="mem.ai_change">Change</a></small>
+                            </label>
+                            <div class="brief-on brief-body">
+                                <label>
+                                    <span data-i18n="brief.times">How often</span>
+                                    <select id="brief-times">
+                                        <option value="2" data-i18n="brief.times_2">Twice a day</option>
+                                        <option value="4" data-i18n="brief.times_4">Four times a day</option>
+                                        <option value="8" data-i18n="brief.times_8">Every two hours during the day</option>
+                                    </select>
+                                    <small class="meta" id="brief-hours"></small>
+                                </label>
+                                <label>
+                                    <span data-i18n="brief.wish">What matters to you?</span>
+                                    <textarea id="brief-wish" rows="2" maxlength="300" data-i18n-ph="brief.wish_ph" placeholder="Say, tell me when I should air the rooms, or that the bins go out tomorrow"></textarea>
+                                </label>
+                                <label class="switch">
+                                    <input type="checkbox" id="brief-history">
+                                    <span data-i18n="brief.history">Look back at the last hours as well</span>
+                                    <small class="meta" data-i18n="brief.history_hint">When doors, windows and locks were used, and whether the vacuum was out. Assistants only tell those who live here.</small>
+                                </label>
+                            </div>
+                        </div>
+                        <div class="card brief-on">
+                            <h2 data-i18n="brief.sources">What else goes in</h2>
+                            <p class="meta" data-i18n="brief.sources_hint">Each group you choose gets a request of its own. What is only for one person was never in front of the AI when it wrote for the others.</p>
+                            <div id="brief-sources"></div>
+                            <div class="row">
+                                <select id="brief-add" class="roomy" data-i18n-aria="brief.add" aria-label="Add a calendar, a list or a person"></select>
+                                <input type="text" id="brief-find" class="roomy" maxlength="60" autocomplete="off" data-i18n-ph="brief.find" placeholder="Find a sensor or a device" data-i18n-aria="brief.find" aria-label="Find a sensor or a device">
+                            </div>
+                            <div class="row" id="brief-found"></div>
+                        </div>
+                        <div class="card brief-on">
+                            <h2 data-i18n="brief.now">The briefing right now</h2>
+                            <div id="brief-lines"></div>
+                            <div class="row">
+                                <button type="button" class="secondary" id="brief-run" data-i18n="brief.run">Prepare it now</button>
+                                <span class="meta" id="brief-status"></span>
+                            </div>
+                        </div>
                     </div>
 
                     <div class="sub" data-sub="board" id="board">
@@ -1113,7 +1189,7 @@
                             <a class="back" href="#more" data-i18n-aria="nav.back" aria-label="Back"><svg class="icon" aria-hidden="true"><use href="#i-back"></use></svg></a>
                             <h1 data-i18n="more.ai">Internal AI</h1>
                         </header>
-                        <p class="lead" data-i18n="ai.lead">Murdock itself uses an AI to look after the memory and to sum up the health check. Your voice assistants keep their own. A small, cheap model is enough.</p>
+                        <p class="lead" data-i18n="ai.lead">Murdock itself uses an AI to look after the memory, to prepare the briefing and to sum up the health check. Your voice assistants keep their own. A small, cheap model is enough.</p>
                         <div class="card">
                             <h2 data-i18n="ai.connection">Connection</h2>
                             <label>
@@ -1122,7 +1198,7 @@
                                     <option value="homeassistant" data-i18n="ai.source_ha">An AI task in Home Assistant</option>
                                     <option value="api" data-i18n="ai.source_api">Directly at a service</option>
                                 </select>
-                                <small class="meta" data-i18n="ai.privacy">When it looks after the memory, the service gets conversations and notes of the people switched on there. For the health check it only gets figures.</small>
+                                <small class="meta" data-i18n="ai.privacy">When it looks after the memory, the service gets conversations and notes of the people switched on there. For the briefing it gets the state of the house and what you added there. For the health check it only gets figures.</small>
                             </label>
                             <label id="ai-ha">
                                 <span data-i18n="mem.task">AI task</span>
