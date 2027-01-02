@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import List, Optional
 
@@ -159,7 +160,6 @@ async def embedding_map(
     Declared before the /{speaker_id} routes so the literal path isn't
     swallowed by the int path parameter.
     """
-    import asyncio
 
     from murdock.core.embedding_map import compute_embedding_map
 
@@ -267,7 +267,7 @@ async def get_sample_audio(sample_id: int, ctx: AppContext = Depends(get_context
 
 @router.delete("/samples/{sample_id}")
 async def delete_sample(sample_id: int, ctx: AppContext = Depends(get_context)):
-    if not ctx.speakers.delete_sample(sample_id):
+    if not await asyncio.to_thread(ctx.speakers.delete_sample, sample_id):
         raise HTTPException(status_code=404, detail="Sample not found")
     ctx.schedule_recalibration()
     return {"deleted": True}
@@ -317,7 +317,8 @@ async def enroll(
     effective_filename = filename or (audio.filename if audio.filename else None)
 
     try:
-        result = ctx.speakers.enroll(
+        result = await asyncio.to_thread(
+            ctx.speakers.enroll,
             speaker_name=name.strip(),
             pcm_bytes=pcm,
             duration_sec=duration,
@@ -391,7 +392,6 @@ async def speaker_health(speaker_id: int, ctx: AppContext = Depends(get_context)
     speaker = ctx.speakers.get_speaker(speaker_id)
     if not speaker:
         raise HTTPException(status_code=404, detail="Speaker not found")
-    import asyncio
     data = await asyncio.to_thread(ctx.speakers.speaker_health, speaker_id)
     data["name"] = speaker.name
     return data
@@ -403,7 +403,6 @@ async def rescore_speaker(speaker_id: int, ctx: AppContext = Depends(get_context
     speaker = ctx.speakers.get_speaker(speaker_id)
     if not speaker:
         raise HTTPException(status_code=404, detail="Speaker not found")
-    import asyncio
     count = await asyncio.to_thread(ctx.speakers.rescore_all_samples, speaker_id)
     return RescoreResponse(speaker_id=speaker_id, rescored=count)
 
@@ -411,7 +410,6 @@ async def rescore_speaker(speaker_id: int, ctx: AppContext = Depends(get_context
 @router.post("/rescore-all", response_model=List[RescoreResponse])
 async def rescore_all(ctx: AppContext = Depends(get_context)):
     """Recompute quality scores for all samples of all speakers."""
-    import asyncio
     results: List[RescoreResponse] = []
     for speaker in ctx.speakers.list_speakers():
         count = await asyncio.to_thread(

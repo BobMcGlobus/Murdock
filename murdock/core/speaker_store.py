@@ -275,9 +275,11 @@ class SpeakerStore:
             row = self.conn.execute(
                 "SELECT speaker_id FROM speaker_samples WHERE id = ?", (sample_id,)
             ).fetchone()
-            if not row:
-                return False
-            speaker_id = row["speaker_id"]
+        if not row:
+            return False
+        speaker_id = row["speaker_id"]
+        self._embed_ahead(speaker_id)
+        with self._lock:
             self.conn.execute("DELETE FROM speaker_samples WHERE id = ?", (sample_id,))
             self._rebuild_centroid(speaker_id)
             self.conn.commit()
@@ -470,6 +472,7 @@ class SpeakerStore:
 
         quality_value = quality.composite if quality else None
 
+        self._embed_ahead(speaker_id, wav_bytes)
         with self._lock:
             cur = self.conn.execute(
                 "INSERT INTO speaker_samples("
@@ -553,6 +556,7 @@ class SpeakerStore:
                 _LOGGER.warning("Quality scoring failed: %s", exc)
             rows.append((encode_wav(pcm), duration, quality))
 
+        self._embed_ahead(known.id if known else None, *(wav for wav, _, _ in rows))
         now = time.time()
         with self._lock:
             try:
@@ -635,6 +639,7 @@ class SpeakerStore:
         except Exception as exc:
             _LOGGER.warning("Quality scoring failed for auto-enroll: %s", exc)
 
+        self._embed_ahead(speaker_id, wav_bytes)
         with self._lock:
             auto_samples = self.conn.execute(
                 "SELECT id, quality_score FROM speaker_samples "
@@ -1106,8 +1111,7 @@ class SpeakerStore:
     def _sample_embedding(self, wav: bytes) -> np.ndarray:
         """The embedding of a stored sample, computed once per recording.
 
-        Every learned command rebuilds the centroids from all samples, and
-        verification waits for the lock meanwhile.
+        Every learned command rebuilds the centroids from all samples.
         """
         from .audio import decode_wav, to_mono_16k_pcm
         key = hashlib.blake2b(wav, digest_size=16).digest()
@@ -1119,6 +1123,22 @@ class SpeakerStore:
                 self._sample_embeddings.clear()
             self._sample_embeddings[key] = emb
         return emb
+
+    def _embed_ahead(self, speaker_id: Optional[int], *new: bytes) -> None:
+        """Embed a speaker's samples, and ``new`` ones, without the lock.
+
+        After a restart none is known yet, which takes seconds. Verification
+        and the assistants' memory need the lock, and somebody is waiting for
+        an answer. Call this before taking it to rebuild the centroids.
+        """
+        with self._lock:
+            stored = [bytes(row["audio"]) for row in self.conn.execute(
+                "SELECT audio FROM speaker_samples WHERE speaker_id = ?", (speaker_id,))]
+        for wav in (*stored, *new):
+            try:
+                self._sample_embedding(wav)
+            except ValueError:
+                pass  # the rebuild skips it too, and says so
 
     def _compute_centroid(
         self, speaker_id: int

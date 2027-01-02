@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import List, Optional
 
@@ -142,7 +143,8 @@ async def assign_unknown(
     pcm = to_mono_16k_pcm(pcm, rate, width, channels)
     duration = len(pcm) / (16000 * 2)
     try:
-        result = ctx.speakers.enroll(
+        result = await asyncio.to_thread(
+            ctx.speakers.enroll,
             speaker_name=body.speaker_name,
             pcm_bytes=pcm,
             duration_sec=duration,
@@ -295,7 +297,8 @@ async def bulk_assign_unknown(
             pcm, rate, width, channels = decode_wav(wav)
             pcm = to_mono_16k_pcm(pcm, rate, width, channels)
             duration = len(pcm) / (16000 * 2)
-            result = ctx.speakers.enroll(
+            result = await asyncio.to_thread(
+                ctx.speakers.enroll,
                 speaker_name=name,
                 pcm_bytes=pcm,
                 duration_sec=duration,

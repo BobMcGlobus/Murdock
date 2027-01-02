@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 import logging
+import threading
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from fastapi.testclient import TestClient
 from test_transcript_audio import JONAS, _pcm, _run, _setup, _tone
 
+from murdock.api.app import create_app
+from murdock.api.auth import ApiAuth
+from murdock.config import Settings
 from murdock.core import speaker_store
+from murdock.core.audio import encode_wav
+from murdock.core.context import AppContext
 from murdock.core.db import open_db
 from murdock.core.speaker_store import SpeakerStore
+from murdock.core.unknown_store import UnknownStore
 
 CAP = 5
 
@@ -126,6 +134,73 @@ def test_a_recording_is_embedded_once(store, monkeypatch):
     _learn(store, "bathroom")
     assert len(store._sample_embeddings) <= 4
     assert store.conn.execute("SELECT enrollment_count FROM speakers").fetchone()[0] == CAP
+
+
+class _LockProbe(_Embedder):
+    """Notes whether somebody else could use the store while it embeds."""
+
+    def __init__(self):
+        super().__init__()
+        self.lock = None
+        self.free = []
+
+    def embed_pcm(self, pcm: bytes) -> np.ndarray:
+        def probe():
+            free = self.lock.acquire(blocking=False)
+            if free:
+                self.lock.release()
+            self.free.append(free)
+
+        thread = threading.Thread(target=probe)
+        thread.start()
+        thread.join()
+        return super().embed_pcm(pcm)
+
+
+@pytest.mark.parametrize("change", [
+    lambda s: _learn(s, "bathroom"),
+    lambda s: s.enroll("anna", b"\x07\x00" * 16000, 1.0),
+    lambda s: s.enroll_many("anna", [b"\x07\x00" * 16000, b"\x08\x00" * 16000]),
+    lambda s: s.delete_sample(1),
+], ids=["learn", "enroll", "enroll_many", "delete"])
+def test_nobody_waits_while_samples_are_embedded(store, change):
+    for _ in range(3):
+        _learn(store, "study")
+    # As after a restart: no embedding is known.
+    store._sample_embeddings.clear()
+    store.embedder = _LockProbe()
+    store.embedder.lock = store._lock
+    change(store)
+    assert len(store.embedder.free) >= 3
+    assert all(store.embedder.free)
+
+
+def test_samples_come_and_go_through_the_web_interface(store, tmp_path):
+    store.quality = None  # only the number is faked here, the page wants the details
+    unknown = UnknownStore(store.conn)
+    ctx = AppContext(
+        settings=Settings(), db=store.conn, embedder=store.embedder, vad=None,
+        speakers=store, unknown=unknown, ha=None, mqtt=None, recognition=None,
+    )
+    auth = ApiAuth(tmp_path, env_token="secret", under_supervisor=False)
+    client = TestClient(create_app(ctx, auth=auth), headers={"Authorization": "Bearer secret"})
+    pcm = b"\x07\x00" * 16000
+    heard = [unknown.record(f"s{n}", pcm, np.eye(192, dtype=np.float32)[0], 1.0, 0.5)
+             for n in range(2)]
+
+    added = client.post("/api/speakers/enroll", data={"name": "anna"},
+                        files={"audio": ("a.wav", encode_wav(pcm), "audio/wav")})
+    assert added.status_code == 200, added.text
+    one = client.post(f"/api/unknown/{heard[0]}/assign", json={"speaker_name": "anna"})
+    assert one.json()["total_samples"] == 2
+    many = client.post("/api/unknown/bulk-assign",
+                       json={"speaker_name": "anna", "sample_ids": [heard[1]]})
+    assert many.json()["total_samples"] == 3 and many.json()["errors"] == []
+
+    gone = f"/api/speakers/samples/{added.json()['sample_id']}"
+    assert client.delete(gone).json() == {"deleted": True}
+    assert client.delete(gone).status_code == 404
+    assert store.get_speaker(1).enrollment_count == 2
 
 
 @pytest.mark.parametrize("learned, line", [

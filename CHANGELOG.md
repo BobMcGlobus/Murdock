@@ -26,6 +26,13 @@ switch it on under More → Memory, and then per person.
 
 Needs version 0.6.0 of the Home Assistant integration.
 
+### The first command after a restart no longer blocks Murdock
+
+Murdock learns from the first recognised command after a restart, and that took
+its voice samples out of use for seconds: nine with 88 samples. The assistant got
+no memory meanwhile, and the next command had to wait. Now the samples stay in
+use while they are read.
+
 ### The speaker line no longer goes stale
 
 Since 2026.11, Home Assistant builds an agent's prompt once per conversation
