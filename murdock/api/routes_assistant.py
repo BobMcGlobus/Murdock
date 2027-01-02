@@ -56,7 +56,7 @@ async def ai_test(ctx: AppContext = Depends(get_context)):
     """One tiny request, to see whether the address, key and model work."""
     try:
         answer = await ctx.ai.ask(
-            "Test", "Antworte nur mit dem Wort: bereit", ai_task=ctx.memory.ai_task)
+            "Test", "Antworte nur mit dem Wort: bereit")
     except LimitReached as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     except RuntimeError as exc:

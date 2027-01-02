@@ -24,7 +24,7 @@ COMMANDS = ["Timer neunten.", "Ich meine, Timer auf neunten bitte.", "Licht an",
 @pytest.fixture
 def heard(ctx):  # noqa: F811
     ctx.recognition = RecognitionLog(ctx.db)
-    ctx.requests, ctx.reply = [], []
+    ctx.requests, ctx.asked_at, ctx.reply = [], [], []
     ctx.get_vocabulary_store().save_snapshot({
         "entities": [{"entity_id": "light.bett", "name": "Bett Lightstrip", "aliases": [],
                       "area": "Schlafzimmer", "domain": "light"}],
@@ -32,6 +32,7 @@ def heard(ctx):  # noqa: F811
 
     async def generate_data(task_name, instructions, entity_id=None, timeout=120.0):
         ctx.requests.append(instructions)
+        ctx.asked_at.append(entity_id)
         if isinstance(ctx.reply, Exception):
             raise ctx.reply
         return json.dumps({"corrections": [{"wrong": w, "right": r} for w, r in ctx.reply]})
@@ -113,6 +114,13 @@ def test_what_the_ai_gets_to_see(heard):
     for kept_back in ("Gast", "4711", "Fernseher", "vorletztem"):
         assert kept_back not in commands
     assert commands.count("Licht an") == 1 and "Namen: Bett Lightstrip, Schlafzimmer" in asked
+
+
+def test_the_commands_only_go_to_the_ai_that_was_chosen(heard):
+    look(heard)
+    heard.memory.configure(ai_task="ai_task.at_home")
+    look(heard)
+    assert heard.asked_at == [None, "ai_task.at_home"]
 
 
 def test_a_long_history_fits(heard):

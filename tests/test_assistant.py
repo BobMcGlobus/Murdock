@@ -72,7 +72,8 @@ def test_the_ai_asks_the_service_and_counts_what_it_cost(ctx):
 
 def test_without_a_service_home_assistant_is_asked(ctx):
     ctx.ha.answer = "bereit"
-    assert asyncio.run(ctx.ai.ask("Test", "Hallo", ai_task="ai_task.one")) == "bereit"
+    ctx.memory.configure(ai_task="ai_task.one")
+    assert asyncio.run(ctx.ai.ask("Test", "Hallo")) == "bereit"
     assert ctx.ha.asked == [("Hallo", "ai_task.one")]
     assert ctx.ai.status()["tokens_24h"] > 0
 

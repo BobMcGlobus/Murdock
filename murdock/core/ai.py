@@ -169,14 +169,13 @@ class InternalAI:
 
     # --- Asking ------------------------------------------------------------------
 
-    async def ask(
-        self, purpose: str, instructions: str, *, ai_task: Optional[str] = None,
-    ) -> Any:
+    async def ask(self, purpose: str, instructions: str) -> Any:
         """The model's answer. Raises ``RuntimeError`` when there is none.
 
-        ``ai_task`` names the Home Assistant AI task to use, where that is
-        the source; empty for the one Home Assistant prefers.
+        Everything goes to the one service that was chosen: the API, or the
+        AI task in Home Assistant, where empty means the one it prefers.
         """
+        ai_task = self.ctx.memory.ai_task
         spent = self.status()["tokens_24h"]
         if spent + _roughly(instructions) > self.daily_tokens:
             raise LimitReached(

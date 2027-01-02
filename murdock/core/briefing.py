@@ -353,8 +353,7 @@ class Briefing:
                 f"Steht schon im Briefing für alle: {line['text']}\n"
                 for line in self.lines() if line["audience"] == EVERYBODY)
             reply = await self.ctx.ai.ask(
-                "Briefing", self._request(group, material, known),
-                ai_task=self.ctx.memory.ai_task)
+                "Briefing", self._request(group, material, known))
             asked += 1
             written += self._store(group, self._checked(reply, group, material), seen)
         return {"lines": written, "asked": asked, "facts": len(facts),

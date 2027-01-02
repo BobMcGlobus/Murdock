@@ -349,8 +349,7 @@ class HealthCheck:
         data = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
         try:
             answer = await self.ctx.ai.ask(
-                "Gesundheitscheck", _INSTRUCTIONS.format(data=data),
-                ai_task=self.ctx.memory.ai_task)
+                "Gesundheitscheck", _INSTRUCTIONS.format(data=data))
         except RuntimeError as exc:
             # The figures are worth having without the words.
             return {"summary_error": str(exc)[:200]}

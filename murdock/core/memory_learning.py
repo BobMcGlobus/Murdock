@@ -169,7 +169,7 @@ class Learner:
             instructions, people, agents = self._material(turns)
             try:
                 answer = await self.ctx.ai.ask(
-                    "Gedächtnis", instructions, ai_task=self.memory.ai_task)
+                    "Gedächtnis", instructions)
                 done = self.apply(answer, people, agents)
             except (RuntimeError, ValueError) as exc:
                 self._note_result({"error": str(exc)[:200]})
