@@ -1555,6 +1555,67 @@ button.chip-x {
     padding: 8px var(--pad);
 }
 
+/* ── Memory ─────────────────────────────────────────────────────────── */
+
+.slider {
+    gap: 2px;
+}
+
+.slider input[type="range"] {
+    width: 100%;
+    min-height: var(--tap);
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+}
+
+.slider-ends {
+    display: flex;
+    justify-content: space-between;
+    color: var(--muted);
+    font-size: 0.8125rem;
+}
+
+#mem-people > * + *,
+.mem-account {
+    margin-top: 6px;
+}
+
+#mem-learn-more > * + * {
+    margin-top: 12px;
+}
+
+.mem-steps {
+    white-space: pre-line;
+}
+
+#memory .advanced > * + * {
+    margin-top: 14px;
+}
+
+/* A note is read, not recognised by its first words. */
+#memory .entry-title {
+    white-space: pre-line;
+    overflow-wrap: anywhere;
+    font-weight: 450;
+}
+
+#memory .entry-title b {
+    font-weight: 600;
+}
+
+.mem-deleted {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 4px;
+    padding: 6px 0;
+}
+
+.mem-deleted > span {
+    overflow-wrap: anywhere;
+}
+
 /* One check of a wake word: its name and buttons, then its values. */
 .stage {
     display: grid;

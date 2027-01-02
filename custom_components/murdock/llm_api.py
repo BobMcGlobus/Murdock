@@ -1,16 +1,14 @@
-"""LLM API: the per-turn speaker line (plan §18).
+"""LLM API: the speaker line (plan §18) and the assistants' memory.
 
 Registered like Herold's API; enable it in the conversation agent's
-options (Voice assistants → agent → LLM APIs). HA rebuilds the prompt on
-every turn (`async_get_api_instance` is called fresh per request), which
-is exactly what makes this reliable where `extra_system_prompt` — set
-once per conversation — goes stale.
+options (Voice assistants → agent → LLM APIs). Until 2026.10 Home
+Assistant built the prompt again on every turn. Since then it keeps it for
+the whole conversation; ``conversations.py`` makes it build a new one when
+the voice changes.
 
 One API for all entries: its id is the integration's, and Home Assistant
 refuses a second API under the same id. Each turn picks the entry that
 answers for the turn's device (``selection.pick_coordinator``).
-
-Phase 1 ships no tools; the value is the prompt contribution alone.
 """
 
 from __future__ import annotations
@@ -18,12 +16,18 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from homeassistant.core import callback
 from homeassistant.helpers import llm
 
+from .api import MurdockApiError
 from .const import DOMAIN
+from .conversations import Conversations, Exchange, Told
+from .memory import MemoryTool
 from .selection import pick_coordinator
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from homeassistant.core import HomeAssistant
 
     from .coordinator import MurdockCoordinator
@@ -35,6 +39,11 @@ _INSTRUCTION = (
     'Person. Steht dort "unbekannt" oder "unsicher", nimm nicht an, dass '
     "es der Hauptnutzer ist — frage nach, bevor du etwas Personenbezogenes "
     "tust oder speicherst."
+)
+
+_GUESS_LINE = (
+    "Für Notizen und Anrede reicht das. Bei Heiklem wie Türen, Alarm oder "
+    "Einkäufen frag nach."
 )
 
 _WHISPER_LINE = (
@@ -50,13 +59,18 @@ _HINT_INSTRUCTION = (
 
 
 def build_speaker_line(
-    coordinator: MurdockCoordinator | None, device_id: str | None
+    coordinator: MurdockCoordinator | None, device_id: str | None,
+    guessed: str | None = None,
 ) -> str:
     """The one line that must never be missing (plan §18).
 
     A silent absence reads as "no objections, probably the main user" —
     so unknown/stale/uncertain states are spelled out explicitly.
+    ``guessed`` names who the memory takes an unrecognised voice for, where
+    its strictness setting allows that.
     """
+    if guessed:
+        return f"Sprecher: vermutlich {guessed}, die Stimme ist nicht sicher erkannt. {_GUESS_LINE}"
     if coordinator is None:
         return "Sprecher: unbekannt"
     state = coordinator.state_for_device(device_id)
@@ -78,10 +92,11 @@ def build_speaker_line(
 
 
 def build_api_prompt(
-    coordinator: MurdockCoordinator | None, llm_context: llm.LLMContext
+    coordinator: MurdockCoordinator | None, llm_context: llm.LLMContext,
+    guessed: str | None = None,
 ) -> str:
     parts = [
-        build_speaker_line(coordinator, llm_context.device_id),
+        build_speaker_line(coordinator, llm_context.device_id, guessed),
         _INSTRUCTION,
     ]
     state = (coordinator.state_for_device(llm_context.device_id)
@@ -108,10 +123,53 @@ def _render_hint(hint) -> str:
 
 
 class MurdockLLMApi(llm.API):
-    """Prompt-only LLM API exposing the current speaker."""
+    """LLM API exposing the current speaker and what is known about them."""
 
     def __init__(self, hass: HomeAssistant) -> None:
         super().__init__(hass=hass, id=DOMAIN, name="Murdock")
+        self.conversations = Conversations(self._heard, self._chat_logs)
+
+    def _heard(self, device_id: str | None) -> tuple | None:
+        coordinator = self.coordinator_for(device_id)
+        return coordinator.heard_at_device(device_id) if coordinator else ()
+
+    def _chat_logs(self) -> dict:
+        from homeassistant.components.conversation.chat_log import DATA_CHAT_LOGS
+
+        return self.hass.data.get(DATA_CHAT_LOGS) or {}
+
+    @callback
+    def async_follow_conversations(self) -> Callable[[], None]:
+        """Watch the chat logs. Returns what stops it."""
+        try:
+            from homeassistant.components.conversation.chat_log import (
+                async_subscribe_chat_logs,
+            )
+        except ImportError:
+            # Home Assistant before 2025.11 builds every prompt anew anyway.
+            return lambda: None
+
+        @callback
+        def on_event(conversation_id: str, event: str, data: dict) -> None:
+            exchange = self.conversations.on_event(conversation_id, event, data)
+            if exchange is not None:
+                self.hass.async_create_background_task(
+                    self._async_learn_from(exchange), "murdock memory turn"
+                )
+
+        return async_subscribe_chat_logs(self.hass, on_event)
+
+    async def _async_learn_from(self, exchange: Exchange) -> None:
+        coordinator = self.coordinator_for(exchange.told.device_id)
+        if coordinator is None:
+            return
+        try:
+            await coordinator.api.memory_turn(
+                exchange.asked, exchange.answered,
+                exchange.told.speaker_id, exchange.told.agent_id or "default",
+            )
+        except MurdockApiError as exc:
+            _LOGGER.debug("An exchange was not handed to Murdock: %s", exc)
 
     def coordinator_for(self, device_id: str | None) -> MurdockCoordinator | None:
         return pick_coordinator(
@@ -121,11 +179,48 @@ class MurdockLLMApi(llm.API):
     async def async_get_api_instance(
         self, llm_context: llm.LLMContext
     ) -> llm.APIInstance:
-        """Build the per-turn prompt. Tools follow in phase 2."""
-        coordinator = self.coordinator_for(llm_context.device_id)
+        """Build the prompt for who is talking now, with their memory."""
+        device_id = llm_context.device_id
+        coordinator = self.coordinator_for(device_id)
+        heard = self._heard(device_id)
+        agent_id = getattr(llm_context, "agent_id", None)
+        agent = agent_id or "default"
+        memory = None
+        if coordinator is not None:
+            state = self.hass.states.get(agent_id) if agent_id else None
+            memory = await coordinator.async_memory(
+                device_id,
+                llm_context.context.user_id if llm_context.context else None,
+                agent, state.name if state else "",
+            )
+        known = memory if memory and memory.get("enabled") else {}
+        prompt = build_api_prompt(coordinator, llm_context, known.get("guessed"))
+        if known:
+            # First what stays the same from one conversation to the next:
+            # providers cache a prompt up to the first difference.
+            prompt = f"{known['prompt']}\n{prompt}"
+        if (log := _current_chat_log()) is not None:
+            self.conversations.told(log.conversation_id, Told(
+                device_id, agent_id,
+                # Without an answer from Murdock the next turn tries again.
+                heard=heard if memory is not None else None,
+                speaker_id=known.get("speaker_id"),
+                learn=bool(known.get("learning")),
+            ))
         return llm.APIInstance(
             api=self,
-            api_prompt=build_api_prompt(coordinator, llm_context),
+            api_prompt=prompt,
             llm_context=llm_context,
-            tools=[],
+            tools=[
+                MemoryTool(coordinator, spec, known.get("speaker_id"), agent)
+                for spec in known.get("tools", [])
+            ],
         )
+
+
+def _current_chat_log():
+    try:
+        from homeassistant.components.conversation.chat_log import current_chat_log
+    except ImportError:
+        return None
+    return current_chat_log.get()

@@ -99,6 +99,28 @@ automation:
           message: "Good morning, {{ states('input_text.current_speaker') }}"
 ```
 
+## Memory
+
+Your assistants can remember things: about a person, about the household, how
+somebody wants to be talked to, and how to do something that comes up again.
+It is off until you switch it on.
+
+1. Update the Murdock integration in Home Assistant to 0.6.0 or newer and
+   restart Home Assistant.
+2. In the assistant's options, enable the **Murdock** LLM API.
+3. In Murdock, open **More → Memory**, switch it on, and switch on each person
+   who wants to be remembered.
+4. To let it learn by itself, add an **AI task** to your AI service under
+   *Settings → Devices & services*. Without one, assistants only remember what
+   they are asked to.
+
+Then just say "Remember that I don't like coriander", "What do you know about
+me?" or "Forget that".
+
+The slider decides how sure Murdock must be of a voice before the assistant
+gets to see personal notes. A voice is not a lock: don't store anything a
+guest must never hear.
+
 ## Voice Support app (experimental)
 
 Home Assistant 2026.12 with the Labs feature "Next-generation voice"

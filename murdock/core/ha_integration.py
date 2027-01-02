@@ -42,6 +42,19 @@ _SATELLITE_SWITCHES = """\
 {{ ns.found | to_json }}"""
 
 
+# The AI tasks, and the accounts people sign in with.
+_MEMORY_CHOICES = """
+{% set ns = namespace(tasks=[], users=[]) %}
+{% for s in states.ai_task %}
+{% set ns.tasks = ns.tasks + [{'id': s.entity_id, 'name': s.name}] %}
+{% endfor %}
+{% for p in states.person if p.attributes.get('user_id') %}
+{% set ns.users = ns.users + [{'id': p.attributes.user_id, 'name': p.name}] %}
+{% endfor %}
+{{ {'tasks': ns.tasks, 'users': ns.users} | to_json }}
+"""
+
+
 class HomeAssistantClient:
     """Minimal HA client for setting input_text values and firing events."""
 
@@ -158,6 +171,7 @@ class HomeAssistantClient:
         whisper_score: Optional[float] = None,
         voice_style: Optional[str] = None,
         speakers: Optional[list] = None,
+        trust: Optional[int] = None,
     ) -> None:
         if not self.configured:
             return
@@ -182,6 +196,7 @@ class HomeAssistantClient:
                 whisper_score=whisper_score,
             voice_style=voice_style,
                 speakers=speakers,
+                trust=trust,
             )
             response = await client.post(
                 "/api/events/speaker_recognition_detected",
@@ -251,6 +266,7 @@ class HomeAssistantClient:
         whisper_score: Optional[float] = None,
         voice_style: Optional[str] = None,
         speakers: Optional[list] = None,
+        trust: Optional[int] = None,
     ) -> None:
         """Push all recognition data to HA in one go.
 
@@ -290,6 +306,7 @@ class HomeAssistantClient:
             whisper_score=whisper_score,
             voice_style=voice_style,
             speakers=speakers,
+            trust=trust,
         )
 
     async def is_tv_playing(self) -> bool:
@@ -355,6 +372,45 @@ class HomeAssistantClient:
         if response.status_code >= 400:
             raise RuntimeError(f"{domain}.{service} failed ({response.status_code}): "
                                f"{response.text[:200]}")
+
+    async def generate_data(
+        self, task_name: str, instructions: str, entity_id: Optional[str] = None,
+        timeout: float = 120.0,
+    ) -> object:
+        """Have a Home Assistant AI task answer ``instructions``, the preferred
+        one without ``entity_id``. Raises ``RuntimeError`` when that fails."""
+        if not self.configured:
+            raise RuntimeError("Home Assistant is not configured")
+        data = {"task_name": task_name, "instructions": instructions}
+        if entity_id:
+            data["entity_id"] = entity_id
+        try:
+            response = await self._get_client().post(
+                "/api/services/ai_task/generate_data?return_response",
+                json=data, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"Home Assistant did not answer: {type(exc).__name__}") from exc
+        if response.status_code >= 400:
+            raise RuntimeError(f"ai_task.generate_data failed ({response.status_code}): "
+                               f"{response.text[:200]}")
+        try:
+            return response.json()["service_response"]["data"]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError("ai_task.generate_data returned nothing") from exc
+
+    async def memory_choices(self) -> Optional[dict]:
+        """The AI tasks that can read conversations, and the people with an
+        account. None when Home Assistant gives no answer."""
+        if not self.configured:
+            return None
+        try:
+            response = await self._get_client().post(
+                "/api/template", json={"template": _MEMORY_CHOICES})
+            response.raise_for_status()
+            return response.json()
+        except Exception as exc:
+            _LOGGER.debug("Could not ask Home Assistant for its AI tasks: %s", exc)
+            return None
 
     def publish_async(self, coro) -> None:
         """Schedule a fire-and-forget coroutine on the running loop."""

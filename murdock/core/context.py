@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Optional
 
@@ -87,6 +88,10 @@ class AppContext:
     _voice_style: "Optional[object]" = None
     # Microphones switched off while somebody listens to wake words.
     quiet: "Optional[QuietSatellites]" = None
+    # The latest recognition per satellite, for the assistants' memory.
+    heard: dict = field(default_factory=dict)
+    _memory: "Optional[object]" = None
+    _learner: "Optional[object]" = None
 
     def __post_init__(self) -> None:
         if self.quiet is None:
@@ -1110,6 +1115,7 @@ class AppContext:
             voice_style=voice_style,
             speakers=speakers,
         )
+        kwargs["trust"] = self.note_heard(**kwargs)
         if self.mqtt.connected:
             self.mqtt.publish_async(self.mqtt.publish_recognition(**kwargs))
         if self.ha.configured:
@@ -1132,6 +1138,7 @@ class AppContext:
             kwargs["weight"] = self.compute_speaker_weight(
                 kwargs.get("distance"), kwargs.get("threshold")
             )
+        kwargs["trust"] = self.note_heard(**kwargs)
         coros = []
         if self.mqtt.connected:
             coros.append(self.mqtt.publish_recognition(**kwargs))
@@ -1151,6 +1158,62 @@ class AppContext:
             )
         except Exception:
             _LOGGER.debug("Recognition publish failed", exc_info=True)
+
+    def note_heard(
+        self, *, speaker: str, satellite_id: Optional[str], is_known: bool,
+        distance: Optional[float] = None, threshold: Optional[float] = None,
+        margin: Optional[float] = None, nearest_speaker: Optional[str] = None,
+        nearest_distance: Optional[float] = None, reason: Optional[str] = None, **_rest,
+    ) -> int:
+        """Remember who was heard at a satellite, and say how sure that is."""
+        from .memory import GUESS_REACH, Heard, trust_of
+
+        name: Optional[str] = speaker
+        usual = self.get_verify_threshold(satellite_id)
+        if not is_known:
+            # Only a voice can resemble somebody, not a television.
+            name, distance = nearest_speaker, nearest_distance
+            if (reason not in ("unknown", "uncertain") or distance is None
+                    or distance > usual + GUESS_REACH):
+                name = distance = None
+        trust = trust_of(is_known=is_known, distance=distance, threshold=threshold,
+                         margin=margin, usual_threshold=usual)
+        if satellite_id:
+            self.heard[satellite_id] = Heard(name=name, trust=trust, at=time.time())
+        return trust
+
+    def opens_or_closes_memory(
+        self, satellite_id: Optional[str], *, distance: Optional[float],
+        threshold: Optional[float], margin: Optional[float],
+    ) -> bool:
+        """Whether recognising the same person again, more or less surely
+        than just before, decides differently about their personal notes."""
+        from .memory import trust_of
+
+        before = self.heard.get(satellite_id)
+        if before is None or not self.memory.enabled:
+            return False
+        needed = self.memory.strictness
+        trust = trust_of(is_known=True, distance=distance, threshold=threshold, margin=margin,
+                         usual_threshold=self.get_verify_threshold(satellite_id))
+        return (before.trust >= needed) != (trust >= needed)
+
+    @property
+    def memory(self):
+        """What the assistants remember, created on first use."""
+        if self._memory is None:
+            from .memory import Memory
+
+            self._memory = Memory(self)
+        return self._memory
+
+    @property
+    def learner(self):
+        if self._learner is None:
+            from .memory_learning import Learner
+
+            self._learner = Learner(self)
+        return self._learner
 
     async def is_tv_playing(self, satellite_id: Optional[str] = None) -> bool:
         """Return True if a TV is playing in the relevant room.

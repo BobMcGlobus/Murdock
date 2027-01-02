@@ -18,7 +18,7 @@ from wyoming_murdock.handler import MurdockHandler
 def _ctx(tmp_path):
     db = open_db(tmp_path / "m.db")
     return AppContext(
-        settings=SimpleNamespace(), db=db, embedder=None, vad=None,
+        settings=SimpleNamespace(verify_threshold=0.35), db=db, embedder=None, vad=None,
         speakers=None, unknown=None, ha=None, mqtt=None, recognition=None,
     )
 
@@ -226,7 +226,7 @@ def test_publish_recognition_now_awaits_both_sinks(tmp_path):
 
     db = open_db(tmp_path / "m.db")
     ctx = AppContext(
-        settings=SimpleNamespace(), db=db, embedder=None, vad=None,
+        settings=SimpleNamespace(verify_threshold=0.35), db=db, embedder=None, vad=None,
         speakers=None, unknown=None, ha=FakeHA(), mqtt=FakeMQTT(),
         recognition=None,
     )
@@ -255,7 +255,7 @@ def test_publish_recognition_now_survives_a_stalled_sink(tmp_path):
 
     db = open_db(tmp_path / "m.db")
     ctx = AppContext(
-        settings=SimpleNamespace(), db=db, embedder=None, vad=None,
+        settings=SimpleNamespace(verify_threshold=0.35), db=db, embedder=None, vad=None,
         speakers=None, unknown=None, ha=StalledHA(), mqtt=NoMQTT(),
         recognition=None,
     )
@@ -283,7 +283,7 @@ def test_publish_recognition_now_computes_weight(tmp_path):
 
     db = open_db(tmp_path / "m.db")
     ctx = AppContext(
-        settings=SimpleNamespace(), db=db, embedder=None, vad=None,
+        settings=SimpleNamespace(verify_threshold=0.35), db=db, embedder=None, vad=None,
         speakers=None, unknown=None, ha=FakeHA(),
         mqtt=SimpleNamespace(connected=False), recognition=None,
     )

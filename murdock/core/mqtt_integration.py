@@ -679,6 +679,7 @@ class MQTTClient:
         whisper_score: Optional[float] = None,
         voice_style: Optional[str] = None,
         speakers: Optional[list] = None,
+        trust: Optional[int] = None,
     ) -> None:
         """Push a recognition result to all state topics."""
         if not self._connected or self._client is None:
@@ -748,6 +749,7 @@ class MQTTClient:
             ambiguities=ambiguities,
             whisper=whisper,
             speakers=speakers,
+            trust=trust,
         )
 
         await self._publish_state(

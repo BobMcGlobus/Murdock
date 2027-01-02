@@ -331,14 +331,43 @@ REST paths keep working unchanged, this is purely additive.
 What it adds over MQTT alone:
 
 - an **LLM API** contributing `Sprecher: Jonas (Konfidenz 0.94, Satellit
-  Wohnzimmer)` to every single turn (HA rebuilds that prompt per
-  request, so it can't go stale mid-conversation like
-  `extra_system_prompt` did)
+  Wohnzimmer)` to the prompt. Home Assistant keeps a prompt for the whole
+  conversation; the integration has it built again when the voice changes
+- the **memory** (see below): what the agent knows about the person and the
+  household, and the tools to add to it
 - **vocabulary mirroring** — names and aliases of your exposed entities,
   areas and floors are pushed to Murdock and feed the STT bias prompt
 - per-satellite **speaker sensors** with confidence, margin and weight
 - `async_get_speaker(hass, device_id=…)` for other integrations, so
   speaker attribution never has to travel through the model
+
+### Memory
+
+Off by default. Switch it on in Murdock under *More → Memory*, then for each
+person who wants it. The agent needs the *Murdock* LLM API in its options.
+
+| Kind | Example | Who hears it |
+|---|---|---|
+| Note about a person | "doesn't like coriander" | only that person |
+| Manners | "wants short answers" | only that person |
+| Household note | "organic waste goes out on Thursdays" | everybody |
+| Character | "dry humour", one set per agent | everybody |
+| Skill | "movie night: blinds, lights, TV" | everybody |
+
+- **Slider**: how sure Murdock must be of a voice before it hands over
+  personal notes, from the most similar voice (open) to a very good match
+  (very strict). A voice is not a lock, so don't store secrets. Obvious
+  passwords, PINs and account numbers are refused.
+- **Guests** (roles `Freund` and `Fremd`) cannot change household notes,
+  character or skills.
+- **Learning** needs an [AI task](https://www.home-assistant.io/integrations/ai_task/)
+  entity in Home Assistant. It reads conversations of recognised people who
+  switched their memory on, at most once a night or after twelve exchanges.
+  They are kept in Murdock until then, for seven days at most.
+- **Where it goes**: entries are stored in Murdock's database. What lands in
+  the prompt or the AI task goes to the service behind your agent.
+- **Typing instead of talking**: a Home Assistant account linked to a person
+  counts as that person, except at a satellite, where only the voice does.
 
 ### Install
 
@@ -431,6 +460,9 @@ public.
 │   │   ├── speaker_store.py      # Enrollment, verification, CRUD
 │   │   ├── unknown_store.py      # Unknown-sample logging + TTL cleanup
 │   │   ├── unknown_cluster.py    # Greedy cosine clustering of unknowns
+│   │   ├── memory.py             # What assistants remember, and who hears it
+│   │   ├── memory_store.py       # Notes, manners, character, skills
+│   │   ├── memory_learning.py    # Learning from conversations via an AI task
 │   │   ├── sample_quality.py     # Composite quality scoring
 │   │   ├── liveness.py           # Spectral liveness heuristic
 │   │   ├── extraction.py         # Adaptive target-speaker region extraction

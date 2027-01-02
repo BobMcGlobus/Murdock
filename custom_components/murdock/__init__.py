@@ -44,9 +44,16 @@ def _async_hold_llm_api(hass: HomeAssistant) -> None:
     the setup of a new entry added while the old one still existed.
     """
     if _LLM_API_UNREGISTER not in hass.data:
-        hass.data[_LLM_API_UNREGISTER] = llm.async_register_api(
-            hass, MurdockLLMApi(hass)
-        )
+        api = MurdockLLMApi(hass)
+        unregister = llm.async_register_api(hass, api)
+        unfollow = api.async_follow_conversations()
+
+        @callback
+        def release() -> None:
+            unfollow()
+            unregister()
+
+        hass.data[_LLM_API_UNREGISTER] = release
 
 
 @callback

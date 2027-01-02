@@ -19,6 +19,9 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 _LOGGER = logging.getLogger(__name__)
 
 _TIMEOUT = aiohttp.ClientTimeout(total=10)
+# Somebody is waiting for an answer. Murdock takes a few milliseconds.
+_PROMPT_TIMEOUT = aiohttp.ClientTimeout(total=1)
+_TOOL_TIMEOUT = aiohttp.ClientTimeout(total=4)
 
 
 class MurdockApiError(Exception):
@@ -44,7 +47,8 @@ class MurdockApiClient:
         return self._base_url
 
     async def _request(
-        self, method: str, path: str, json: Any | None = None
+        self, method: str, path: str, json: Any | None = None,
+        timeout: aiohttp.ClientTimeout = _TIMEOUT,
     ) -> Any:
         headers = {}
         if self._token:
@@ -54,7 +58,7 @@ class MurdockApiClient:
         for attempt in (1, 2):
             try:
                 async with self._session.request(
-                    method, url, json=json, headers=headers, timeout=_TIMEOUT
+                    method, url, json=json, headers=headers, timeout=timeout
                 ) as resp:
                     if resp.status >= 400:
                         error = MurdockAuthError if resp.status == 401 else MurdockApiError
@@ -107,3 +111,32 @@ class MurdockApiClient:
 
     async def push_vocabulary(self, payload: dict[str, Any]) -> dict[str, Any]:
         return await self._request("POST", "/api/vocabulary", json=payload)
+
+    async def memory_context(
+        self, *, satellite_id: str | None, user_id: str | None,
+        agent: str, agent_name: str,
+    ) -> dict[str, Any]:
+        """The memory block for an agent's prompt, and its tools."""
+        return await self._request(
+            "POST", "/api/memory/context", timeout=_PROMPT_TIMEOUT,
+            json={"satellite_id": satellite_id, "user_id": user_id,
+                  "agent": agent, "agent_name": agent_name},
+        )
+
+    async def memory_tool(
+        self, tool: str, args: dict[str, Any], speaker_id: int | None, agent: str
+    ) -> dict[str, Any]:
+        return await self._request(
+            "POST", "/api/memory/tool", timeout=_TOOL_TIMEOUT,
+            json={"tool": tool, "args": args, "speaker_id": speaker_id, "agent": agent},
+        )
+
+    async def memory_turn(
+        self, asked: str, answered: str, speaker_id: int | None, agent: str
+    ) -> None:
+        """An exchange to learn from."""
+        await self._request(
+            "POST", "/api/memory/turn",
+            json={"asked": asked, "answered": answered,
+                  "speaker_id": speaker_id, "agent": agent},
+        )

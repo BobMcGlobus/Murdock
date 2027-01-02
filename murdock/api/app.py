@@ -19,6 +19,7 @@ from .auth import ApiAuth, AuthMiddleware
 from .routes_auth import router as auth_router
 from .routes_backup import router as backup_router
 from .routes_integration import router as integration_router
+from .routes_memory import router as memory_router
 from .routes_stt_services import router as stt_services_router
 from .routes_recognition import router as recognition_router
 from .routes_settings import router as settings_router
@@ -46,10 +47,12 @@ def create_app(context: AppContext, auth: Optional[ApiAuth] = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         rooms = asyncio.create_task(_keep_rooms_current(context))
+        learning = asyncio.create_task(context.learner.run())
         # Satellites an earlier run left with their microphone off.
         context.quiet.touch()
         yield
         rooms.cancel()
+        learning.cancel()
         context.quiet.close()
 
     app = FastAPI(
@@ -72,6 +75,7 @@ def create_app(context: AppContext, auth: Optional[ApiAuth] = None) -> FastAPI:
     app.include_router(recognition_router)
     app.include_router(backup_router)
     app.include_router(integration_router)
+    app.include_router(memory_router)
     app.include_router(stt_services_router)
     app.include_router(voice_training_router)
     app.include_router(wake_router)

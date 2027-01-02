@@ -112,6 +112,12 @@ async def export_backup(ctx: AppContext = Depends(get_context)):
             json.dumps(ctx.stt_services.dump(), indent=2, ensure_ascii=False),
         )
 
+        # What the assistants remember. Optional on restore, so older
+        # versions can still read the archive.
+        zf.writestr("memory.json", json.dumps(
+            ctx.memory.store.dump({s.id: s.name for s in speakers}),
+            indent=2, ensure_ascii=False))
+
         manifest = {
             "version": BACKUP_VERSION,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -138,6 +144,7 @@ class RestoreResult(BaseModel):
     speakers_skipped: int = 0
     samples_imported: int = 0
     settings_restored: int = 0
+    memories_restored: int = 0
     errors: list[str] = []
 
 
@@ -262,6 +269,14 @@ async def restore_backup(
             except Exception as exc:
                 result.errors.append(f"Failed {wav_path}: {exc}")
                 _LOGGER.warning("Restore sample failed: %s — %s", wav_path, exc)
+
+    if "memory.json" in zf.namelist():
+        try:
+            result.memories_restored = ctx.memory.store.load(
+                json.loads(zf.read("memory.json")),
+                {s.name: s.id for s in ctx.speakers.list_speakers()})
+        except Exception as exc:
+            result.errors.append(f"Failed memory.json: {exc}")
 
     # Settings: apply after speakers so a replace-mode wipe can't clobber
     # what we just restored, then reconfigure the live clients.

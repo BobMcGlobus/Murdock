@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+### Memory for the assistants
+
+Murdock can remember things for your conversation agents: notes about a person
+and about the household, how somebody wants to be talked to, each agent's
+character, and skills (short procedures an agent writes down and loads when it
+needs them). An agent gets what matters with its prompt and the tools
+`remember`, `recall`, `forget` and `save_skill`. Everything is off until you
+switch it on under More → Memory, and then per person.
+
+- **Personal notes follow the voice.** A slider from open to very strict sets
+  how sure Murdock must be before it hands them over. Rates for 2-second
+  commands are shown next to it.
+- **It grows by itself.** Once a night at most, or after many conversations, a
+  Home Assistant AI task reads the new conversations and proposes up to eight
+  changes. They take effect at once, wait for your approval, or learning is
+  off. What somebody said or typed in is never changed this way.
+- **Built for speed.** Reading takes no extra round for the agent, and the
+  block has a fixed size. Skills are only listed by name until one is needed.
+- Entries can be searched, edited, pinned, deleted and restored for 30 days.
+  They are part of the backup.
+- Passwords, PINs and account numbers are refused.
+
+Needs version 0.6.0 of the Home Assistant integration.
+
+### The speaker line no longer goes stale
+
+Since 2026.11, Home Assistant builds an agent's prompt once per conversation
+instead of on every turn. If somebody else went on talking at the same
+satellite within five minutes, the agent took them for the first person. The
+integration (0.6.0) now has the prompt built again when the voice changes, and
+takes back what was looked up for the person before.
+
 ### A pause after the wake word no longer loses the command on tablets
 
 Kiosk Satellite sends no wake word audio, and its command starts with the last

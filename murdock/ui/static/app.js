@@ -243,6 +243,7 @@ function loadMore(part = "") {
     loadSettings();
     if (lastSub === "wake") loadWake();
     if (lastSub === "log") loadRecStats();
+    if (lastSub === "memory") loadMemory();
 }
 
 document.addEventListener("click", (ev) => {
@@ -4969,6 +4970,360 @@ if (recAudioForm) {
         }
     });
 }
+
+// ── Memory: what the assistants remember ───────────────────────────
+//
+// Every switch saves at once. `mem.view` says whose entries are listed:
+// home, skills, person:3 or agent:conversation.one.
+
+// Of 100 commands two seconds long, how many open the notes: the person's own
+// and a stranger's. Measured, see trust_of in murdock/core/memory.py.
+const STRICT_RATES = [[84, 36], [62, 7], [41, 1], [22, 1], [9, 0.3]];
+
+const mem = { data: null, choices: null, view: "home", open: null };
+
+const memJson = (method, body) => ({
+    method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+});
+
+async function loadMemory() {
+    try {
+        mem.data = await api("/api/memory");
+    } catch (err) {
+        setStatus(t("generic.error", { err: err.message }), "err");
+        return;
+    }
+    renderMemory();
+    if (mem.choices) return;
+    // Only Home Assistant knows these, and it may take a moment.
+    mem.choices = await api("/api/memory/choices").catch(() => null);
+    renderMemoryChoices();
+}
+
+// Runs a change, then shows what Murdock made of it.
+async function changeMemory(path, options, done = "") {
+    try {
+        await api("/api/memory" + path, options);
+        if (done) setStatus(done, "ok");
+        return true;
+    } catch (err) {
+        setStatus(t("generic.error", { err: err.message }), "err");
+        return false;
+    } finally {
+        await loadMemory();
+    }
+}
+
+function renderMemory() {
+    const { settings, people, learning } = mem.data;
+    $("#mem-enabled").checked = settings.enabled;
+    $$(".mem-on").forEach((el) => { el.hidden = !settings.enabled; });
+    $("#mem-people").innerHTML = people.length
+        ? people.map((p) => `<label class="switch">
+            <input type="checkbox" data-mem-person="${p.id}"${p.enabled ? " checked" : ""}>
+            <span>${escapeHtml(t("mem.person", { name: p.name }))}</span>
+        </label>`).join("")
+        : `<p class="meta">${escapeHtml(t("mem.no_people"))}</p>`;
+    $("#mem-strict").value = settings.strictness;
+    renderStrictness();
+    $("#mem-learning").value = settings.learning;
+    $("#mem-learn-more").hidden = settings.learning === "off";
+    $("#mem-learn-now").disabled = !learning.waiting || learning.running;
+    $("#mem-learn-status").textContent = learnStatus(learning);
+    $("#mem-size").value = settings.size;
+    renderMemoryChoices();
+    renderSuggestions();
+    renderMemoryView();
+    renderDeleted();
+}
+
+function renderStrictness() {
+    const step = $("#mem-strict").value;
+    $("#mem-strict-name").textContent = t("mem.strict_" + step);
+    $("#mem-strict-hint").textContent = t("mem.strict_hint_" + step);
+    const [own, strangers] = STRICT_RATES[step];
+    $("#mem-strict-rates").textContent = t("mem.strict_rates", {
+        own, strangers: strangers < 1 ? t("mem.less_than_one") : strangers,
+    });
+}
+
+function learnStatus({ waiting, last }) {
+    const parts = [waiting ? t("mem.waiting", { n: waiting }) : t("mem.waiting_none")];
+    if (last && last.error) {
+        parts.push(t("mem.last_failed", { when: formatAgo(last.at), err: last.error }));
+    } else if (last) {
+        const n = Object.values(last.changes || {}).reduce((a, b) => a + b, 0);
+        parts.push(t(n ? "mem.last" : "mem.last_none", { when: formatAgo(last.at), n }));
+    }
+    return parts.join(" ");
+}
+
+function renderMemoryChoices() {
+    if (!mem.data) return;
+    const chosen = mem.data.settings.ai_task;
+    const tasks = mem.choices ? mem.choices.tasks : [];
+    const listed = tasks.some((task) => task.id === chosen) || !chosen
+        ? tasks : [...tasks, { id: chosen, name: chosen }];
+    $("#mem-task").innerHTML = [{ id: "", name: t("mem.task_default") }, ...listed]
+        .map((task) => `<option value="${escapeHtml(task.id)}">${escapeHtml(task.name)}</option>`).join("");
+    $("#mem-task").value = chosen;
+    const hint = $("#mem-task-hint");
+    const missing = mem.choices && mem.choices.reachable && !tasks.length;
+    hint.className = missing ? "meta warn" : "meta";
+    hint.textContent = t(missing ? "mem.task_missing" : "mem.task_hint");
+
+    const users = mem.choices ? mem.choices.users : [];
+    $("#mem-accounts").innerHTML = users.length && CACHED_SPEAKERS.length ? `
+        <h3>${escapeHtml(t("mem.accounts"))}</h3>
+        <p class="meta">${escapeHtml(t("mem.accounts_hint"))}</p>
+        ${CACHED_SPEAKERS.map((s) => `<label class="mem-account">
+            <span>${escapeHtml(s.name)}</span>
+            <select data-mem-account="${s.id}">
+                <option value="">${escapeHtml(t("mem.account_none"))}</option>
+                ${[...users, ...(s.ha_user_id && !users.some((u) => u.id === s.ha_user_id)
+                    ? [{ id: s.ha_user_id, name: s.ha_user_id }] : [])]
+                    .map((u) => `<option value="${escapeHtml(u.id)}"${u.id === s.ha_user_id ? " selected" : ""}>${escapeHtml(u.name)}</option>`).join("")}
+            </select>
+        </label>`).join("")}` : "";
+}
+
+// Who or what an entry is about, in words.
+function memOwner(e) {
+    if (e.kind === "skill") return t("mem.skills");
+    if (e.kind === "character") {
+        const agent = mem.data.agents.find((a) => a.id === e.agent);
+        return t("mem.character_of", { name: agent ? agent.name : e.agent });
+    }
+    const person = mem.data.people.find((p) => p.id === e.speaker_id);
+    if (!person) return t("mem.household");
+    return e.kind === "style" ? t("mem.style_of", { name: person.name }) : person.name;
+}
+
+function memText(e) {
+    return e.title ? `<b>${escapeHtml(e.title)}</b>${e.cue ? ": " + escapeHtml(e.cue) : ""}` : escapeHtml(e.text);
+}
+
+function memIn(view, e) {
+    const [kind, id] = [view.split(":")[0], view.slice(view.indexOf(":") + 1)];
+    if (kind === "person") return String(e.speaker_id) === id;
+    if (kind === "agent") return e.kind === "character" && e.agent === id;
+    if (kind === "skills") return e.kind === "skill";
+    return e.kind === "note" && e.speaker_id === null;
+}
+
+function renderMemoryView() {
+    const { people, agents, entries, limits } = mem.data;
+    const options = [["home", t("mem.household")],
+        ...people.map((p) => ["person:" + p.id, p.name]),
+        ["skills", t("mem.skills")],
+        ...agents.map((a) => ["agent:" + a.id, t("mem.character_of", { name: a.name })])];
+    if (!options.some(([id]) => id === mem.view)) mem.view = "home";
+    $("#mem-view").innerHTML = options.map(([id, name]) => {
+        const n = entries.filter((e) => memIn(id, e)).length;
+        return `<option value="${escapeHtml(id)}">${escapeHtml(name)}${n ? ` (${n})` : ""}</option>`;
+    }).join("");
+    $("#mem-view").value = mem.view;
+
+    const wanted = $("#mem-search").value.trim().toLocaleLowerCase();
+    const shown = entries.filter((e) => wanted
+        ? `${e.title || ""} ${e.cue || ""} ${e.text}`.toLocaleLowerCase().includes(wanted)
+        : memIn(mem.view, e));
+    shown.sort((a, b) => b.pinned - a.pinned || b.updated_at - a.updated_at);
+    $("#mem-list").innerHTML = shown.length
+        ? shown.map((e) => renderMemoryEntry(e, Boolean(wanted))).join("")
+        : `<p class="empty">${escapeHtml(t(wanted ? "mem.not_found" : "mem.empty"))}</p>`;
+    const kind = memKinds(mem.view)[0];
+    const many = entries.filter((e) => memIn(mem.view, e) && e.kind === kind).length;
+    $("#mem-count").textContent = wanted ? "" : t("mem.count_" + kind, { n: many, max: limits.entries[kind] });
+    $("#mem-tools").hidden = Boolean(wanted);
+    const others = agents.filter((a) => "agent:" + a.id !== mem.view);
+    $("#mem-move").hidden = Boolean(wanted) || !mem.view.startsWith("agent:") || !shown.length || !others.length;
+    $("#mem-move-to").innerHTML = others
+        .map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(t("mem.move_to", { name: a.name }))}</option>`).join("");
+}
+
+// What can be added in a view; the first one is what the count is about.
+function memKinds(view) {
+    if (view.startsWith("person:")) return ["note", "style"];
+    if (view.startsWith("agent:")) return ["character"];
+    return [view === "skills" ? "skill" : "note"];
+}
+
+function renderMemoryEntry(e, withOwner) {
+    const facts = [
+        withOwner || e.kind === "style" ? memOwner(e) : "",
+        e.pinned ? t("mem.pinned") : "",
+        t("mem.source_" + e.source),
+        formatAgo(e.updated_at),
+        e.uses ? t("mem.uses", { n: e.uses }) : "",
+    ].filter(Boolean).join(" · ");
+    return `<details class="fold" data-mem-entry="${e.id}"${mem.open === e.id ? " open" : ""}>
+        <summary><div class="entry">
+            <span class="entry-main">
+                <span class="entry-title">${memText(e)}</span>
+                <span class="entry-sub">${escapeHtml(facts)}</span>
+            </span>
+            <span class="entry-trail">${icon("down")}</span>
+        </div></summary>
+        <form class="fold-body" data-mem-edit="${e.id}">
+            ${memFields(e.kind, e)}
+            <div class="row">
+                <button type="submit">${escapeHtml(t("generic.save"))}</button>
+                <button type="button" class="secondary" data-mem-pin="${e.id}">${escapeHtml(t(e.pinned ? "mem.unpin" : "mem.pin"))}</button>
+                <button type="button" class="danger" data-mem-delete="${e.id}">${escapeHtml(t("mem.delete"))}</button>
+            </div>
+        </form>
+    </details>`;
+}
+
+function memFields(kind, e = {}) {
+    const { limits } = mem.data;
+    const text = `<textarea name="text" required rows="${kind === "skill" ? 5 : 2}" maxlength="${limits.text[kind]}">${escapeHtml(e.text || "")}</textarea>`;
+    if (kind !== "skill") {
+        return `<label><span>${escapeHtml(t("mem.text_" + kind))}</span>${text}</label>`;
+    }
+    return `<label><span>${escapeHtml(t("mem.skill_name"))}</span>
+            <input type="text" name="title" required maxlength="${limits.title}" value="${escapeHtml(e.title || "")}"></label>
+        <label><span>${escapeHtml(t("mem.skill_cue"))}</span>
+            <input type="text" name="cue" maxlength="${limits.cue}" value="${escapeHtml(e.cue || "")}"></label>
+        <label><span>${escapeHtml(t("mem.text_skill"))}</span>${text}</label>`;
+}
+
+function showMemoryForm(kind = "") {
+    const kinds = memKinds(mem.view);
+    const chosen = kinds.includes(kind) ? kind : kinds[0];
+    const form = $("#mem-add");
+    form.innerHTML = `
+        ${kinds.length > 1 ? `<label><span>${escapeHtml(t("mem.kind"))}</span><select name="kind">
+            ${kinds.map((k) => `<option value="${k}"${k === chosen ? " selected" : ""}>${escapeHtml(t("mem.kind_" + k))}</option>`).join("")}
+        </select></label>` : `<input type="hidden" name="kind" value="${chosen}">`}
+        ${memFields(chosen)}
+        <div class="row">
+            <button type="submit">${escapeHtml(t("generic.save"))}</button>
+            <button type="button" class="secondary" data-mem-cancel>${escapeHtml(t("speakers.cancel"))}</button>
+        </div>`;
+    form.hidden = false;
+}
+
+function hideMemoryForm() {
+    $("#mem-add").hidden = true;
+    $("#mem-add").innerHTML = "";
+}
+
+function renderSuggestions() {
+    const { suggestions, entries } = mem.data;
+    $("#mem-suggestions").hidden = !suggestions.length || !mem.data.settings.enabled;
+    $("#mem-suggestion-list").innerHTML = suggestions.map((s) => {
+        const old = entries.find((e) => e.id === s.replaces);
+        return `<div class="fold-body">
+            <p><span class="entry-title">${memText(s)}</span>
+            <span class="entry-sub">${escapeHtml(memOwner(s))}${old
+                ? " · " + escapeHtml(t("mem.instead_of", { text: old.title || old.text })) : ""}</span></p>
+            ${s.title ? `<p class="meta mem-steps">${escapeHtml(s.text)}</p>` : ""}
+            <div class="row">
+                <button type="button" class="small" data-mem-accept="${s.id}">${escapeHtml(t("mem.accept"))}</button>
+                <button type="button" class="secondary small" data-mem-refuse="${s.id}">${escapeHtml(t("mem.refuse"))}</button>
+            </div>
+        </div>`;
+    }).join("");
+}
+
+function renderDeleted() {
+    const { deleted } = mem.data;
+    $("#mem-deleted").innerHTML = deleted.length ? `
+        <h3>${escapeHtml(t("mem.deleted"))}</h3>
+        <p class="meta">${escapeHtml(t("mem.deleted_hint"))}</p>
+        ${deleted.map((e) => `<div class="mem-deleted">
+            <span>${memText(e)}<br><small class="meta">${escapeHtml(memOwner(e))} · ${escapeHtml(formatAgo(e.deleted_at))}</small></span>
+            <button type="button" class="icon-btn" data-mem-restore="${e.id}" aria-label="${escapeHtml(t("mem.restore"))}" title="${escapeHtml(t("mem.restore"))}">${icon("undo")}</button>
+            <button type="button" class="icon-btn" data-mem-erase="${e.id}" aria-label="${escapeHtml(t("mem.erase"))}" title="${escapeHtml(t("mem.erase"))}">${icon("trash")}</button>
+        </div>`).join("")}` : "";
+}
+
+const saveMemorySetting = (body) => changeMemory("/settings", memJson("PATCH", body));
+
+$("#mem-enabled").addEventListener("change", (ev) => saveMemorySetting({ enabled: ev.target.checked }));
+$("#mem-strict").addEventListener("input", renderStrictness);
+$("#mem-strict").addEventListener("change", (ev) => saveMemorySetting({ strictness: Number(ev.target.value) }));
+$("#mem-learning").addEventListener("change", (ev) => saveMemorySetting({ learning: ev.target.value }));
+$("#mem-task").addEventListener("change", (ev) => saveMemorySetting({ ai_task: ev.target.value }));
+$("#mem-size").addEventListener("change", (ev) => saveMemorySetting({ size: ev.target.value }));
+$("#mem-search").addEventListener("input", renderMemoryView);
+$("#mem-view").addEventListener("change", (ev) => {
+    mem.view = ev.target.value;
+    $("#mem-search").value = "";
+    hideMemoryForm();
+    renderMemoryView();
+});
+$("#mem-add-btn").addEventListener("click", () => showMemoryForm());
+$("#mem-learn-now").addEventListener("click", async (ev) => {
+    ev.target.disabled = true;
+    $("#mem-learn-status").textContent = t("mem.learning");
+    await changeMemory("/learn", { method: "POST" });
+});
+$("#mem-move-btn").addEventListener("click", () => {
+    const target = $("#mem-move-to").value;
+    const source = mem.view.slice("agent:".length);
+    mem.view = "agent:" + target;
+    changeMemory("/character/move", memJson("POST", { source, target }), t("mem.moved"));
+});
+
+$("#memory").addEventListener("change", async (ev) => {
+    const { memPerson, memAccount } = ev.target.dataset;
+    if (memPerson) await changeMemory("/people/" + memPerson, memJson("PUT", { enabled: ev.target.checked }));
+    if (memAccount) {
+        const user = ev.target.value;
+        try {
+            await api("/api/speakers/" + memAccount, memJson("PATCH",
+                user ? { ha_user_id: user } : { clear_ha_user_id: true }));
+        } catch (err) {
+            setStatus(t("generic.error", { err: err.message }), "err");
+        }
+        await loadSpeakers();
+        renderMemoryChoices();
+    }
+    if (ev.target.name === "kind") showMemoryForm(ev.target.value);
+});
+
+$("#memory").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button");
+    if (!btn) return;
+    const d = btn.dataset;
+    if ("memCancel" in d) hideMemoryForm();
+    if (d.memPin) {
+        const entry = mem.data.entries.find((e) => String(e.id) === d.memPin);
+        changeMemory("/entries/" + d.memPin, memJson("PATCH", { pinned: !entry.pinned }));
+    }
+    if (d.memDelete) changeMemory("/entries/" + d.memDelete, { method: "DELETE" }, t("mem.deleted_toast"));
+    if (d.memRefuse) changeMemory("/entries/" + d.memRefuse + "?erase=true", { method: "DELETE" });
+    if (d.memErase && confirm(t("mem.erase_confirm"))) {
+        changeMemory("/entries/" + d.memErase + "?erase=true", { method: "DELETE" });
+    }
+    if (d.memRestore) changeMemory("/entries/" + d.memRestore + "/restore", { method: "POST" }, t("mem.restored"));
+    if (d.memAccept) changeMemory("/entries/" + d.memAccept + "/accept", { method: "POST" });
+});
+
+// Which row is open survives a reload of the list.
+$("#mem-list").addEventListener("toggle", (ev) => {
+    const id = Number(ev.target.dataset.memEntry);
+    if (ev.target.open) mem.open = id;
+    else if (mem.open === id) mem.open = null;
+}, true);
+
+$("#memory").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const form = ev.target;
+    const body = Object.fromEntries(new FormData(form));
+    if (form.dataset.memEdit) {
+        mem.open = null;
+        await changeMemory("/entries/" + form.dataset.memEdit, memJson("PATCH", body), t("mem.saved"));
+        return;
+    }
+    const [what, id] = [mem.view.split(":")[0], mem.view.slice(mem.view.indexOf(":") + 1)];
+    if (what === "person") body.speaker_id = Number(id);
+    if (what === "agent") body.agent = id;
+    if (await changeMemory("/entries", memJson("POST", body), t("mem.saved"))) hideMemoryForm();
+});
 
 // --- Start ------------------------------------------------------------------
 //

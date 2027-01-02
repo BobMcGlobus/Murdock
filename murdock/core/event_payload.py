@@ -41,6 +41,7 @@ def build_recognition_payload(
     whisper_score: Optional[float] = None,
     voice_style: Optional[str] = None,
     speakers: Optional[List[Dict[str, Any]]] = None,
+    trust: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Build the event payload dict.
 
@@ -72,6 +73,9 @@ def build_recognition_payload(
         payload["margin"] = round(margin, 4)
     if uncertain:
         payload["uncertain"] = True
+    # How sure the recognition is, 0 to 4; see murdock.core.memory.trust_of.
+    if trust is not None:
+        payload["trust"] = trust
     if role is not None:
         payload["role"] = role
     if ambiguities:

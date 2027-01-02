@@ -1296,8 +1296,9 @@ class MurdockHandler(AsyncEventHandler):
         talking. When the full check agrees, a second identical event
         would fire every event-triggered automation twice, so it only goes
         out when it says something the early one could not: sidecar hints,
-        a whisper, a voice style other than normal, or more than one
-        enrolled voice in the clip. A different speaker always does.
+        a whisper, a voice style other than normal, more than one enrolled
+        voice in the clip, or that the whole command makes the voice sure
+        enough for personal notes (or not). A different speaker always does.
         """
         from murdock.core.voice_style import STYLE_NORMAL
 
@@ -1311,6 +1312,9 @@ class MurdockHandler(AsyncEventHandler):
             or self._whisper
             or self._voice_style not in (None, STYLE_NORMAL)
             or len(self._speakers or []) > 1
+            or self.context.opens_or_closes_memory(
+                self._satellite_id, distance=result.distance, threshold=result.threshold,
+                margin=self._margin_of(result))
         )
 
     async def _drop_chime(self, audio_16k: bytes) -> bytes:
@@ -2476,17 +2480,20 @@ class MurdockHandler(AsyncEventHandler):
             # intent stage (where the agent's prompt is built) within a
             # millisecond of receiving the transcript, so a speaker
             # published afterwards can only reach the *next* turn.
+            heard = dict(
+                speaker=result.matched_speaker,
+                satellite_id=self._satellite_id,
+                is_known=True,
+                distance=result.distance,
+                threshold=result.threshold,
+                nearest_speaker=nearest,
+                nearest_distance=nearest_d,
+                margin=margin,
+            )
             if self._needs_final_event(result):
                 await self.context.publish_recognition_now(
-                    speaker=result.matched_speaker,
+                    **heard,
                     confidence=self.context.confidence_for(result.distance),
-                    satellite_id=self._satellite_id,
-                    is_known=True,
-                    distance=result.distance,
-                    threshold=result.threshold,
-                    nearest_speaker=nearest,
-                    nearest_distance=nearest_d,
-                    margin=margin,
                     weight=weight,
                     role=spk.role if spk else None,
                     ambiguities=self._transcript_hints or None,
@@ -2500,6 +2507,7 @@ class MurdockHandler(AsyncEventHandler):
                     "[%s] Full check agrees with the early match %s — "
                     "no second event", sid, result.matched_speaker,
                 )
+                self.context.note_heard(**heard)
             await self._send_transcript_to_satellite(
                 self._augment_transcript(
                     transcript, is_known=True, speaker=result.matched_speaker,

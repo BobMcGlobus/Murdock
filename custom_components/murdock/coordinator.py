@@ -101,6 +101,7 @@ class SpeakerState:
     whisper: bool = False            # the utterance was whispered
     whisper_score: float | None = None
     reason: str | None = None        # why speaker is None
+    trust: int | None = None         # how sure, 0 to 4
     ambiguities: list[Ambiguity] = field(default_factory=list)
     context_prior: float = 0.0       # plan §12, frozen at wake (phase 2)
 
@@ -417,6 +418,7 @@ class MurdockCoordinator:
             whisper=bool(data.get("whisper")),
             whisper_score=data.get("whisper_score"),
             reason=data.get("reason"),
+            trust=data.get("trust"),
             ambiguities=_parse_ambiguities(data.get("ambiguities")),
         )
         self._states[sat] = state
@@ -442,12 +444,14 @@ class MurdockCoordinator:
         """State ignoring the freshness window (sensors show the last event)."""
         return self._states.get(satellite_id)
 
-    def satellite_for_device(self, device_id: str | None) -> str | None:
+    def satellite_for_device(
+        self, device_id: str | None, *, same_area: bool = True
+    ) -> str | None:
         """Resolve an LLMContext device_id to a satellite_id (plan §8).
 
         Explicit mapping only: direct device hit first, then the device's
         area (survives re-registration of the satellite device), never a
-        guess.
+        guess. Without ``same_area`` only the device itself counts.
         """
         if not device_id:
             return None
@@ -471,6 +475,8 @@ class MurdockCoordinator:
         for sat_id, dev_id, _area in mapped:
             if dev_id and dev_id == device_id:
                 return sat_id
+        if not same_area:
+            return None
         # 2. Same area as the requesting device.
         dev = dr.async_get(self.hass).async_get(device_id)
         if dev and dev.area_id:
@@ -500,6 +506,39 @@ class MurdockCoordinator:
                 return area.name if area else None
             return None
         return None
+
+    def heard_at_device(self, device_id: str | None) -> tuple | None:
+        """What a prompt says about the voice at a device, as one value to
+        compare. The confidence is left out: it differs every time."""
+        state = self.state_for_device(device_id)
+        if state is None:
+            return ()
+        return (
+            state.speaker, state.nearest if state.speaker is None else None,
+            state.trust, state.uncertain, state.whisper,
+            tuple((a.kind, a.original, a.alternative) for a in state.ambiguities),
+        )
+
+    async def async_memory(
+        self, device_id: str | None, user_id: str | None, agent: str, agent_name: str
+    ) -> dict[str, Any] | None:
+        """What an agent gets from Murdock's memory; None when Murdock did
+        not answer.
+
+        At a satellite the voice says who is talking. The account only
+        counts on other devices: a wall tablet is signed in as somebody.
+        """
+        if not self.available:
+            return None
+        satellite = self.satellite_for_device(device_id, same_area=not user_id)
+        try:
+            return await self.api.memory_context(
+                satellite_id=satellite, user_id=None if satellite else user_id,
+                agent=agent, agent_name=agent_name,
+            )
+        except MurdockApiError as exc:
+            _LOGGER.debug("No memory for this conversation: %s", exc)
+            return None
 
     def state_for_device(self, device_id: str | None) -> SpeakerState | None:
         sat = self.satellite_for_device(device_id)
