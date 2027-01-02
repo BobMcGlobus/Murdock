@@ -133,7 +133,7 @@ def test_the_handler_stores_the_microphone_copy_and_the_upload_copy(tmp_path):
 
     async def scenario():
         handler._store_event_audio(event_id)
-        await asyncio.sleep(0.05)
+        await asyncio.gather(*asyncio.all_tasks() - {asyncio.current_task()})
 
     asyncio.run(scenario())
     assert log.get_audio(event_id, "mic")[0] == b"\x01\x02" * 1600
