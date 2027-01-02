@@ -1745,6 +1745,17 @@ class MurdockHandler(AsyncEventHandler):
             text = await self._wait_for_upstream_transcript()
             if self._upstream_failed:
                 self._main_failed = True
+            main = self.context.get_main_service()
+            if main is not None:
+                # For the statistics and the health check. What counts is the
+                # wait after the last word, not the decoding along the way.
+                answer = self._upstream_transcript
+                self._main_result = {
+                    "main_engine": main.name,
+                    "main_ms": round((time.monotonic() - started) * 1000, 1),
+                    "main_error": bool(
+                        self._upstream_failed or answer is None or not answer.done()),
+                }
             return text
         finally:
             self._transcript_ms = (time.monotonic() - started) * 1000

@@ -9,6 +9,7 @@
   ],
   "config_flow": true,
   "dependencies": [
+    "assist_pipeline",
     "conversation",
     "assist_satellite",
     "homeassistant"
@@ -18,5 +19,5 @@
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/BobMcGlobus/Murdock/issues",
   "requirements": [],
-  "version": "0.7.0"
+  "version": "0.7.1"
 }

@@ -46,6 +46,9 @@ lost audio, and satellites where voices are rarely recognised. The report is
 under More → Health check and on the home page. It needs no AI; if you like,
 the internal AI sums it up. It only gets the figures, never what was said.
 
+Streaming speech-to-text services now leave their waiting times and failures in
+the history as well; until now only the others did.
+
 ### A message board for the assistants
 
 Assistants can leave each other messages, and pass wishes on to whoever looks
@@ -53,7 +56,8 @@ after your Home Assistant, which can be another agent using the API (More →
 Messages, off by default). They get the tools `leave_message` and
 `close_message`, see at most three messages for at most three days, and only
 when they fit whoever is talking. Only recognised people who live here can have
-something passed on.
+something passed on. Assistants go by the name of their voice assistant in Home
+Assistant, not by their model's (integration 0.7.1).
 
 ### Other integrations can ask who is speaking
 

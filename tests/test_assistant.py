@@ -429,6 +429,15 @@ def test_the_ai_gets_figures_and_never_what_was_said(log):
     assert log.board.messages() == []
 
 
+def test_nobody_writes_to_an_agent_without_a_name(ctx):
+    ctx.board.configure(enabled=True)
+    ctx.memory.store.saw_agent(AGENT, "One")
+    ctx.memory.store.saw_agent("default", "")
+    assert "default" not in ctx.board._recipients(AGENT).values()
+    with pytest.raises(ValueError):
+        ctx.board.post(board_mod.MAINTAINER, "default", "Hallo")
+
+
 def test_everything_serious_has_a_name_in_both_places():
     source = Path(hm.__file__).read_text(encoding="utf-8")
     words = (Path(hm.__file__).parents[1] / "ui" / "static" / "i18n.js").read_text(encoding="utf-8")

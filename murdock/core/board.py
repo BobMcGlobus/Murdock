@@ -33,6 +33,8 @@ _LOGGER = logging.getLogger("murdock.board")
 
 #: Besides the assistants, which go by their entity id.
 MAINTAINER, MURDOCK, USER = "maintainer", "murdock", "user"
+#: What asks for the memory without saying who it is. Nobody to write to.
+NOBODY = "default"
 
 MAX_TEXT = 400
 MAX_NAME = 40
@@ -109,7 +111,7 @@ class Board:
         """Names an assistant can write to. Two of the same name would be a
         coin toss, so both go by their id then."""
         in_use = self.ctx.memory.store.agents(time.time() - IN_USE_DAYS * 86400)
-        others = {a: n for a, n in in_use.items() if a != sender}
+        others = {a: n for a, n in in_use.items() if a not in (sender, NOBODY)}
         others[MAINTAINER] = self.maintainer
         names = [n.casefold() for n in others.values()]
         return {(n if names.count(n.casefold()) == 1 else a): a for a, n in others.items()}
@@ -124,7 +126,7 @@ class Board:
         text = one_line(text, MAX_TEXT)
         if not text:
             raise ValueError("empty")
-        if recipient == sender or recipient not in self.names() or recipient in (MURDOCK, USER):
+        if recipient == sender or recipient not in self.names() or recipient in (MURDOCK, USER, NOBODY):
             raise ValueError("recipient")
         with self._lock:
             waiting = [m for m in self.messages(recipient=recipient, open_only=True)

@@ -190,11 +190,10 @@ class MurdockLLMApi(llm.API):
         # Somebody at a device speaks for themselves.
         errand = None if device_id else ordered_by(self.hass, llm_context.context)
         if coordinator is not None:
-            state = self.hass.states.get(agent_id) if agent_id else None
             memory = await coordinator.async_memory(
                 device_id,
                 llm_context.context.user_id if llm_context.context else None,
-                agent, state.name if state else "", on_behalf_of=errand,
+                agent, assistant_name(self.hass, agent_id), on_behalf_of=errand,
             )
         known = memory if memory and memory.get("enabled") else {}
         prompt = build_api_prompt(coordinator, llm_context, known.get("guessed"))
@@ -220,6 +219,23 @@ class MurdockLLMApi(llm.API):
                 for spec in known.get("tools", [])
             ],
         )
+
+
+def assistant_name(hass: HomeAssistant, agent_id: str | None) -> str:
+    """What people call this assistant: the name of the voice assistant that
+    uses the agent. The agent itself often only goes by its model's name."""
+    if not agent_id:
+        return ""
+    try:
+        from homeassistant.components.assist_pipeline import async_get_pipelines
+
+        for pipeline in async_get_pipelines(hass):
+            if pipeline.conversation_engine == agent_id and pipeline.name:
+                return pipeline.name
+    except (ImportError, KeyError):
+        pass
+    state = hass.states.get(agent_id)
+    return state.name if state else ""
 
 
 def _current_chat_log():

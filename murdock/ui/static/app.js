@@ -5588,7 +5588,7 @@ function renderBoard({ enabled, maintainer, names, messages }) {
     const options = (pairs, chosen) => pairs.map(([id, name]) =>
         `<option value="${escapeHtml(id)}"${String(id) === chosen ? " selected" : ""}>${escapeHtml(name)}</option>`).join("");
     form.recipient.innerHTML = options(
-        Object.entries(names).filter(([id]) => id !== "user" && id !== "murdock"), form.recipient.value);
+        Object.entries(names).filter(([id]) => !["user", "murdock", "default"].includes(id)), form.recipient.value);
     form.speaker_id.innerHTML = options(
         [["", t("board.everybody")], ...CACHED_SPEAKERS.map((s) => [s.id, t("board.only", { name: s.name })])],
         form.speaker_id.value);

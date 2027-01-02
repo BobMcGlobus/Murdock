@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+
 from murdock.core.stt_backend import STTBackendError, STTNetworkError
 from murdock.core.stt_services import KIND_OPENAI, KIND_WYOMING, SttService
 
@@ -206,6 +208,35 @@ def test_an_empty_main_stays_empty_when_disabled():
 def test_a_main_that_answered_never_touches_the_chain():
     out, calls = _assembly(main_text="Licht an", main_failed=False, on_empty=True)
     assert calls == [] and out == "Licht an"
+
+
+# --- a main that listens along ------------------------------------------------------
+
+
+@pytest.mark.parametrize("failed, answered, error", [
+    (False, True, False), (True, True, True), (False, False, True),
+])
+def test_a_streaming_main_leaves_its_figures_too(failed, answered, error):
+    async def scenario():
+        future = asyncio.get_running_loop().create_future()
+        if answered:
+            future.set_result("Licht an")
+
+        async def wait():
+            return "Licht an"
+
+        fake = SimpleNamespace(
+            _is_voxtral=False, _trimmed=False, _upstream_failed=failed,
+            _main_failed=False, _upstream_transcript=future, _main_result=None,
+            _wait_for_upstream_transcript=wait,
+            context=SimpleNamespace(get_main_service=lambda: _service(1, "Stream")),
+        )
+        assert await MurdockHandler._primary_transcript(fake, b"") == "Licht an"
+        return fake._main_result
+
+    result = asyncio.run(scenario())
+    assert result["main_engine"] == "Stream" and result["main_ms"] >= 0
+    assert result["main_error"] is error
 
 
 # --- shadows ------------------------------------------------------------------------
